@@ -1,6 +1,7 @@
 # uni-db 7.0.0
 
-Changes since 6.0.0.
+Changes since [6.0.0](RELEASE_NOTES_6.0.0.md). Some entries were already part of 6.0.0, which was published without notes: the
+sign of `a - b` on dates, indexes on more types, the inverted and JSON full-text prefilters, and window functions in `WITH`.
 
 7.0.0 changes what happens to inputs that were accepted and then ignored. Many used to be parsed and
 dropped: misspelled option keys, edge constraints, `NOT NULL` on edges or over existing
@@ -14,7 +15,7 @@ come first.
 
 ## Upgrading: what to check first
 
-- **Take a backup. There is no way back without one.** Once 7.0.0 has written a new table (which includes the first flush of a new label such as `ResearchPaper`) or a deeply nested `JSON` value, 6.0.0 cannot read it. See [Storage, sessions and configuration](#storage-sessions-and-configuration).
+- **Take a backup. There is no way back without one.** After any writable open by 7.0.0, even one that writes nothing, 6.0.0 and older cannot open the store (``missing field `lance_version` ``). See [Storage, sessions and configuration](#storage-sessions-and-configuration).
 - **If a store has forks, run `uni fork check --path P` of 7.0.0 before the first writable open.** It changes nothing. Compaction in earlier releases could delete files that forks still read; see [Data loss and durability](#data-loss-and-durability).
 - **A vector index that cannot be built is an error**, and cosine and dot searches can return different, correct rows. The first writable open builds vector indexes that earlier releases never built, so it can take longer once. See [Search and vector indexes](#search-and-vector-indexes).
 - **`NOT NULL` is enforced on relationships and over existing rows.** A write that leaves a declared `NOT NULL` property without a value fails with `UniError::Constraint` (Python `UniConstraintError`), also on an edge type and also when the property was declared after rows existed. The schema builder's `.property(...)` declares `NOT NULL`. Declare optional properties with `.property_nullable(...)`, give them a `DEFAULT`, or supply the value.
@@ -36,7 +37,7 @@ come first.
 - **`uni.search` with a precomputed vector.** A `query_text` that nothing reads is refused. Pass `null` as the text, or configure a full-text arm.
 - **Check lists that were stored from a subquery.** Releases 4.0.0 to 6.0.0 stored a wrong value in place of a list of about 1 KB or more that `CALL { }` returned from `collect()` (#372). The list was never stored and cannot be recovered. See [Lists returned by a subquery](#lists-returned-by-a-subquery).
 - **Counts over `JSON` and undeclared properties can drop.** A null counted as a value once it was flushed, in every release up to 6.0.0. See [Values and types](#values-and-types).
-- **`SET n:Label` holds the vertex to the label's constraints**: `UNIQUE`, `NODE KEY`, `EXISTS`, `CHECK` and `NOT NULL`. It checked nothing. Set the properties the label requires in the same `SET` clause or before it.
+- **`SET n:Label` holds the vertex to the label's constraints**: `UNIQUE`, `NODE KEY`, `EXISTS`, `CHECK` and `NOT NULL`. It checked nothing. Set the properties the label requires in the same `SET` clause or before it. Since [7.0.1](RELEASE_NOTES_7.0.1.md) constraints are checked when the statement ends, so a later clause of the statement can set them too.
 - **Constraint messages name the constraint, the value and the holder**, in one wording on every path. Match on `UniError::Constraint`, not on the text.
 - **uni-pydantic declares and enforces more.** `sync_schema()` raises on failure, `unique=True` is a real constraint, stored rows that do not fit their model raise, and `commit()` is one transaction.
 - **Bulk loads fill auto-embedded columns.** Loading into a label with an `embedding` index config needs an embedding runtime, or a vector in every row.
@@ -861,7 +862,7 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 
 ## Known issues
 
-Both are in the storage library that 7.0.0 uses, and are fixed in later versions of it.
+Both are in the storage library that 7.0.0 uses, and are fixed in later versions of it. They hold for 7.0.1 and 7.0.2 as well, which use the same version.
 
 - **A sparse-vector property that some rows lack can become unreadable after a compaction.** It happened in 2 of 5 runs of one test workload. The stored data is intact, and later versions of the storage library read it.
 - **Reading a column that holds few distinct, very large values (around a megabyte each) can reserve far more address space than the data takes**: 12.6 GB in one test, for a store of 6 MiB. Little of it is used, 30 to 160 MiB in our tests. The read fails only where the system refuses so large a request, for example under a limit on virtual memory.

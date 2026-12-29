@@ -2267,6 +2267,17 @@ pub(crate) fn is_flat_column(schema: &arrow_schema::Schema, name: &str) -> bool 
     .is_some()
 }
 
+/// The field of an entity struct that holds the properties without a field of
+/// their own, or `None` if `fields` has none or they are no entity's.
+///
+/// Beside `_all_props`, a field `properties` is a property of a user's.
+pub(crate) fn property_container(fields: &arrow_schema::Fields) -> Option<usize> {
+    ["_all_props", "properties"].iter().find_map(|name| {
+        let (index, field) = fields.find(name)?;
+        (*field.data_type() == DataType::LargeBinary).then_some(index)
+    })
+}
+
 /// Extract a single row from a RecordBatch as a HashMap of column name → Value.
 ///
 /// Used to build parameters for correlated subqueries (Apply, EXISTS).

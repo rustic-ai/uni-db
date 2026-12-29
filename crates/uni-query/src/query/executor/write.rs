@@ -18,8 +18,8 @@ use uni_common::core::id::{Eid, Vid};
 use uni_common::core::name_claims::read_only_name;
 use uni_common::core::names::NameKind;
 use uni_common::core::schema::{
-    Constraint, ConstraintDeclaration, ConstraintTarget, ConstraintType, ScalarIndexConfig,
-    SchemaDraft, SchemaManager, dry_run_draft, no_widening,
+    Constraint, ConstraintDeclaration, ConstraintTarget, ConstraintType, RedeclaredProperty,
+    ScalarIndexConfig, SchemaDraft, SchemaManager, dry_run_draft, no_widening,
 };
 use uni_common::semantics::{equals, push_key};
 use uni_common::{Path, Value};
@@ -1000,13 +1000,15 @@ impl Executor {
 
     pub(crate) async fn execute_create_label(&self, clause: CreateLabel) -> Result<()> {
         let sm = self.storage.schema_manager_arc();
-        if clause.if_not_exists && sm.schema().resolve_label(&clause.name).is_some() {
+        let is_declared = sm.schema().declares_label(&clause.name);
+        if clause.if_not_exists && is_declared {
             return Ok(());
         }
         let types = Self::prevalidate_property_definitions(&clause.properties)?;
         let defaults = self
             .evaluate_property_defaults(&clause.name, &clause.properties, &types)
             .await?;
+        // One that was dropped before has a table already, and no schemaless rows.
         let is_new = sm.schema().resolve_label(&clause.name).is_none();
         // Existing schemaless values must fit the declared types, or the
         // backfill would store them as NULL; refused before anything changes.
@@ -1017,7 +1019,7 @@ impl Executor {
             .zip(&types)
             .map(|(prop, dt)| (prop.name.clone(), dt.clone()))
             .collect();
-        let mut declaration_lock = if is_new {
+        let mut declaration_lock = if !is_declared {
             self.prepare_declaration(&clause.name, DeclaredEntity::Label, &declared)
                 .await?
         } else {
@@ -1253,7 +1255,8 @@ impl Executor {
 
     pub(crate) async fn execute_create_edge_type(&self, clause: CreateEdgeType) -> Result<()> {
         let sm = self.storage.schema_manager_arc();
-        if clause.if_not_exists && sm.schema().resolve_edge_type(&clause.name).is_some() {
+        let is_declared = sm.schema().declares_edge_type(&clause.name);
+        if clause.if_not_exists && is_declared {
             return Ok(());
         }
         let types = Self::prevalidate_property_definitions(&clause.properties)?;
@@ -1268,7 +1271,7 @@ impl Executor {
             .zip(&types)
             .map(|(prop, dt)| (prop.name.clone(), dt.clone()))
             .collect();
-        let mut declaration_lock = if sm.schema().resolve_edge_type(&clause.name).is_some() {
+        let mut declaration_lock = if is_declared {
             None
         } else {
             self.prepare_declaration(&clause.name, DeclaredEntity::EdgeType, &declared)
@@ -1377,15 +1380,23 @@ impl Executor {
         let storage = &*self.storage;
         let sm = storage.schema_manager_arc();
         let sm = &sm;
-        // The other kind where the name is declared only as that.
+        // The other kind where the name is declared only as that. A name that is
+        // declared as neither has nothing to alter: its properties would stay
+        // behind in the catalog without a label.
         let kind = {
             let schema = sm.schema();
-            let is_label = schema.resolve_label(entity_name).is_some();
-            let is_type = schema.resolve_edge_type(entity_name).is_some();
-            match (is_label, is_type) {
-                (true, false) => DeclaredEntity::Label,
-                (false, true) => DeclaredEntity::EdgeType,
-                _ => kind,
+            let is_label = schema.declares_label(entity_name);
+            let is_type = schema.declares_edge_type(entity_name);
+            match (is_label, is_type, kind) {
+                (true, false, _) => DeclaredEntity::Label,
+                (false, true, _) => DeclaredEntity::EdgeType,
+                (true, true, kind) => kind,
+                (false, false, DeclaredEntity::Label) => {
+                    return Err(schema.label_not_found(entity_name).into());
+                }
+                (false, false, DeclaredEntity::EdgeType) => {
+                    return Err(schema.edge_type_not_found(entity_name).into());
+                }
             }
         };
         match action {
@@ -1500,17 +1511,80 @@ impl Executor {
             entity: entity.to_string(),
             property,
             renamed_to,
+            only_unused: false,
         };
         let writer = self
             .writer
             .as_ref()
             .ok_or_else(|| anyhow!("Database is in read-only mode"))?;
-        let running = uni_store::runtime::RunningStatement {
+        writer.change_property(change, self.running()).await
+    }
+
+    /// This statement, for a change that replaces the state of the store.
+    fn running(&self) -> uni_store::runtime::RunningStatement {
+        uni_store::runtime::RunningStatement {
             seen: self.state_seen.clone(),
             transaction: self.transaction_l0_override.clone(),
             view: self.read_snapshot.clone(),
+        }
+    }
+
+    /// Before `plan` announces its schema change: for a `CREATE LABEL` or
+    /// `CREATE EDGE TYPE` of a name that was dropped, takes away what the
+    /// dropped one left; see [`uni_store::Writer::forget_dropped`].
+    ///
+    /// # Errors
+    ///
+    /// The properties are refused, or as `forget_dropped`.
+    pub(crate) async fn forget_dropped_for(
+        &self,
+        plan: &crate::query::planner::LogicalPlan,
+    ) -> Result<()> {
+        use crate::query::planner::LogicalPlan;
+        let (target, properties) = match plan {
+            LogicalPlan::CreateLabel(clause) => (
+                ConstraintTarget::Label(clause.name.clone()),
+                &clause.properties,
+            ),
+            LogicalPlan::CreateEdgeType(clause) => (
+                ConstraintTarget::EdgeType(clause.name.clone()),
+                &clause.properties,
+            ),
+            _ => return Ok(()),
         };
-        writer.change_property(change, running).await
+        let types = Self::prevalidate_property_definitions(properties)?;
+        let properties: Vec<RedeclaredProperty> = properties
+            .iter()
+            .zip(types)
+            .map(|(property, data_type)| RedeclaredProperty {
+                name: property.name.clone(),
+                data_type,
+                nullable: property.nullable,
+            })
+            .collect();
+        self.forget_dropped(&target, &properties).await
+    }
+
+    /// Takes away what the dropped `target` left, before it is declared again
+    /// with `properties`; see [`uni_store::Writer::forget_dropped`].
+    ///
+    /// # Errors
+    ///
+    /// As `forget_dropped`.
+    pub(crate) async fn forget_dropped(
+        &self,
+        target: &ConstraintTarget,
+        properties: &[RedeclaredProperty],
+    ) -> Result<()> {
+        match self.writer.as_ref() {
+            Some(writer) => {
+                writer
+                    .forget_dropped(target, properties, &self.running())
+                    .await
+            }
+            // Read-only: the declaration is refused.
+            None => Ok(()),
+        }
     }
 
     /// For `ADD PROPERTY`: take the writer's declaration lock and flush
@@ -1638,15 +1712,9 @@ impl Executor {
             DeclaredEntity::Label => format!("MATCH (n:{quoted}) RETURN count(n) AS c"),
             DeclaredEntity::EdgeType => format!("MATCH ()-[r:{quoted}]->() RETURN count(r) AS c"),
         };
-        let planner = self.planner_env.with_schema(schema).planner();
-        let plan = planner.plan(uni_cypher::parse(&cypher)?)?;
-        let prop_manager =
-            PropertyManager::new(self.storage.clone(), self.storage.schema_manager_arc(), 0);
-        let batches = self
-            .execute_datafusion(plan, &prop_manager, &uni_common::Params::new())
-            .await?;
         let count = self
-            .record_batches_to_rows(batches)?
+            .rows_of(&cypher)
+            .await?
             .first()
             .and_then(|row| row.get("c"))
             .and_then(Value::as_i64)
@@ -1674,6 +1742,23 @@ impl Executor {
             ));
         }
         Ok(())
+    }
+
+    /// The rows of `cypher`, a read-only query without parameters that this
+    /// statement runs for itself: it sees what the statement sees.
+    ///
+    /// # Errors
+    /// The query cannot be planned or run.
+    pub(crate) async fn rows_of(&self, cypher: &str) -> Result<Vec<HashMap<String, Value>>> {
+        let schema = self.storage.schema_manager().schema();
+        let planner = self.planner_env.with_schema(schema).planner();
+        let plan = planner.plan(uni_cypher::parse(cypher)?)?;
+        let prop_manager =
+            PropertyManager::new(self.storage.clone(), self.storage.schema_manager_arc(), 0);
+        let batches = self
+            .execute_datafusion(plan, &prop_manager, &uni_common::Params::new())
+            .await?;
+        self.record_batches_to_rows(batches)
     }
 
     pub(crate) async fn execute_create_constraint(&self, clause: CreateConstraint) -> Result<()> {
@@ -4212,9 +4297,7 @@ impl Executor {
         // n.confidence = ...`), this collapses N redundant
         // `get_all_vertex_props_with_ctx` + `insert_vertex_with_labels` cycles
         // into one. See profile_test.rs `diag_72_set_data_scale_with_hnsw` for
-        // the measurement, and the plan in
-        // /home/rohit/.claude/plans/plan-and-implement-a-valiant-flame.md
-        // for the rationale.
+        // the measurement.
         //
         // RHS evaluation order is preserved: we evaluate each RHS inline and
         // update the row binding immediately, so a later SetItem on the same

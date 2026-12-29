@@ -12,6 +12,7 @@ pub mod names;
 pub mod neural;
 pub mod prune;
 pub mod result;
+pub mod scoped_names;
 pub mod semiring;
 pub mod top_k_proofs;
 pub mod types;

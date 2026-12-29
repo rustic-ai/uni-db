@@ -16,10 +16,9 @@
 //! accepts a single optional filter. We AND-combine the slice into one
 //! conjunction before forwarding; backends that can't encode the
 //! conjunction signal that via [`FnError::code`] `0x711` per the
-//! Storage contract, and the adapter falls back to an unfiltered scan
-//! plus a DataFusion-side filter applied by the planner (the planner
-//! already wraps `CatalogTable::scan` in a `Filter` node when the
-//! source declines pushdown — see `CatalogVertexScanExec`).
+//! Storage contract, and the adapter falls back to an unfiltered scan,
+//! which the caller filters. The graph engine passes no filters: it
+//! numbers the rows and filters them afterwards (see [`CatalogTable`]).
 //!
 //! Projection / limit: applied client-side on the resulting stream,
 //! after `Storage` returns its batches. Backends that can push these
@@ -78,7 +77,7 @@ use crate::traits::storage::Storage;
 /// `FnError` code reserved by the `Storage` contract for "predicate
 /// cannot be encoded by this backend". When the wrapped storage
 /// returns this, the adapter retries with an unfiltered scan and
-/// trusts the planner to wrap a `Filter` node on top.
+/// trusts the caller to filter the rows.
 pub const STORAGE_FILTER_UNENCODABLE: u32 = 0x711;
 
 /// Adapter that exposes a [`Storage`] plugin as a [`CatalogTable`].
@@ -155,7 +154,7 @@ impl CatalogTable for StorageCatalogTable {
             match storage.read_batch(&table, predicate.as_ref()).await {
                 Ok(s) => Ok(s),
                 // Backend rejected the encoded predicate — retry
-                // unfiltered. Planner-side `Filter` re-applies it.
+                // unfiltered. The caller filters the rows itself.
                 Err(e) if e.code == STORAGE_FILTER_UNENCODABLE => {
                     storage.read_batch(&table, None).await.map_err(fn_err_to_df)
                 }

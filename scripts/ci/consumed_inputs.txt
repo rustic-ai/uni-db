@@ -32,6 +32,8 @@ ignore crates/uni-query/src/query/df_graph/locy_derive.rs refuse_unhonored_parts
 ignore crates/uni-query/src/query/df_graph/locy_derive.rs refuse_unhonored_parts CompiledClause.model_invocations -- taken from YIELD items only; a model call in a DERIVE head is an unknown function there
 ignore crates/uni-query/src/query/df_graph/locy_derive.rs refuse_unhonored_parts CompiledClause.hidden_yield_cols -- columns of a YIELD
 
+destructure crates/uni-common/src/config.rs UniConfig::options Self -- `SHOW CONFIG` answers every option; a new one must be listed there
+ignore crates/uni-common/src/config.rs UniConfig::options Self.partial_lance_writes -- deprecated no-op: nothing is in effect
 destructure crates/uni/src/api/mod.rs UniBuilder::build_holding UniBuilder -- every builder input must be read when the database opens (`schema_file` was not)
 destructure crates/uni-query/src/query/planner.rs plan_schema_command CreateScalarIndex -- `options` (index type) and `where_clause` (refused) were dropped
 destructure crates/uni-query/src/query/planner.rs plan_schema_command CreateVectorIndex -- the only consumer of the VECTOR DDL node; its options go through `vector_ddl_options`

@@ -1,5 +1,7 @@
 # Issue #302: remove Locy's unconditional Candle dependency
 
+> **State on 2026-12-29:** Shipped in 5.0.0.
+
 The local implementation addresses [#302](https://github.com/rustic-ai/uni-db/issues/302)
 without introducing a new feature or removing the public classifier. This report
 describes local source and validation, not merge or release status.

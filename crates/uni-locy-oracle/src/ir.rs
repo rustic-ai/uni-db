@@ -319,6 +319,17 @@ pub struct OracleBest {
     pub criterion: usize,
     /// `ASC` keeps the least criterion, `DESC` the greatest.
     pub ascending: bool,
+    /// The criterion is no column of the rule: every clause yields it as one
+    /// more variable after them, and the fact does not keep it.
+    pub hidden: bool,
+}
+
+impl OracleBest {
+    /// How many variables each clause yields for a rule of `columns` columns.
+    #[must_use]
+    pub fn width(&self, columns: usize) -> usize {
+        columns + usize::from(self.hidden)
+    }
 }
 
 /// A FOLD aggregate the oracle evaluates.

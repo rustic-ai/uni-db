@@ -88,15 +88,16 @@ pub enum LocyCompileError {
     MixedPriority { rule: String },
 
     /// Clauses of one rule state different FOLD, post-FOLD WHERE, REQUIRE or
-    /// BEST BY.
+    /// BEST BY, or different values for a column computed after the FOLD.
     ///
     /// These apply to the whole rule, after its clauses are unioned, so a rule
     /// has one of each. The planner used to take them from the first clause
     /// that folds and silently ignore what any other clause stated.
     #[error(
         "clauses of rule '{rule}' disagree on {part}: {detail}. A rule's FOLD, \
-         post-FOLD WHERE, REQUIRE and BEST BY apply to all of its clauses at \
-         once, so every clause that folds must state the same ones; a clause \
+         post-FOLD WHERE, REQUIRE, BEST BY and the columns computed from the \
+         FOLD apply to all of its clauses at once, so every clause that folds \
+         must state the same ones; a clause \
          without FOLD seeds the fold and states none of them"
     )]
     ClauseMismatch {
@@ -104,6 +105,18 @@ pub enum LocyCompileError {
         part: String,
         detail: String,
     },
+
+    /// A recursive rule states `PRIORITY`.
+    ///
+    /// Its clauses feed one another, so a clause of a lower priority may be what
+    /// derives the fact that a higher one then replaces.
+    #[error(
+        "recursive rule '{rule}' states PRIORITY, which only a non-recursive rule \
+         supports: which clause wins is decided when all facts of the rule are \
+         known, and a recursion reads them before. Give the PRIORITY to a \
+         non-recursive rule that reads this one"
+    )]
+    PriorityInRecursion { rule: String },
 
     /// A FOLD aggregate in a recursive rule uses `DISTINCT`.
     ///

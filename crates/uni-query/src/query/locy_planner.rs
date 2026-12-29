@@ -11,7 +11,7 @@
 //! `ABDUCE`, `EXPLAIN`) are dispatched by the orchestrator after strata evaluation;
 //! dedicated command plan building is a future enhancement.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -946,18 +946,12 @@ fn infer_expr_type(expr: &Expr, node_vars: &HashSet<String>) -> DataType {
         // `datetime::duration_component` returns `Value::Int`, so typing these
         // `Float64` made `derived` report `20.0` where the value is `20`.
         //
-        // Restricted to a computed object on purpose: `n.days` is an ordinary
+        // Restricted to a computed duration on purpose: `n.days` is an ordinary
         // node property whose type the schema decides, `n.m.days` may be a key
-        // of a map, and a column that merely happens to be called `days` must
-        // not be forced to Int64.
+        // of a map, and `head(collect(n)).days` is a property again.
         Expr::Property(object, prop)
-            if !matches!(
-                object.as_ref(),
-                Expr::Variable(_)
-                    | Expr::Property(..)
-                    | Expr::ArrayIndex { .. }
-                    | Expr::Parameter(_)
-            ) && uni_query_functions::datetime::is_duration_accessor(prop) =>
+            if uni_query_functions::datetime::is_duration_accessor(prop)
+                && uni_query_functions::df_expr::is_computed_duration(object) =>
         {
             DataType::Int64
         }
@@ -1056,12 +1050,12 @@ fn infer_expr_type(expr: &Expr, node_vars: &HashSet<String>) -> DataType {
 
 use super::df_graph::common::build_edge_list_field;
 use super::df_graph::locy_fixpoint::{DerivedScanEntry, DerivedScanRegistry, DerivedScanView};
-use super::locy_names::{OuterNames, replace_outer_names};
+use super::locy_names::{OuterNames, reads_plain_columns, replace_outer_names};
 use super::planner::{LogicalPlan, QueryPlanner, WhereScope};
 use super::planner_locy_types::{
     DERIV_EVENT_COL, DERIV_ISNOT_COL_PREFIX, DERIV_ISPROB_COL_PREFIX, DERIV_ISREF_COL_PREFIX,
-    FOLD_DISCRIMINATOR_COL_PREFIX, ISNOT_VID_COL_PREFIX, ISPROB_COL_PREFIX, LIN_EVENT_COL,
-    LIN_NOT_COL_PREFIX, LIN_PROB_COL_PREFIX, LIN_REF_COL_PREFIX, LIN_SUP_COL_PREFIX,
+    DERIV_RANK_COL_PREFIX, FOLD_DISCRIMINATOR_COL_PREFIX, ISNOT_VID_COL_PREFIX, ISPROB_COL_PREFIX,
+    LIN_EVENT_COL, LIN_NOT_COL_PREFIX, LIN_PROB_COL_PREFIX, LIN_REF_COL_PREFIX, LIN_SUP_COL_PREFIX,
     LIN_SUPP_COL_PREFIX, LocyClausePlan, LocyCommand, LocyIsRef, LocyRulePlan, LocyStratum,
     LocyYieldColumn, NegatedLineageRef, NegationKey, PositiveProbRef, ProbRead, SupportRef,
 };
@@ -1126,6 +1120,7 @@ fn reused_stratum_stub(stratum: &Stratum) -> LocyStratum {
                 having: Vec::new(),
                 best_by_criteria: Vec::new(),
                 yield_projection: Vec::new(),
+                node_keys: Vec::new(),
                 deriv_columns: Vec::new(),
             })
             .collect(),
@@ -1231,7 +1226,144 @@ fn derivation_discriminator_columns(
         ));
         columns.push((slot.prob_column(), DataType::Float64));
     }
+    columns.extend(
+        rank_columns(rule, rule_catalog)
+            .into_iter()
+            .filter(|rank| rank.hidden)
+            .map(|rank| (rank.name, DataType::LargeBinary)),
+    );
     columns
+}
+
+/// The column that holds one `BEST BY` criterion of a rule without FOLD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RankColumn {
+    name: String,
+    ascending: bool,
+    /// Whether no YIELD column holds the criterion, so that every clause
+    /// projects it beside them (see [`DERIV_RANK_COL_PREFIX`]).
+    hidden: bool,
+    /// The rule's PROB column, where the probabilities its clauses reference
+    /// are multiplied into it after their bodies have run ([`refined_prob`]).
+    refined: Option<String>,
+}
+
+/// The PROB column of `rule` if some clause references a rule with one, by
+/// `IS` or `IS NOT`: the referenced probabilities are multiplied into it after
+/// the clause's body, so it does not hold what the clause yields.
+fn refined_prob<'r>(
+    rule: &'r CompiledRule,
+    rule_catalog: &HashMap<String, CompiledRule>,
+) -> Option<&'r str> {
+    let column = rule.yield_schema.iter().find(|c| c.is_prob)?;
+    let references = rule.clauses.iter().flat_map(|c| &c.where_conditions);
+    references
+        .filter_map(|condition| match condition {
+            RuleCondition::IsReference(r) => rule_catalog.get(&r.rule_name.to_string()),
+            _ => None,
+        })
+        .any(|target| target.yield_schema.iter().any(|c| c.is_prob))
+        .then_some(column.name.as_str())
+}
+
+/// The YIELD expression of `clause` for the column `name`.
+fn yielded_as<'c>(clause: &'c CompiledClause, name: &str) -> Option<&'c Expr> {
+    let RuleOutput::Yield(yc) = &clause.output else {
+        return None;
+    };
+    resolve_yield_column_names(&yc.items)
+        .iter()
+        .position(|column| column == name)
+        .map(|i| &yc.items[i].expr)
+}
+
+/// Where each `BEST BY` criterion of `rule` is found in its rows, for all
+/// clauses alike: they are ranked together.
+///
+/// A column's name written on its own is that column. Any other criterion is a
+/// YIELD column only where every clause yields the criterion itself under that
+/// name; two clauses may yield different values under one. Taken by its last
+/// name instead, `BEST BY e.c` ranked by `b.c AS c`.
+///
+/// Empty for a rule with a FOLD, whose facts have one row per KEY (see
+/// [`fold_prune_criterion`]), and for one that only derives, which has no KEY.
+fn rank_columns(
+    rule: &CompiledRule,
+    rule_catalog: &HashMap<String, CompiledRule>,
+) -> Vec<RankColumn> {
+    if rule.yield_schema.is_empty() || rule.clauses.iter().any(|c| !c.fold.is_empty()) {
+        return Vec::new();
+    }
+    let Some(best_by) = rule.clauses.first().and_then(|c| c.best_by.as_ref()) else {
+        return Vec::new();
+    };
+    let refined = refined_prob(rule, rule_catalog);
+    let holds = |column: &str, i: usize| {
+        rule.clauses.iter().all(|clause| {
+            let criterion = clause.best_by.as_ref().and_then(|b| b.items.get(i));
+            criterion.is_some_and(|item| {
+                yielded_as(clause, column).is_some_and(|expr| expr.is_same(&item.expr))
+            })
+        })
+    };
+    best_by
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let own_name = rule
+                .yield_schema
+                .iter()
+                .find(|c| matches!(&item.expr, Expr::Variable(v) if *v == c.name));
+            let column = own_name.or_else(|| {
+                rule.yield_schema
+                    .iter()
+                    .find(|c| refined != Some(c.name.as_str()) && holds(&c.name, i))
+            });
+            RankColumn {
+                name: column
+                    .map_or_else(|| format!("{DERIV_RANK_COL_PREFIX}{i}"), |c| c.name.clone()),
+                ascending: item.ascending,
+                hidden: column.is_none(),
+                refined: refined.map(str::to_string),
+            }
+        })
+        .collect()
+}
+
+/// The column by which the fixpoint may keep one row per KEY of a recursive
+/// rule with a FOLD, and whether it ascends.
+///
+/// Its facts have one row per KEY, among which `BEST BY` has nothing to
+/// choose. But where the best value is the one the rule folds to, a `MIN`
+/// ranked ascending or a `MAX` descending, no other row is needed, and without
+/// them a recursion over a cycle ends. Any other fold needs all its rows:
+/// keeping one, `COUNT` counted 1. So does a second fold, and a PRIORITY.
+///
+/// The column is the fold's input, which the rows carry under the FOLD
+/// variable until the fold runs.
+fn fold_prune_criterion(rule: &CompiledRule, is_recursive: bool) -> Option<(String, bool)> {
+    if !is_recursive || rule.clauses.iter().any(|c| c.priority.is_some()) {
+        return None;
+    }
+    let clause = rule.clauses.iter().find(|c| !c.fold.is_empty())?;
+    let [fold] = clause.fold.as_slice() else {
+        return None;
+    };
+    let item = clause.best_by.as_ref()?.items.first()?;
+    let Expr::Variable(name) = &item.expr else {
+        return None;
+    };
+    let folded = |expr: &Expr| matches!(expr, Expr::Variable(v) if *v == fold.name);
+    if !folded(yielded_as(clause, name).unwrap_or(&item.expr)) {
+        return None;
+    }
+    let ascending = match fold_function_name(&fold.aggregate)?.as_str() {
+        "MIN" | "MMIN" => true,
+        "MAX" | "MMAX" => false,
+        _ => return None,
+    };
+    (item.ascending == ascending).then(|| (fold.name.clone(), ascending))
 }
 
 /// Whether any fact of a planned program can share a proof with another row or
@@ -1359,7 +1491,7 @@ struct SupportSlot {
 }
 
 impl SupportSlot {
-    /// The hidden column carrying the hash of the referenced fact's KEY.
+    /// The hidden column carrying the hash that names the referenced fact.
     fn key_column(&self) -> String {
         format!(
             "{LIN_SUP_COL_PREFIX}{}_{}",
@@ -2014,7 +2146,7 @@ fn clause_column_types(
 }
 
 /// The type each FOLD-output column carries *before* the fold, keyed by the
-/// rule's yield column name.
+/// rule's yield column name, or the FOLD's own where it is not yielded.
 ///
 /// A FOLD aggregates every row of its rule per KEY, including the rows of a
 /// clause with no FOLD that yields the same column: such a clause seeds the
@@ -2045,29 +2177,39 @@ fn fold_input_column_types(
             .into_iter()
             .zip(yc.items.iter())
             .collect();
-    rule.yield_schema
+    let type_of = |fold_name: &str| {
+        infer_yield_type(
+            fold_name,
+            fold_clause,
+            &node_vars,
+            &fold_names,
+            &HashMap::new(),
+            rule_catalog,
+            false,
+            schema,
+            &var_labels,
+        )
+    };
+    let yielded = rule
+        .yield_schema
         .iter()
         .filter_map(|col| item_by_name.get(&col.name).map(|item| (col, *item)))
-        .filter_map(|(col, item)| {
-            let Expr::Variable(fold_name) = &item.expr else {
-                return None;
-            };
-            fold_names.contains(fold_name.as_str()).then(|| {
-                let ty = infer_yield_type(
-                    fold_name,
-                    fold_clause,
-                    &node_vars,
-                    &fold_names,
-                    &HashMap::new(),
-                    rule_catalog,
-                    false,
-                    schema,
-                    &var_labels,
-                );
-                (col.name.clone(), ty)
-            })
+        .filter_map(|(col, item)| match &item.expr {
+            Expr::Variable(v) if fold_names.contains(v.as_str()) => {
+                Some((col.name.clone(), type_of(v)))
+            }
+            _ => None,
+        });
+    // An output that is not yielded has a column too, under its own name.
+    let hidden = fold_names
+        .iter()
+        .filter(|name| {
+            !item_by_name
+                .values()
+                .any(|item| matches!(&item.expr, Expr::Variable(v) if v == *name))
         })
-        .collect()
+        .map(|name| ((*name).to_string(), type_of(name)));
+    yielded.chain(hidden).collect()
 }
 
 struct ClauseCtx<'a> {
@@ -2110,6 +2252,8 @@ struct ClauseCtx<'a> {
     /// across all its clauses (see [`support_slots`]). Every clause projects
     /// every slot's columns, NULL outside the slot's own clause.
     support_slots: &'a [SupportSlot],
+    /// Where the rule's rows hold its `BEST BY` criteria (see [`rank_columns`]).
+    rank_columns: &'a [RankColumn],
 }
 
 impl<'a> LocyPlanBuilder<'a> {
@@ -2276,6 +2420,9 @@ impl<'a> LocyPlanBuilder<'a> {
         classifier_cache: Option<Arc<uni_locy::ModelInvocationCache>>,
         classifier_provenance_store: Option<Arc<uni_locy::NeuralProvenanceStore>>,
     ) -> Result<LogicalPlan> {
+        // The exact semiring means exact inference, whichever of the two
+        // settings the caller made.
+        let exact_probability = exact_probability || semiring_kind.is_exact();
         let mut strata = Vec::with_capacity(compiled.strata.len());
 
         let classifiers = ClassifierContext {
@@ -2432,6 +2579,7 @@ impl<'a> LocyPlanBuilder<'a> {
 
         let prob_slots = prob_ref_slots(rule, rule_catalog, self.provenance);
         let support_slots = support_slots(rule, rule_catalog, self.provenance);
+        let rank_columns = rank_columns(rule, rule_catalog);
         let lineage = rule_lineage_mode(rule, self.provenance);
         let lineage_prob_column = (lineage != LineageMode::None)
             .then(|| prefold_prob_column(rule))
@@ -2462,6 +2610,7 @@ impl<'a> LocyPlanBuilder<'a> {
                     lineage_prob_column: lineage_prob_column.as_deref(),
                     transient_lineage: lineage == LineageMode::Transient,
                     support_slots: &support_slots,
+                    rank_columns: &rank_columns,
                 },
                 classifiers,
             )?);
@@ -2521,17 +2670,44 @@ impl<'a> LocyPlanBuilder<'a> {
             .unwrap_or_default();
         // Build fold_name → yield_alias substitution map for HAVING / BEST BY
         // expressions that reference FOLD outputs by their original name.
-        let fold_alias_subs: HashMap<String, String> = fold_bindings
+        let mut fold_alias_subs: HashMap<String, String> = fold_bindings
             .iter()
             .filter(|(name, alias, _)| name != alias)
             .map(|(name, alias, _)| (name.clone(), alias.clone()))
             .collect();
+        // A body variable that is a KEY is the KEY's column there, too, unless
+        // its name is another column of the groups.
+        if let Some(RuleOutput::Yield(yc)) = fold_clause.map(|c| &c.output) {
+            let is_group_column = |name: &str| {
+                rule.yield_schema.iter().any(|c| c.is_key && c.name == name)
+                    || fold_bindings
+                        .iter()
+                        .any(|(fold, alias, _)| fold == name || alias == name)
+            };
+            for (column, item) in resolve_yield_column_names(&yc.items).iter().zip(&yc.items) {
+                if let Expr::Variable(variable) = &item.expr
+                    && item.is_key
+                    && !is_group_column(variable)
+                {
+                    fold_alias_subs.insert(variable.clone(), column.clone());
+                }
+            }
+        }
+        // Every column of the FOLD's output, which a subquery may read.
+        let post_fold_names: HashSet<&str> = rule
+            .yield_schema
+            .iter()
+            .map(|yc| yc.name.as_str())
+            .chain(fold_bindings.iter().map(|(_, alias, _)| alias.as_str()))
+            .collect();
+        let after_fold =
+            |expr: Expr| substitute_fold_aliases(expr, &fold_alias_subs, &post_fold_names);
 
         let having = fold_clause
             .map(|c| {
                 c.having
                     .iter()
-                    .map(|expr| substitute_fold_aliases(expr.clone(), &fold_alias_subs))
+                    .map(|expr| after_fold(expr.clone()))
                     .collect()
             })
             .unwrap_or_default();
@@ -2542,24 +2718,16 @@ impl<'a> LocyPlanBuilder<'a> {
             .map(|c| {
                 c.require
                     .iter()
-                    .map(|expr| substitute_fold_aliases(expr.clone(), &fold_alias_subs))
+                    .map(|expr| after_fold(expr.clone()))
                     .collect()
             })
             .unwrap_or_default();
-        let best_by_criteria = fold_clause
-            .and_then(|c| c.best_by.as_ref())
-            .map(|bb| {
-                bb.items
-                    .iter()
-                    .map(|item| {
-                        (
-                            substitute_fold_aliases(item.expr.clone(), &fold_alias_subs),
-                            item.ascending,
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let best_by_criteria = rank_columns
+            .iter()
+            .map(|rank| (rank.name.clone(), rank.ascending))
+            .chain(fold_prune_criterion(rule, is_recursive))
+            .map(|(column, ascending)| (Expr::Variable(column), ascending))
+            .collect();
 
         let fold_output_names: HashSet<&str> = fold_clause
             .map(|c| c.fold.iter().map(|fb| fb.name.as_str()).collect())
@@ -2611,7 +2779,8 @@ impl<'a> LocyPlanBuilder<'a> {
         // projection`). Only populated when at least one column is such a
         // computed expression; otherwise the common path is unchanged (FoldExec
         // output already matches `yield_schema`).
-        let yield_item_exprs: HashMap<String, &Expr> = match first_clause.map(|c| &c.output) {
+        // From the clause that folds: one that seeds the fold yields values.
+        let yield_item_exprs: HashMap<String, &Expr> = match fold_clause.map(|c| &c.output) {
             Some(RuleOutput::Yield(yc)) => resolve_yield_column_names(&yc.items)
                 .into_iter()
                 .zip(yc.items.iter())
@@ -2626,7 +2795,19 @@ impl<'a> LocyPlanBuilder<'a> {
                         && !matches!(e, Expr::Variable(v) if fold_output_names.contains(v.as_str()))
                 })
         });
-        let yield_projection: Vec<(String, Expr)> = if has_computed_fold_expr {
+        // The FOLD emits the KEY, then its outputs in FOLD order, each under
+        // one name. A YIELD in another order, or one that shows an output
+        // twice or not at all, needs the projection too: a rule that
+        // references the facts reads them by position, so it read `u` as `t`,
+        // or found a column too many.
+        let folds_as_yielded = yield_schema
+            .iter()
+            .filter(|yc| !yc.is_key)
+            .map(|yc| &yc.name)
+            .eq(fold_bindings.iter().map(|(_, alias, _)| alias));
+        let needs_projection =
+            has_computed_fold_expr || (!fold_bindings.is_empty() && !folds_as_yielded);
+        let yield_projection: Vec<(String, Expr)> = if needs_projection {
             yield_schema
                 .iter()
                 .map(|yc| {
@@ -2639,7 +2820,7 @@ impl<'a> LocyPlanBuilder<'a> {
                         Expr::Variable(yc.name.clone())
                     } else {
                         match yield_item_exprs.get(&yc.name) {
-                            Some(e) => substitute_fold_aliases((*e).clone(), &fold_alias_subs),
+                            Some(e) => after_fold((*e).clone()),
                             None => Expr::Variable(yc.name.clone()),
                         }
                     };
@@ -2649,6 +2830,14 @@ impl<'a> LocyPlanBuilder<'a> {
         } else {
             Vec::new()
         };
+        let node_keys = post_fold_node_keys(
+            rule,
+            rule_catalog,
+            require
+                .iter()
+                .chain(&having)
+                .chain(yield_projection.iter().map(|(_, expr)| expr)),
+        )?;
 
         Ok(LocyRulePlan {
             name: rule.name.clone(),
@@ -2660,6 +2849,7 @@ impl<'a> LocyPlanBuilder<'a> {
             having,
             best_by_criteria,
             yield_projection,
+            node_keys,
             deriv_columns,
         })
     }
@@ -2918,7 +3108,10 @@ impl<'a> LocyPlanBuilder<'a> {
                     scan_schema
                         .fields()
                         .iter()
-                        .map(|f| f.name().clone())
+                        .zip(handle.schema.fields())
+                        // What ranks a fact is not part of which fact it is.
+                        .filter(|(_, own)| !own.name().starts_with(DERIV_RANK_COL_PREFIX))
+                        .map(|(f, _)| f.name().clone())
                         .collect(),
                 );
             }
@@ -3374,24 +3567,47 @@ impl<'a> LocyPlanBuilder<'a> {
                 })
                 .flatten()
         };
-        let ordered_cols: Vec<(&YieldColumn, &String)> = yield_cols
+        let seeds = clause.fold.is_empty() && !yield_cols.is_empty();
+        let ordered_cols: Vec<(Option<&YieldColumn>, &String)> = yield_cols
             .iter()
             .filter(|yc| seeded_name(yc).is_none())
-            .map(|yc| (yc, &yc.name))
-            .chain(ctx.fold_layout.iter().filter_map(|(fold_var, yield_name)| {
-                let yc = yield_cols.iter().find(|yc| &yc.name == yield_name)?;
-                seeded_name(yc).map(|_| (yc, fold_var))
-            }))
+            .map(|yc| (Some(yc), &yc.name))
+            .chain(
+                ctx.fold_layout
+                    .iter()
+                    .filter(|_| seeds)
+                    .map(|(fold_var, yield_name)| {
+                        let yc = yield_cols.iter().find(|yc| &yc.name == yield_name);
+                        (yc, fold_var)
+                    }),
+            )
             .collect();
         for (yc, column_name) in ordered_cols {
-            let expr = if let Some(along_expr) = rewritten_along.get(yc.name.as_str()) {
-                scope.top_level(along_expr.clone())
-            } else if fold_output_names.contains(yc.name.as_str()) {
+            let Some(yc) = yc else {
+                // A FOLD whose output the rule does not yield has no seed: the
+                // clause's rows hold a NULL there, which the aggregate skips.
+                projections.push((
+                    Expr::Literal(CypherLiteral::Null),
+                    Some(column_name.clone()),
+                ));
+                target_types.push(
+                    ctx.seed_types
+                        .get(column_name)
+                        .cloned()
+                        .unwrap_or(DataType::Float64),
+                );
+                continue;
+            };
+            // The FOLD comes first: `ALONG d = .. FOLD d = MIN(d)` has the
+            // ALONG value as the input the pass below projects under `d`.
+            let expr = if fold_output_names.contains(yc.name.as_str()) {
                 // FOLD output column — produced by FoldExec after aggregation.
                 // Its input column is projected separately (see the FOLD-input
                 // pass below) AS the FOLD variable name, independent of any
                 // YIELD alias, so the runtime always resolves it by name.
                 continue;
+            } else if let Some(along_expr) = rewritten_along.get(yc.name.as_str()) {
+                scope.top_level(along_expr.clone())
             } else if let Some(orig_expr) = yield_expr_map.get(&yc.name) {
                 // A YIELD expression that references a FOLD output must NOT be
                 // projected in the pre-fold body: a bare fold-output variable
@@ -3400,7 +3616,8 @@ impl<'a> LocyPlanBuilder<'a> {
                 // is produced by the post-fold projection stage. Either way the
                 // aggregate does not exist here yet.
                 let inlined = substitute_along_vars((*orig_expr).clone(), &rewritten_along);
-                if expr_references_fold_output(&inlined, &fold_output_names) {
+                // A KEY groups the FOLD's rows, so it is computed before it.
+                if !yc.is_key && expr_references_fold_output(&inlined, &fold_output_names) {
                     continue;
                 }
                 project((*orig_expr).clone())?
@@ -3726,6 +3943,43 @@ impl<'a> LocyPlanBuilder<'a> {
                 transient_prob_projections.push((Expr::Variable(prob), slot.prob_column()));
             }
         }
+        // The BEST BY criteria no YIELD column holds, in the order of
+        // `derivation_discriminator_columns`. Every clause projects them, one
+        // with an `IS NOT` too: the rows of all clauses are ranked together.
+        let criteria = clause.best_by.iter().flat_map(|b| &b.items);
+        for (rank, item) in ctx.rank_columns.iter().zip(criteria) {
+            if !rank.hidden {
+                continue;
+            }
+            // A YIELD alias in the criterion is its YIELD expression. A name of
+            // the body, or of ALONG, comes before an alias.
+            let reads_refined = Cell::new(false);
+            let names = OuterNames {
+                replace: &|name| {
+                    if projection_scope.source(name).is_some() {
+                        return None;
+                    }
+                    let expr = yield_expr_map.get(name)?;
+                    if rank.refined.as_deref() == Some(name) {
+                        reads_refined.set(true);
+                    }
+                    Some((*expr).clone())
+                },
+                bound: &|name| projection_scope.source(name).is_some(),
+            };
+            let criterion = replace_outer_names(item.expr.clone(), names);
+            if let Some(prob) = &rank.refined
+                && reads_refined.get()
+            {
+                bail!(
+                    "BEST BY computes with the PROB column `{prob}` of its rule, into which the \
+                     probabilities of the referenced facts are multiplied only later. Rank by \
+                     `{prob}` alone"
+                );
+            }
+            projections.push((project(criterion)?, Some(rank.name.clone())));
+            target_types.push(DataType::LargeBinary);
+        }
         // The provenance-only columns of the references no slot above names
         // a fact for (see `SupportSlot`), typed NULL outside their own clause
         // so the clauses stay union-compatible.
@@ -3740,10 +3994,14 @@ impl<'a> LocyPlanBuilder<'a> {
                     let target = rule_catalog.get(&ref_binding.rule).with_context(|| {
                         format!("IS-reference to unknown rule '{}'", ref_binding.rule)
                     })?;
+                    // One KEY is one fact only behind a FOLD; elsewhere every
+                    // column names it. Not the PROB one, which exact inference
+                    // corrects between deriving a fact and reading it.
+                    let folds = target.clauses.iter().any(|c| !c.fold.is_empty());
                     let keys: Vec<Expr> = target
                         .yield_schema
                         .iter()
-                        .filter(|c| c.is_key)
+                        .filter(|c| if folds { c.is_key } else { !c.is_prob })
                         .map(|c| Expr::Variable(format!("{}{}", ref_binding.prefix, c.name)))
                         .collect();
                     let prob = target
@@ -3814,53 +4072,19 @@ impl<'a> LocyPlanBuilder<'a> {
             projections.push((expr, Some(hidden)));
         }
 
-        // BEST BY over names the projection does not keep (a property of a
-        // MATCH variable, a referenced value column): each such criterion is
-        // projected under a hidden `__bestby_{i}` column, ranked on, and
-        // stripped once BEST BY has run. Only for non-FOLD clauses; see Step 8.
-        let projected_names: Vec<String> = projections
-            .iter()
-            .filter_map(|(_, alias)| alias.clone())
-            .collect();
-        let yield_names: HashSet<&str> = yield_cols.iter().map(|yc| yc.name.as_str()).collect();
-        let mut best_by_criteria: Option<Vec<(Expr, bool)>> = None;
-        let mut best_by_hidden = false;
-        // Not for a clause with an `IS NOT` either: the fixpoint anti-joins
-        // (or multiplies in the complement) *after* the body, so ranking here
-        // kept the best row per KEY before negation removed it, and the
-        // runner-up that survives negation was already gone — a silent wrong
-        // answer, under full and semi-naive feeding alike (found by the P5
-        // oracle families). The rule-level BEST BY (`merge_best_by` in a
-        // recursive stratum, the post-fixpoint chain otherwise) ranks after
-        // negation; the body ranking is only an early prune.
+        // The rule-level BEST BY (`merge_best_by` in a recursive stratum, the
+        // post-fixpoint chain otherwise) ranks the rows of all clauses; the
+        // body's own is only an early prune. Not for a clause with an `IS
+        // NOT`: the fixpoint anti-joins (or multiplies in the complement)
+        // *after* the body, so ranking here kept the best row per KEY before
+        // negation removed it, and the runner-up that survives negation was
+        // already gone — a silent wrong answer, under full and semi-naive
+        // feeding alike (found by the P5 oracle families). Nor for a rule that
+        // references probabilities, which are multiplied in after the body
+        // too: the best row before that need not be the best after.
         let negates = binding.refs.iter().any(|r| r.negated);
-        if let Some(best_by) = clause
-            .best_by
-            .as_ref()
-            .filter(|_| clause.fold.is_empty() && !negates)
-        {
-            let mut criteria = Vec::with_capacity(best_by.items.len());
-            for (i, item) in best_by.items.iter().enumerate() {
-                let reads_yield_only =
-                    unbound_name(&item.expr, |name| yield_names.contains(name)).is_none();
-                if reads_yield_only {
-                    criteria.push((item.expr.clone(), item.ascending));
-                    continue;
-                }
-                // A YIELD alias the criterion names is its YIELD expression.
-                let inlined = map_variables(item.expr.clone(), &|name| {
-                    if projection_scope.source(name).is_some() || !yield_names.contains(name) {
-                        return None;
-                    }
-                    yield_expr_map.get(name).map(|e| (*e).clone())
-                });
-                let hidden = format!("__bestby_{i}");
-                projections.push((project(inlined)?, Some(hidden.clone())));
-                best_by_hidden = true;
-                criteria.push((Expr::Variable(hidden), item.ascending));
-            }
-            best_by_criteria = Some(criteria);
-        }
+        let refined = ctx.rank_columns.iter().any(|rank| rank.refined.is_some());
+        let prunes = !ctx.rank_columns.is_empty() && !negates && !refined;
 
         // Phase B A4 follow-up: when the clause has neural-model
         // invocations (extracted from YIELD / ALONG / FOLD positions
@@ -3958,8 +4182,8 @@ impl<'a> LocyPlanBuilder<'a> {
         // per-row input column, pruning rows before aggregation and corrupting
         // the result (and, for a renamed aggregate, referencing a column that
         // only exists pre-fold). There is no sensible pre-fold reading of
-        // "best by an aggregate", so skip it for FOLD clauses.
-        if let Some(criteria) = best_by_criteria {
+        // "best by an aggregate", so a rule that folds has no rank columns.
+        if prunes {
             let key_columns: Vec<String> = yield_cols
                 .iter()
                 .filter(|yc| yc.is_key)
@@ -3969,20 +4193,12 @@ impl<'a> LocyPlanBuilder<'a> {
             plan = LogicalPlan::LocyBestBy {
                 input: Box::new(plan),
                 key_columns,
-                criteria,
+                criteria: ctx
+                    .rank_columns
+                    .iter()
+                    .map(|rank| (Expr::Variable(rank.name.clone()), rank.ascending))
+                    .collect(),
             };
-            if best_by_hidden {
-                // Strip the hidden criterion columns: every other column
-                // passes through by its exact name.
-                plan = LogicalPlan::LocyProject {
-                    input: Box::new(plan),
-                    projections: projected_names
-                        .into_iter()
-                        .map(|name| (Expr::Variable(name.clone()), Some(name)))
-                        .collect(),
-                    target_types: Vec::new(),
-                };
-            }
         }
 
         // Structural guard (issue #300): every name the body reads is a column
@@ -4665,18 +4881,6 @@ fn map_variables(expr: Expr, f: &dyn Fn(&str) -> Option<Expr>) -> Expr {
     }
 }
 
-/// Rename `Variable` nodes according to a name -> name map.
-///
-/// The body of [`substitute_fold_aliases`].
-fn rename_variables(expr: Expr, renames: &HashMap<String, String>) -> Expr {
-    if renames.is_empty() {
-        return expr;
-    }
-    map_variables(expr, &|name| {
-        renames.get(name).map(|n| Expr::Variable(n.clone()))
-    })
-}
-
 /// Substitute `Variable(name)` nodes matching ALONG binding names with their
 /// rewritten expressions, inlining the underlying expression.
 ///
@@ -4690,32 +4894,81 @@ fn substitute_along_vars(expr: Expr, along: &HashMap<&str, Expr>) -> Expr {
     map_variables(expr, &|name| along.get(name).cloned())
 }
 
-/// Rename FOLD output variables to their YIELD aliases in HAVING / BEST BY exprs.
+/// Rename FOLD output and KEY variables to their YIELD aliases in HAVING / BEST BY exprs.
 ///
 /// When a FOLD binding is aliased (`FOLD n = COUNT(*)` with `YIELD ... n AS support`),
 /// HAVING and BEST BY reference `n` but after FoldExec the column is named `support`;
-/// this rewrites `Variable("n")` → `Variable("support")`. Exhaustive over all `Expr`
-/// variants via [`map_variables`], so a fold output nested in `CASE`/`IN`/etc. is
-/// also renamed.
-fn substitute_fold_aliases(expr: Expr, aliases: &HashMap<String, String>) -> Expr {
-    rename_variables(expr, aliases)
+/// this rewrites `Variable("n")` → `Variable("support")`, at any depth
+/// ([`replace_outer_names`]): in a `CASE`, a comprehension or a subquery too.
+/// `columns` are the names a subquery finds outside.
+fn substitute_fold_aliases(
+    expr: Expr,
+    aliases: &HashMap<String, String>,
+    columns: &HashSet<&str>,
+) -> Expr {
+    if aliases.is_empty() {
+        return expr;
+    }
+    let names = OuterNames {
+        replace: &|name| aliases.get(name).map(|n| Expr::Variable(n.clone())),
+        bound: &|name| columns.contains(name),
+    };
+    replace_outer_names(expr, names)
 }
 
-/// Return whether `expr` references any FOLD-output variable.
+/// The KEY columns of `rule` that hold nodes, for `exprs`, which stand after
+/// its FOLD.
 ///
-/// Reuses the exhaustive [`map_variables`] walk (the single source of truth for
-/// expression traversal) so every variant — including a variable nested inside
-/// `CASE`/`IN`/a list — is inspected. Used to decide that a YIELD expression
-/// must be produced POST-fold rather than in the pre-fold body.
-fn expr_references_fold_output(expr: &Expr, fold_output_names: &HashSet<&str>) -> bool {
-    let found = std::cell::Cell::new(false);
-    let _ = map_variables(expr.clone(), &|name| {
-        if fold_output_names.contains(name) {
-            found.set(true);
+/// Empty without such expressions, which are the only ones to ask.
+///
+/// # Errors
+///
+/// An expression that reads more of a relationship KEY than its identity: the
+/// groups carry its id alone, and nothing looks a relationship up by it.
+fn post_fold_node_keys<'e>(
+    rule: &CompiledRule,
+    rule_catalog: &HashMap<String, CompiledRule>,
+    exprs: impl Iterator<Item = &'e Expr>,
+) -> Result<Vec<String>> {
+    let mut exprs = exprs.peekable();
+    if exprs.peek().is_none() {
+        return Ok(Vec::new());
+    }
+    let kinds = uni_locy::ColumnKinds::infer(rule_catalog);
+    let keys_of = |kind: ColumnKind| -> Vec<&str> {
+        rule.yield_schema
+            .iter()
+            .filter(|yc| yc.is_key && kinds.kind(&rule.name, &yc.name) == Some(kind))
+            .map(|yc| yc.name.as_str())
+            .collect()
+    };
+    let edges = keys_of(ColumnKind::Edge);
+    for expr in exprs {
+        if reads_plain_columns(expr, &|_| false) {
+            continue;
         }
-        None
-    });
-    found.get()
+        if let Some(edge) = reads_of(expr, edges.iter().copied()).first() {
+            bail!(
+                "rule '{}': an expression after the FOLD reads the relationship KEY `{edge}`, of \
+                 which only its identity is known there. Add what it reads to the KEY, as in \
+                 `YIELD KEY {edge}, KEY {edge}.weight AS weight`, and read that",
+                rule.name
+            );
+        }
+    }
+    Ok(keys_of(ColumnKind::Node)
+        .into_iter()
+        .map(str::to_string)
+        .collect())
+}
+
+/// Return whether `expr` references any FOLD-output variable, at any depth.
+///
+/// Used to decide that a YIELD expression must be produced POST-fold rather
+/// than in the pre-fold body. What a subquery mentions counts ([`reads_of`]):
+/// after the FOLD it answers the same if the name was its own.
+fn expr_references_fold_output(expr: &Expr, fold_output_names: &HashSet<&str>) -> bool {
+    !reads_of(expr, fold_output_names.iter().copied()).is_empty()
 }
 
 /// Map [`LocyBinaryOp`] to Cypher [`BinaryOp`].
@@ -5587,6 +5840,7 @@ mod tests {
                     lineage_prob_column: None,
                     transient_lineage: false,
                     support_slots: &[],
+                    rank_columns: &[],
                 },
                 &test_classifier_ctx(),
             )
@@ -5661,6 +5915,7 @@ mod tests {
                     lineage_prob_column: None,
                     transient_lineage: false,
                     support_slots: &[],
+                    rank_columns: &[],
                 },
                 &test_classifier_ctx(),
             )
@@ -5732,6 +5987,7 @@ mod tests {
                     lineage_prob_column: None,
                     transient_lineage: false,
                     support_slots: &[],
+                    rank_columns: &[],
                 },
                 &test_classifier_ctx(),
             )
@@ -5798,6 +6054,7 @@ mod tests {
                     lineage_prob_column: None,
                     transient_lineage: false,
                     support_slots: &[],
+                    rank_columns: &[],
                 },
                 &test_classifier_ctx(),
             )
@@ -5874,6 +6131,7 @@ mod tests {
                     lineage_prob_column: None,
                     transient_lineage: false,
                     support_slots: &[],
+                    rank_columns: &[],
                 },
                 &test_classifier_ctx(),
             )
@@ -5938,6 +6196,7 @@ mod tests {
                     lineage_prob_column: None,
                     transient_lineage: false,
                     support_slots: &[],
+                    rank_columns: &[],
                 },
                 &test_classifier_ctx(),
             )
@@ -6024,6 +6283,7 @@ mod tests {
                     lineage_prob_column: None,
                     transient_lineage: false,
                     support_slots: &[],
+                    rank_columns: &[],
                 },
                 &test_classifier_ctx(),
             )
@@ -6162,10 +6422,8 @@ mod tests {
         );
     }
 
-    /// `expr_references_fold_output` reuses the same walk, so widening it also
-    /// widens fold-output detection — in the right direction: such expressions
-    /// were already failing at plan time against a column that does not exist
-    /// pre-fold, and are now correctly deferred.
+    /// An expression that reads a FOLD output at any depth cannot be planned
+    /// before the FOLD, where the column does not exist, and is deferred.
     #[test]
     fn expr_references_fold_output_sees_newly_traversed_variants() {
         let mut names = HashSet::new();
@@ -6179,14 +6437,16 @@ mod tests {
             &names
         ));
 
-        // Documented limit: a comprehension body is still not scanned.
+        // The body of a comprehension reads it, unless the loop binds the name.
+        let comprehension = |variable: &str| Expr::ListComprehension {
+            variable: variable.into(),
+            list: Box::new(Expr::Variable("xs".into())),
+            where_clause: None,
+            map_expr: Box::new(Expr::Variable("total".into())),
+        };
+        assert!(expr_references_fold_output(&comprehension("x"), &names));
         assert!(!expr_references_fold_output(
-            &Expr::ListComprehension {
-                variable: "x".into(),
-                list: Box::new(Expr::Variable("xs".into())),
-                where_clause: None,
-                map_expr: Box::new(Expr::Variable("total".into())),
-            },
+            &comprehension("total"),
             &names
         ));
     }
@@ -6255,6 +6515,7 @@ mod tests {
                     lineage_prob_column: None,
                     transient_lineage: false,
                     support_slots: &[],
+                    rank_columns: &[],
                 },
                 &test_classifier_ctx(),
             )
@@ -6324,6 +6585,7 @@ mod tests {
                     lineage_prob_column: None,
                     transient_lineage: false,
                     support_slots: &[],
+                    rank_columns: &[],
                 },
                 &test_classifier_ctx(),
             )
@@ -6391,6 +6653,7 @@ mod tests {
                     lineage_prob_column: None,
                     transient_lineage: false,
                     support_slots: &[],
+                    rank_columns: &[],
                 },
                 &test_classifier_ctx(),
             )
@@ -6465,6 +6728,12 @@ mod tests {
                     lineage_prob_column: None,
                     transient_lineage: false,
                     support_slots: &[],
+                    rank_columns: &[RankColumn {
+                        name: "cost".to_string(),
+                        ascending: true,
+                        hidden: false,
+                        refined: None,
+                    }],
                 },
                 &test_classifier_ctx(),
             )
@@ -6512,6 +6781,7 @@ mod tests {
                     lineage_prob_column: None,
                     transient_lineage: false,
                     support_slots: &[],
+                    rank_columns: &[],
                 },
                 &test_classifier_ctx(),
             )
@@ -6602,6 +6872,7 @@ mod tests {
                     lineage_prob_column: None,
                     transient_lineage: false,
                     support_slots: &[],
+                    rank_columns: &[],
                 },
                 &test_classifier_ctx(),
             )
@@ -7378,6 +7649,7 @@ mod tests {
                 lineage_prob_column: None,
                 transient_lineage: false,
                 support_slots: &[],
+                rank_columns: &[],
             },
             &test_classifier_ctx(),
         );
@@ -7437,6 +7709,7 @@ mod tests {
                 lineage_prob_column: None,
                 transient_lineage: false,
                 support_slots: &[],
+                rank_columns: &[],
             },
             &test_classifier_ctx(),
         );
@@ -7499,6 +7772,7 @@ mod tests {
                 lineage_prob_column: None,
                 transient_lineage: false,
                 support_slots: &[],
+                rank_columns: &[],
             },
             &test_classifier_ctx(),
         );
@@ -7555,6 +7829,7 @@ mod tests {
                 lineage_prob_column: None,
                 transient_lineage: false,
                 support_slots: &[],
+                rank_columns: &[],
             },
             &test_classifier_ctx(),
         );
@@ -7618,6 +7893,7 @@ mod tests {
                     lineage_prob_column: None,
                     transient_lineage: false,
                     support_slots: &[],
+                    rank_columns: &[],
                 },
                 &test_classifier_ctx(),
             );
@@ -7682,6 +7958,7 @@ mod tests {
                 lineage_prob_column: None,
                 transient_lineage: false,
                 support_slots: &[],
+                rank_columns: &[],
             },
             &test_classifier_ctx(),
         );
@@ -7875,7 +8152,7 @@ mod tests {
 
     /// The shapes outside the WHERE: a relationship tested against an edge
     /// KEY, ALONG `prev`, a FOLD input over an exposure, BEST BY over a
-    /// referenced value column (a hidden `__bestby_` column), and #300's P1.
+    /// referenced value column (a hidden rank column), and #300's P1.
     #[test]
     fn guard_accepts_projection_shapes() {
         let sources = [

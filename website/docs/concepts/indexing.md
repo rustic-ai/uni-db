@@ -17,8 +17,8 @@ Uni supports five categories of indexes:
 │ • Flat (exact)      │ • Bitmap            │ • Scoring            │ • Path-Specific      │ • Tag filtering    │
 ├─────────────────────┼─────────────────────┼──────────────────────┼──────────────────────┼────────────────────┤
 │ Similarity search   │ Exact/range queries │ Keyword search       │ JSON document search │ List membership    │
-│ Nearest neighbors   │ Equality checks     │ Text matching        │ CONTAINS operator    │ Multi-value props  │
-│ Embeddings          │ Sorting             │ Relevance ranking    │ Term positions       │ Security filtering │
+│ Nearest neighbors   │ Equality checks     │ Phrases, AND/OR/NOT  │ CONTAINS operator    │ Multi-value props  │
+│ Embeddings          │ Property joins      │ Relevance ranking    │ Term positions       │ Security filtering │
 └─────────────────────┴─────────────────────┴──────────────────────┴──────────────────────┴────────────────────┘
 ```
 
@@ -57,12 +57,37 @@ The metric is chosen with the `metric` option (`cosine`, `l2`, `dot`, `l1`, `ham
 
 ### Creating Vector Indexes
 
-A vector index can only be created on a property declared as `VECTOR(N)`, where `N` is the embedding width; on an undeclared or untyped property `CREATE VECTOR INDEX` is refused. The Cypher examples in this section use these labels:
+A vector index can only be created on a property declared as `VECTOR(N)`, where `N` is the embedding width; on an undeclared or untyped property `CREATE VECTOR INDEX` is refused. The other kinds of index need a declared property too. The Cypher examples on this page use these labels; run each block as a statement of its own:
+
+<!-- doc-run: cypher -->
+<!-- doc-run: setup
+import uni_db
+db = uni_db.Uni.temporary()
+query_vector = [0.1] * 768
+session = {"tenant_id": "acme", "granted_tags": ["public"]}  # as the parameter $session
+-->
+```cypher
+CREATE LABEL Paper (title STRING, abstract STRING, venue STRING, year INT, embedding VECTOR(768))
+```
 
 ```cypher
-CREATE LABEL Paper (title STRING, embedding VECTOR(768))
 CREATE LABEL Product (name STRING, embedding VECTOR(384))
-CREATE LABEL Document (title STRING, tokens LIST<VECTOR(96)>)
+```
+
+```cypher
+CREATE LABEL Document (title STRING, tags LIST<STRING>, tokens LIST<VECTOR(96)>)
+```
+
+```cypher
+CREATE LABEL Author (name STRING, email STRING)
+```
+
+```cypher
+CREATE LABEL Article (title STRING, status STRING, doc JSON)
+```
+
+```cypher
+CREATE LABEL Event (status STRING)
 ```
 
 **Via Cypher:**
@@ -94,17 +119,33 @@ Numbers are integers or strings of digits (`m: 32` or `m: '32'`) within the fiel
 
 ### HNSW Configuration
 
-HNSW parameters are configurable via DDL or the Rust schema builder:
+HNSW parameters are configurable via DDL or the Rust schema builder. A property has one vector index, and a second one is refused; to change the type or its parameters, drop the index and create it again:
+
+```cypher
+DROP INDEX paper_embeddings
+```
 
 ```cypher
 // HNSW-SQ with custom parameters
 CREATE VECTOR INDEX paper_embeddings FOR (p:Paper) ON p.embedding
 OPTIONS { type: 'hnsw_sq', m: '32', ef_construction: '200' }
+```
 
+```cypher
+DROP INDEX paper_embeddings
+```
+
+```cypher
 // HNSW-Flat (no quantization, exact graph search)
 CREATE VECTOR INDEX paper_embeddings FOR (p:Paper) ON p.embedding
 OPTIONS { type: 'hnsw_flat', m: '16', ef_construction: '200' }
+```
 
+```cypher
+DROP INDEX paper_embeddings
+```
+
+```cypher
 // HNSW-SQ with IVF partitions for very large datasets (>1M vectors)
 CREATE VECTOR INDEX paper_embeddings FOR (p:Paper) ON p.embedding
 OPTIONS { type: 'hnsw_sq', partitions: '32' }
@@ -131,11 +172,23 @@ db.schema()
 // IVF-PQ with tuned parameters
 CREATE VECTOR INDEX product_embeddings FOR (p:Product) ON p.embedding
 OPTIONS { type: 'ivf_pq', partitions: '256', sub_vectors: '16' }
+```
 
+```cypher
+DROP INDEX product_embeddings
+```
+
+```cypher
 // IVF-RQ (RaBitQ — 1 bit per dimension, best accuracy/compression)
 CREATE VECTOR INDEX product_embeddings FOR (p:Product) ON p.embedding
 OPTIONS { type: 'ivf_rq', partitions: '256' }
+```
 
+```cypher
+DROP INDEX product_embeddings
+```
+
+```cypher
 // IVF-RQ with higher fidelity (4 bits per dimension)
 CREATE VECTOR INDEX product_embeddings FOR (p:Product) ON p.embedding
 OPTIONS { type: 'ivf_rq', partitions: '256', num_bits: '4' }
@@ -162,7 +215,13 @@ MUVERA indexes accelerate **multi-vector** (ColBERT / late-interaction) columns 
 // Defaults: k_sim=4, reps=20, d_proj=16, inner=ivf_pq
 CREATE VECTOR INDEX doc_tokens FOR (d:Document) ON d.tokens
 OPTIONS { type: 'muvera' }
+```
 
+```cypher
+DROP INDEX doc_tokens
+```
+
+```cypher
 // Tuned FDE parameters + explicit inner ANN
 CREATE VECTOR INDEX doc_tokens FOR (d:Document) ON d.tokens
 OPTIONS { type: 'muvera', k_sim: 4, reps: 20, d_proj: 16, inner: 'ivf_pq' }
@@ -203,7 +262,7 @@ ORDER BY score DESC
 
 `refine_factor` is the load-bearing recall knob for quantized (PQ/SQ) indexes — even a small value (e.g. `10`) typically recovers most of the recall lost to quantization.
 
-!!! tip "IVF-PQ applies a `refine_factor` by default (since 3.5)"
+!!! tip "IVF-PQ applies a `refine_factor` by default (since 4.0)"
 
     A quantized index now carries a `refine_factor` default derived from its
     compression ratio, so a query that passes nothing still re-scores candidates
@@ -305,8 +364,10 @@ Sparse vector indexes serve **learned-sparse** retrieval (SPLADE, BGE-M3's spars
 A sparse column has type `SparseVector { dimensions }` (`sparse_vector(N)` in Cypher DDL). It is indexed with the `sparse` index kind:
 
 ```cypher
-CREATE LABEL Doc (content STRING, emb SPARSE_VECTOR(30522))
+CREATE LABEL Doc (content STRING, tags LIST<STRING>, emb SPARSE_VECTOR(30522))
+```
 
+```cypher
 CREATE VECTOR INDEX doc_sparse
 FOR (d:Doc) ON (d.emb)
 OPTIONS { type: 'sparse', quantize: false }
@@ -349,7 +410,7 @@ Scalar indexes optimize exact match and range queries. They work directly on str
 | **BTree** | `=`, `<`, `>`, `<=`, `>=`, `BETWEEN` | General purpose, range queries |
 | **Hash** | `=`, `IN` | High-cardinality equality lookups (`OPTIONS {type: 'hash'}`, the `HASH` procedure type, or the schema builders; stored as a BTree) |
 | **Bitmap** | `=`, `IN`, low-cardinality filters | Enum-like columns (< 1000 distinct values), boolean flags |
-| **LabelList** | `array_contains_any`, `array_contains_all` | List columns with tag/category filtering |
+| **LabelList** | None yet | Can be built on a list property, but no query uses it. For `ANY(x IN n.tags WHERE x IN [...])` create an inverted index |
 
 ### Creating Scalar Indexes
 
@@ -363,6 +424,9 @@ CREATE INDEX author_email FOR (a:Author) ON (a.email)
 
 ```cypher
 CREATE INDEX event_status FOR (e:Event) ON (e.status) OPTIONS {type: 'bitmap'}
+```
+
+```cypher
 CALL uni.schema.createIndex('Doc', 'tags', {"type": "LABEL_LIST"})
 ```
 
@@ -406,22 +470,27 @@ A scalar index covers exactly one property. A declaration that names several, su
 
 ```cypher
 CREATE INDEX paper_venue FOR (p:Paper) ON (p.venue)
+```
+
+```cypher
 CREATE INDEX paper_year FOR (p:Paper) ON (p.year)
 ```
 
 ```cypher
 // Uses both indexes
 MATCH (p:Paper) WHERE p.venue = 'NeurIPS' AND p.year > 2020 RETURN p
+```
 
+```cypher
 // Uses paper_venue
 MATCH (p:Paper) WHERE p.venue = 'NeurIPS' RETURN p
 ```
 
 ### How the Planner Uses Indexes
 
-The planner uses an index by rule; there is no cost model, and no index is chosen over another by estimated cost. The `WHERE` clause is split on `AND`, and each conjunct on a property of the scanned label is served by an online index of that property when its shape fits: `=`, `IN`, `<`, `<=`, `>`, `>=`, `STARTS WITH` and `IS [NOT] NULL` on a scalar index. Every conjunct served this way goes to storage in one combined filter, where each property's index serves its part, so the first query above reaches both `paper_venue` and `paper_year`. Predicates joined by `OR`, predicates on a function of a property, and edge-property predicates are not served by an index; they are applied as filters. The whole `WHERE` is applied again above the scan, so an index only narrows the rows read.
+The planner uses an index by rule; there is no cost model, and no index is chosen over another by estimated cost. The `WHERE` clause is split on `AND`, and each conjunct on a property of the scanned label is served by an online index of that property when its shape fits: `=`, `IN`, `<`, `<=`, `>`, `>=`, `STARTS WITH` and `IS [NOT] NULL` on a scalar index. Every conjunct served this way goes to storage in one combined filter, where each property's index serves its part, so the first query above reaches both `paper_venue` and `paper_year`. An `OR` whose alternatives all compare the same property (`p.year = 7 OR p.year = 9`) is served like `IN`. An `OR` over different properties, a predicate on a function of a property, and a predicate on an edge property are not served by an index; they are applied as filters. An equality between properties of two patterns (`WHERE q.year = p.year`) can look the second one up in its index, once per value of the first. `ORDER BY` uses no index: it reads the rows the `WHERE` leaves and sorts them, keeping only the first ones under a `LIMIT`. The whole `WHERE` is applied again above the scan, so an index only narrows the rows read.
 
-Run the query under `EXPLAIN` to see the plan the planner built.
+Run the query under `EXPLAIN` to see the plan the planner built, and under `PROFILE` to see how many rows each scan read and whether an index served it (`index_hits`).
 
 ---
 
@@ -436,6 +505,8 @@ CREATE FULLTEXT INDEX paper_search
 FOR (p:Paper)
 ON EACH [p.title, p.abstract]
 ```
+
+An index over several properties serves a search on any one of them; name the property in the query.
 
 ### Tokenizers
 
@@ -461,14 +532,7 @@ OPTIONS { tokenizer: 'ngram', ngram_min: 3, ngram_max: 4 }
 
 ### Querying Full-Text Indexes
 
-```cypher
-MATCH (p:Paper)
-WHERE p.title CONTAINS 'transformer' OR p.abstract CONTAINS 'attention'
-RETURN p.title
-LIMIT 10
-```
-
-**BM25-ranked search:**
+A full-text index is used by `uni.fts.query`, which ranks by BM25, and by [`uni.search`](../features/hybrid-search.md), which fuses that ranking with a vector search:
 
 ```cypher
 CALL uni.fts.query('Paper', 'abstract', 'transformer attention', 10)
@@ -476,6 +540,8 @@ YIELD node, score
 RETURN node.title, score
 ORDER BY score DESC
 ```
+
+`CONTAINS`, `STARTS WITH` and `ENDS WITH` on a string property do not use it. `CONTAINS` matches any substring, also within a word, so it reads every row of the label; a full-text index holds whole terms. (`CONTAINS` on a path of a `JSON` property does have a prefilter, see [below](#querying-with-contains).)
 
 ### Full-Text Query Syntax
 
@@ -519,7 +585,7 @@ JSON Full-Text indexes enable BM25-based full-text search on JSON document colum
 | Use Case | Index Type |
 |----------|------------|
 | Search within JSON documents | JSON Full-Text Index |
-| Keyword search in text fields | JSON Full-Text Index |
+| Keyword search in `STRING` properties | [Full-Text Index](#full-text-indexes) |
 | Equality filters on scalar fields | Scalar Index |
 
 ### Creating JSON Full-Text Indexes
@@ -531,7 +597,11 @@ CREATE JSON FULLTEXT INDEX article_fts
 FOR (a:Article) ON doc
 ```
 
-**With Options:**
+**With Options** (instead of the index above):
+
+```cypher
+DROP INDEX article_fts
+```
 
 ```cypher
 CREATE JSON FULLTEXT INDEX article_fts
@@ -565,7 +635,9 @@ Use `CONTAINS` on a JSON path to match string values inside the document:
 MATCH (a:Article)
 WHERE a.doc.title CONTAINS 'Graph'
 RETURN a.title
+```
 
+```cypher
 // Combined with exact matching
 MATCH (a:Article)
 WHERE a.doc.title CONTAINS 'Graph' AND a.status = 'published'
@@ -882,8 +954,10 @@ Indexes integrate with Uni's predicate pushdown optimization:
 | `p.x > 5` | BTree | Yes |
 | `p.x IN [1,2,3]` | BTree | Yes |
 | `p.x IS NULL` | BTree | Yes |
-| `p.x CONTAINS 'foo'` | None | No (residual, if not FTS-indexed) |
-| `p.x STARTS WITH 'foo'` | BTree | Partial |
+| `p.x = 5 OR p.x = 7` | BTree | Yes (one property) |
+| `p.x = 5 OR p.y = 7` | None | No (residual) |
+| `p.x CONTAINS 'foo'` | None | No (residual, also with a full-text index) |
+| `p.x STARTS WITH 'foo'` | BTree | Yes |
 | `func(p.x) = 5` | None | No (residual) |
 
 ---
@@ -895,12 +969,12 @@ Indexes integrate with Uni's predicate pushdown optimization:
 ```
 ✓ CREATE INDEX when:
   • Property appears in WHERE clauses frequently
-  • Property is used for JOIN conditions
-  • Property is used in ORDER BY
+  • Property is compared for equality with one of another pattern (a join)
   • Range queries on numeric/date properties (BTree)
 
 ✗ AVOID INDEX when:
   • Property rarely queried
+  • Property only sorted by: ORDER BY uses no index
   • Very small dataset (<1000 rows)
   • Property updated frequently
   • Very low selectivity (e.g., boolean with 50/50 split)
@@ -908,11 +982,14 @@ Indexes integrate with Uni's predicate pushdown optimization:
 
 ### Index Sizing
 
-| Index Type | Memory Formula | Example (1M vectors, 768d) |
-|------------|----------------|---------------------------|
-| HNSW | ~1.5x vectors × (4 + m×8) bytes | ~120 MB |
-| IVF_PQ | vectors × (d/sub_vectors) bytes | ~24 MB |
-| BTree | ~40 bytes per key | ~40 MB |
+A lower bound, computed from what each index stores per row (`d` dimensions; 8 bytes for the row id). It leaves out partition centroids, codebooks and file overhead. The full vectors stay in the label's table: `4 × d` bytes each, about 3.1 GB for 1M vectors of 768 dimensions.
+
+| Index Type | Bytes per row | 1M vectors, 768d |
+|------------|---------------|------------------|
+| HNSW-Flat | `4 × d` + about `8 × m` for the graph + 8 | ~3.2 GB (`m = 16`) |
+| HNSW-SQ | `d` + about `8 × m` for the graph + 8 | ~0.9 GB (`m = 16`) |
+| IVF-PQ | `sub_vectors` + 8 (at 8 bits per code) | ~0.1 GB (the default, 96 sub-vectors) |
+| BTree | size of the key + 8 | ~16 MB (integer keys) |
 
 ### Index Maintenance
 
@@ -924,14 +1001,16 @@ For rebuilds, use `db.indexes().rebuild("Label", background)` (Rust and Python) 
 
 ---
 
-## Performance Comparison
+## What an Index Saves
 
-| Query Type | Without Index | With Index | Speedup |
-|------------|---------------|------------|---------|
-| Point lookup | O(n) scan | O(log n) BTree | 1000x+ |
-| Range query | O(n) scan | O(log n + k) | 100x+ |
-| Vector KNN | O(n×d) brute | O(log n) HNSW | 1000x+ |
-| Full-text | O(n×len) scan | O(log n) inverted | 100x+ |
+| Query Type | Without Index | With Index |
+|------------|---------------|------------|
+| Point lookup | Reads every row of the label | Reads the matching rows (BTree) |
+| Range query | Reads every row of the label | Reads the rows in the range |
+| Vector KNN | Compares the query with every vector | Compares it with the vectors of a few partitions, or along a graph |
+| Full-text | Tokenizes and scores every document | Reads the postings of the query's terms |
+
+How much time that saves depends on the size of the label and on how many rows match: a small label is fast to scan, and an index on a condition that most rows meet saves nothing. For vectors, the SIFT-1M run [above](#query-time-tuning) measured 6.3 queries per second for the exact scan of a million vectors, 32.6 with HNSW and 49.1 with IVF-PQ at 0.98 recall or better. Use `PROFILE` on your own data for the rest.
 
 ---
 

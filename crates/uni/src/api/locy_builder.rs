@@ -6,10 +6,12 @@ use std::collections::HashMap;
 use tokio_util::sync::CancellationToken;
 use uni_common::{Result, Value};
 use uni_locy::LocyConfig;
+use uni_query::deep_stack::DropOnStack;
 
 use crate::api::impl_locy::LocyEngine;
 use crate::api::locy_result::{LocyExplainOutput, LocyProfileOutput, LocyResult};
 use crate::api::statement_hooks::{ProgramObservation, StatementObserver};
+use crate::api::statement_stack::stack_for_locy;
 
 use crate::api::hooks::QueryType;
 use crate::api::session::Session;
@@ -274,7 +276,11 @@ impl<'a> LocyBuilder<'a> {
     /// As for Cypher, session parameters are visible as `$session.<key>`,
     /// and a `session` parameter bound on this builder takes precedence key by
     /// key.
-    fn config_with_session_params(&self) -> LocyConfig {
+    ///
+    /// # Errors
+    ///
+    /// `UniError::InvalidArgument` for a `session` parameter that hides them.
+    fn config_with_session_params(&self) -> Result<LocyConfig> {
         // The session's default query timeout (a template's) applies when
         // neither the config nor `.timeout(..)` set one.
         let mut config = self
@@ -282,13 +288,14 @@ impl<'a> LocyBuilder<'a> {
             .applied(&self.config, self.session.query_timeout);
         config.params = self
             .session
-            .merge_params(std::mem::take(&mut config.params));
-        config
+            .observer()
+            .bind_params(std::mem::take(&mut config.params))?;
+        Ok(config)
     }
 
     /// Evaluate the program and return the full [`LocyResult`].
     pub async fn run(self) -> Result<LocyResult> {
-        let config = self.config_with_session_params();
+        let config = self.config_with_session_params()?;
         let observation = ProgramObservation::new(self.session.observer());
         let engine = self.engine().observed_by(&observation);
         // The session's plugin context, as a Cypher statement on this session
@@ -321,7 +328,7 @@ impl<'a> LocyBuilder<'a> {
     /// Compiles the program and returns plan introspection data (strata,
     /// rule names, recursion info, compiler warnings).
     pub fn explain(self) -> Result<LocyExplainOutput> {
-        let config = self.config_with_session_params();
+        let config = self.config_with_session_params()?;
         let observation = ProgramObservation::new(self.session.observer());
         let explained = self.explain_observed(&config, &observation);
         observation.finish(&self.program, &config.params, explained)
@@ -332,9 +339,11 @@ impl<'a> LocyBuilder<'a> {
         config: &LocyConfig,
         observation: &ProgramObservation,
     ) -> Result<LocyExplainOutput> {
-        let compiled = self
-            .session
-            .compile_locy_with_config(&self.program, config)?;
+        let compiled = DropOnStack::new(
+            self.session
+                .compile_locy_with_config(&self.program, config)?,
+            stack_for_locy(&self.program),
+        );
         // Under the verbs of what the program does, as a Cypher `EXPLAIN` is.
         let allowed = crate::api::locy_authz::authorize_locy_program(
             self.session.db(),
@@ -350,7 +359,7 @@ impl<'a> LocyBuilder<'a> {
     /// profile (per-stratum / per-rule / per-iteration timing, fact deltas, and
     /// per-operator metrics). The Locy analog of Cypher's `query.profile()`.
     pub async fn profile(self) -> Result<(LocyResult, LocyProfileOutput)> {
-        let config = self.config_with_session_params();
+        let config = self.config_with_session_params()?;
         let observation = ProgramObservation::new(self.session.observer());
         let engine = self.engine().observed_by(&observation);
         // The same plugin context `run` uses: profiling executes the program,
@@ -369,8 +378,12 @@ async fn profile_on(
     program: &str,
     config: &LocyConfig,
 ) -> Result<(LocyResult, LocyProfileOutput)> {
-    let explain =
-        LocyExplainOutput::from_compiled(&engine.compile_only_with_config(program, config)?);
+    let compiled = DropOnStack::new(
+        engine.compile_only_with_config(program, config)?,
+        stack_for_locy(program),
+    );
+    let explain = LocyExplainOutput::from_compiled(&compiled);
+    drop(compiled);
     let capture = std::sync::Arc::new(std::sync::Mutex::new(None));
     let result = engine
         .evaluate_with_config_capturing(program, config, Some(&capture))
@@ -486,16 +499,31 @@ impl<'a> TxLocyBuilder<'a> {
 
     /// Evaluate the program and return the full [`LocyResult`].
     pub async fn run(self) -> Result<LocyResult> {
-        let config = self.setters.applied(&self.config, self.tx.query_timeout);
         self.tx
             .gate
             .run_program(self.tx.with_plugin_scope(async {
+                let config = self.config_with_session_params()?;
                 let observation = ProgramObservation::new(self.tx.observer.clone());
                 let engine = self.engine().observed_by(&observation);
                 let result = engine.evaluate_with_config(&self.program, &config).await;
                 observation.finish(&self.program, &config.params, result)
             }))
             .await
+    }
+
+    /// The builder's config with the parameters of the transaction's session,
+    /// as [`LocyBuilder`] merges them.
+    ///
+    /// # Errors
+    ///
+    /// `UniError::InvalidArgument` for a `session` parameter that hides them.
+    fn config_with_session_params(&self) -> Result<LocyConfig> {
+        let mut config = self.setters.applied(&self.config, self.tx.query_timeout);
+        config.params = self
+            .tx
+            .observer
+            .bind_params(std::mem::take(&mut config.params))?;
+        Ok(config)
     }
 
     /// The engine this program runs on: the transaction's view, rules and
@@ -517,10 +545,10 @@ impl<'a> TxLocyBuilder<'a> {
     /// Evaluate the program and return the result plus a structured execution
     /// profile. Transaction-level analog of [`LocyBuilder::profile`].
     pub async fn profile(self) -> Result<(LocyResult, LocyProfileOutput)> {
-        let config = self.setters.applied(&self.config, self.tx.query_timeout);
         self.tx
             .gate
             .run_program(self.tx.with_plugin_scope(async {
+                let config = self.config_with_session_params()?;
                 let observation = ProgramObservation::new(self.tx.observer.clone());
                 let engine = self.engine().observed_by(&observation);
                 let result = profile_on(&engine, &self.program, &config).await;

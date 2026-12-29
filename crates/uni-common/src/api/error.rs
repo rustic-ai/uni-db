@@ -670,11 +670,15 @@ pub enum UniError {
     /// uses the property, or the new name.
     ///
     /// Raised before the catalog or storage changes. `entity` is the label or
-    /// edge type, `change` is `"rename"` or `"drop"`, and `blockers` names
+    /// edge type, `change` is `"rename"`, `"drop"` or `"declare"`, and `blockers` names
     /// everything in the way: indexes, constraints and generated columns on
     /// the property, forks, another label that declares the property for the
     /// same nodes, rows that hold the new name already. Drop or change those,
     /// then retry.
+    ///
+    /// A declaration (`"declare"`) is refused like this while an open
+    /// transaction or pinned session reads a value, replaced since, that the
+    /// declared type cannot hold.
     #[error(
         "{PROPERTY_CHANGE_BLOCKED_TAG}cannot {change} property '{property}' of '{entity}': {}",
         blockers.join("; ")
@@ -693,6 +697,7 @@ pub enum UniError {
     /// would move those values (schemaless data in the main vertex table or
     /// the `overflow_json` blob) into a typed column, and a value that the
     /// write path would refuse for that type would read back as NULL there.
+    /// Values of deleted rows, and values replaced since, do not count.
     /// The rule is the write path's: whatever a `CREATE`/`SET` of the declared
     /// property would accept (including its widenings and coercions, such as
     /// `Int` into a float column or a temporal string into a temporal column)

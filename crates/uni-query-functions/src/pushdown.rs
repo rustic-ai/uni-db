@@ -4,15 +4,14 @@
 //! Predicate pushdown and index-aware query routing.
 //!
 //! Routes WHERE predicates to the most selective execution path:
-//! UID index lookup → BTree prefix scan → JSON FTS → Lance columnar filter → residual.
-//! Includes SQL injection prevention for LIKE patterns (CWE-89) and UID validation (CWE-345).
+//! BTree prefix scan → JSON FTS → Lance columnar filter → residual.
+//! Includes SQL injection prevention for LIKE patterns (CWE-89).
 
 use std::collections::{HashMap, HashSet};
 use uni_cypher::ast::{BinaryOp, CypherLiteral, Expr, Quantifier, UnaryOp};
 use uni_store::backend::types::{CmpOp, FilterExpr, Scalar, StringMatchKind};
 
 use uni_common::Value;
-use uni_common::core::id::UniId;
 use uni_common::core::schema::{
     IndexDefinition, IndexKey, IndexStatus, KeyKind, PropertyMeta, ScalarIndexType, Schema,
 };
@@ -26,10 +25,6 @@ use crate::key_bounds::{BticPredicate, BticSide, KeyBound};
 /// routing them to the most selective index when available.
 #[derive(Debug, Clone, Default)]
 pub struct PushdownStrategy {
-    /// UID lookup predicate: WHERE n._uid = 'base32string'
-    /// Contains the UniId parsed from the predicate value.
-    pub uid_lookup: Option<UniId>,
-
     /// BTree index prefix scans for STARTS WITH predicates.
     /// When a property has a scalar BTree index, STARTS WITH 'prefix' can be
     /// converted to a range scan: column >= 'prefix' AND column < 'prefix_next'.
@@ -381,8 +376,8 @@ impl<'a> IndexAwareAnalyzer<'a> {
     /// Analyze predicates and determine optimal pushdown strategy.
     ///
     /// Predicates are categorized in order of selectivity:
-    /// 1. `_uid = 'xxx'` -> UID index lookup
-    /// 2. BTree prefix scans for STARTS WITH predicates
+    /// 1. BTree prefix scans for STARTS WITH predicates
+    /// 2. JSON full-text candidates for CONTAINS predicates
     /// 3. Pushable to Lance -> Lance filter
     /// 4. Everything else -> Residual
     pub fn analyze(&self, predicate: &Expr, variable: &str, label_id: u16) -> PushdownStrategy {
@@ -416,13 +411,7 @@ impl<'a> IndexAwareAnalyzer<'a> {
                 strategy.inverted_prefilters.push(found);
             }
 
-            // 1. Check for _uid = 'xxx' pattern (most selective)
-            if let Some(uid) = self.extract_uid_predicate(&conj, variable) {
-                strategy.uid_lookup = Some(uid);
-                continue;
-            }
-
-            // 2. Check for BTree-indexed STARTS WITH predicates
+            // 1. Check for BTree-indexed STARTS WITH predicates
             if let Some((column, lower, upper)) =
                 self.extract_btree_prefix_scan(&conj, variable, label_id)
             {
@@ -430,7 +419,7 @@ impl<'a> IndexAwareAnalyzer<'a> {
                 continue;
             }
 
-            // 3. Check for JSON FTS predicates (CONTAINS on FTS-indexed columns)
+            // 2. Check for JSON FTS predicates (CONTAINS on FTS-indexed columns)
             if let Some((column, term, path)) =
                 self.extract_json_fts_predicate(&conj, variable, label_id)
             {
@@ -441,9 +430,9 @@ impl<'a> IndexAwareAnalyzer<'a> {
                 continue;
             }
 
-            // 4. Check if pushable to Lance
+            // 3. Check if pushable to Lance
             if lance_analyzer.is_pushable(&conj, variable) {
-                // 4a. Indexed point lookup: equality / IN against a
+                // 3a. Indexed point lookup: equality / IN against a
                 // scalar-indexed property, Hash or BTree. Record the column and
                 // its index type so the planner can push this predicate into the
                 // scan filter — where Lance can serve it from the index — and so
@@ -728,31 +717,6 @@ impl<'a> IndexAwareAnalyzer<'a> {
             form,
             conjunct: expr.clone(),
         })
-    }
-
-    /// Extract UniId from `_uid = 'xxx'` predicate.
-    ///
-    /// # Security
-    ///
-    /// **CWE-345 (Insufficient Verification)**: The UID value is validated using
-    /// `UniId::from_multibase()` which enforces Base32Lower encoding and 32-byte
-    /// length. Invalid UIDs are rejected and the predicate becomes residual.
-    fn extract_uid_predicate(&self, expr: &Expr, variable: &str) -> Option<UniId> {
-        if let Expr::BinaryOp {
-            left,
-            op: BinaryOp::Eq,
-            right,
-        } = expr
-            && let Expr::Property(var_expr, prop) = left.as_ref()
-            && let Expr::Variable(v) = var_expr.as_ref()
-            && v == variable
-            && prop == "_uid"
-            && let Expr::Literal(CypherLiteral::String(s)) = right.as_ref()
-        {
-            // Security: UniId::from_multibase validates Base32Lower and 32-byte length
-            return UniId::from_multibase(s).ok();
-        }
-        None
     }
 
     /// Extract BTree prefix scan for STARTS WITH predicates on scalar-indexed properties.

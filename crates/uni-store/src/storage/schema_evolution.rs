@@ -40,6 +40,7 @@ use std::sync::Arc;
 use arrow_schema::{Field, Schema as ArrowSchema};
 
 use crate::backend::StorageBackend;
+use crate::storage::manager::StorageManager;
 
 /// Whether the batch being written carries every column of its table.
 ///
@@ -200,15 +201,24 @@ pub async fn ensure_table_accepts(
 ///   legitimately land a real value before the lock is acquired, and
 ///   "overflow wins" would clobber it. This mirrors the declared-column-wins
 ///   rule the property builder already documents.
+/// - Only the newest version of a row that is not deleted has to fit. A value
+///   the type cannot hold in any other row **stays in the blob**, and the typed
+///   column is NULL there: no current read reaches such a row, a snapshot taken
+///   by name reads the table as it was before, and a reader pinned to a version
+///   that shows the value keeps the declaration from happening
+///   (`StorageManager::give_up_replaced_values`).
 /// - The key is **stripped** from the blob. Leaving a shadow copy behind means
 ///   a later `SET n.p = NULL` reads back the stale blob value through the
 ///   `_all_props` coalesce — the value would come back from the dead.
 ///
 /// # Errors
 ///
-/// Propagates a corrupt overflow payload, and any scan or replace failure.
-pub async fn backfill_property_from_overflow(
-    backend: &dyn StorageBackend,
+/// Fails when the newest version of a live row has a value the type cannot
+/// hold, or while a pinned reader reads one. Propagates a corrupt overflow
+/// payload, and any scan or replace failure.
+pub(crate) async fn backfill_property_from_overflow(
+    storage: &StorageManager,
+    entity: &str,
     table_name: &str,
     prop: &str,
     data_type: &uni_common::core::schema::DataType,
@@ -219,7 +229,9 @@ pub async fn backfill_property_from_overflow(
 
     use crate::backend::types::ScanRequest;
     use crate::storage::arrow_convert::PropertyExtractor;
+    use crate::storage::row_standing::{ReplacedValue, RowColumns, Standing, key_of, standings_of};
 
+    let backend = storage.head_backend();
     if !backend.table_exists(table_name).await? {
         return Ok(0);
     }
@@ -242,8 +254,12 @@ pub async fn backfill_property_from_overflow(
 
     let mut moved = 0usize;
     let mut rebuilt: Vec<RecordBatch> = Vec::with_capacity(batches.len());
+    let row_columns = RowColumns::of_table(table_name);
+    // Found once a value does not fit, which is rare.
+    let mut standings: Option<Vec<Vec<Standing>>> = None;
+    let mut replaced: Vec<ReplacedValue> = Vec::new();
 
-    for batch in &batches {
+    for (b, batch) in batches.iter().enumerate() {
         let rows = batch.num_rows();
         let overflow = batch
             .column(overflow_idx)
@@ -258,20 +274,45 @@ pub async fn backfill_property_from_overflow(
                 crate::runtime::columnar_scan::extract_from_overflow_blob(overflow, row, prop)?;
             match raw {
                 Some(bytes) => {
+                    let arr = overflow.expect("a raw entry implies a blob");
+                    let stored = codec::decode(&bytes)?;
                     // In the form a write of the declared property stores.
-                    // `check_declared_values` refused the declaration if any
-                    // value could not be, so a failure here is a value that
-                    // arrived since; refuse rather than store it as NULL.
-                    let value = crate::storage::declared_values::coerce(
+                    let value = match crate::storage::declared_values::coerce(
                         prop,
                         data_type,
-                        codec::decode(&bytes)?,
-                    )
-                    .map_err(|e| anyhow::anyhow!("cannot promote '{prop}' in {table_name}: {e}"))?;
+                        stored.clone(),
+                    ) {
+                        Ok(value) => value,
+                        Err(e) => {
+                            if standings.is_none() {
+                                standings = Some(standings_of(&batches, row_columns)?);
+                            }
+                            let found = standings.as_ref().map(|found| found[b][row]);
+                            match found.unwrap_or(Standing::Current) {
+                                // `check_declared_values` refused the
+                                // declaration for such a value, so this one
+                                // arrived since; refuse rather than store NULL.
+                                Standing::Current => {
+                                    anyhow::bail!("cannot promote '{prop}' in {table_name}: {e}")
+                                }
+                                Standing::Removed => {}
+                                Standing::Replaced { by } => {
+                                    let (id, version) = key_of(batch, row_columns, row)?;
+                                    replaced.push(ReplacedValue {
+                                        row: format!("{} {id}", row_columns.kind),
+                                        read_at: version..by,
+                                        value: stored,
+                                    });
+                                }
+                            }
+                            from_blob.push(None);
+                            new_overflow.append_value(arr.value(row));
+                            continue;
+                        }
+                    };
                     from_blob.push(Some(value));
                     moved += 1;
                     // Re-encode the blob without the promoted key.
-                    let arr = overflow.expect("a raw entry implies a blob");
                     match codec::decode(arr.value(row))? {
                         Value::Map(mut m) => {
                             m.remove(prop);
@@ -311,6 +352,9 @@ pub async fn backfill_property_from_overflow(
         rebuilt.push(RecordBatch::try_new(batch_schema.clone(), columns)?);
     }
 
+    storage
+        .give_up_replaced_values(entity, prop, &replaced)
+        .await?;
     if moved == 0 {
         // Nothing to promote: skip the rewrite entirely. This is the ordinary
         // declare-a-brand-new-property case.

@@ -1,5 +1,7 @@
 # Uni review corrections
 
+> **State on 2026-12-29:** Shipped in 5.0.0.
+
 Implementation date: October 26, 2026. Scope: the ten findings in the
 [combined triage](review_triage_2026_10_26.md).
 

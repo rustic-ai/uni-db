@@ -1,5 +1,7 @@
 # Documentation synchronization review — 2026-10-27
 
+> **State on 2026-12-29:** Shipped in 5.0.0.
+
 This review targets the current **5.0.0 source**, rather than assuming that
 previously published wheels or historical release notes have this API. It
 covers the website, `docs/UNI_BLACK_BOOK.md`, and the maintained agent skill

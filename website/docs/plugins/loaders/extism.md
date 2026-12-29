@@ -182,12 +182,23 @@ This produces
 `target/wasm32-unknown-unknown/release/example_extism_geo.wasm`, the artifact
 loaded in the sections below.
 
+For a plugin that calls the host, see `examples/example-extism-net/` (HTTP) and
+`examples/example-extism-graph/` (a graph algorithm).
+
 ## Loading
 
 Loading an Extism plugin reads its `manifest` export, intersects the declared
 capabilities with the host grants, instantiates with the effective grant set,
 reads the `register` export, and wires each declared surface into the plugin
 registry.
+
+The published wheels have no WebAssembly loaders. To see whether your build has them:
+
+```python
+import uni_db
+
+print(hasattr(uni_db.Uni, "load_wasm_extism"))  # True in a build with the feature
+```
 
 === "Python"
 
@@ -196,6 +207,8 @@ registry.
     dict describing what was registered. It is compiled behind the
     `extism-plugins` cargo feature, which the published wheels omit; build the
     bindings with `maturin develop --features extism-plugins` to get it.
+
+    <!-- doc-run: skip reason="the wheel has no WebAssembly loaders" -->
 
     ```python
     from uni_db import Uni
@@ -216,7 +229,8 @@ registry.
     The returned dict has the same shape as `load_wasm_component`:
     `plugin_id`, `version`, `scalars_registered`, `aggregates_registered`,
     `procedures_registered`, `algorithms_registered`, `effective_capabilities`,
-    and `denied_capabilities`. Pass `grants=["ScalarFn", "Network"]` to grant
+    `denied_capabilities` and `limits`. Pass `limits={...}` to bound each call (see
+    [Quotas](../trust-and-capabilities.md#quotas)). Pass `grants=["ScalarFn", "Network"]` to grant
     capability-gated host functions. A `grants` list *replaces* the default
     `ScalarFn` / `AggregateFn` / `Procedure` set, and the same list gates which
     surfaces may register, so list the surface grants your plugin needs
@@ -226,6 +240,8 @@ registry.
     manifest's requests land in `denied_capabilities`.
 
     On `AsyncUni`:
+
+    <!-- doc-run: skip reason="the wheel has no WebAssembly loaders" -->
 
     ```python
     outcome = await db.load_wasm_extism(wasm, grants=None)
@@ -261,7 +277,7 @@ registry.
     ```
 
     `LoadOutcome` carries `plugin_id`, `version`, `effective_capabilities`,
-    `denied_capabilities`, `scalars_registered`, `aggregates_registered`,
+    `denied_capabilities`, `limits`, `scalars_registered`, `aggregates_registered`,
     `procedures_registered`, and `algorithms_registered`. `effective_capabilities` is the intersection of the
     manifest's declared capabilities with `host_grants`; anything declared but
     not granted appears in `denied_capabilities`.

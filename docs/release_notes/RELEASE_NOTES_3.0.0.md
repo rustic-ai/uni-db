@@ -133,7 +133,10 @@ bits) — ideal for hash/fingerprint embeddings and set-overlap similarity.
 
 ```cypher
 CREATE LABEL Doc (bits BINARY_VECTOR(4))
+
 CREATE (:Doc {bits: [0, 255, 165, 60]})
+
+MATCH (a:Doc), (b:Doc)
 RETURN VECTOR_DISTANCE(a.bits, b.bits, 'hamming')   // or 'jaccard'
 ```
 

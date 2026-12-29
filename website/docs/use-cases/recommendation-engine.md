@@ -22,11 +22,13 @@ We want to recommend products to a user based on:
 
 **Schema (Rust example):**
 ```rust
-use uni_db::{DataType, IndexType, VectorAlgo, VectorIndexCfg, VectorMetric};
+use uni_db::{DataType, IndexType, ScalarType, VectorAlgo, VectorIndexCfg, VectorMetric};
 
 db.schema()
     .label("User")
+        .property("id", DataType::String)
         .property("name", DataType::String)
+        .index("id", IndexType::Scalar(ScalarType::BTree))
         .done()
     .label("Product")
         .property("name", DataType::String)
@@ -38,10 +40,9 @@ db.schema()
             embedding: None,
         }))
         .done()
-    // `IN_CATEGORY` points at `Category`, so the label must be declared here.
-    // `add_edge_type` does NOT validate that the destination label exists, so
-    // omitting it lets `apply()` succeed and surfaces the failure much later,
-    // at query time.
+    // Declared so that `name` is a typed, required column. An edge type may
+    // also point at a label that is not declared: its vertices are then stored
+    // without a schema.
     .label("Category")
         .property("name", DataType::String)
         .done()
@@ -75,33 +76,49 @@ let db = Uni::open("./recsys")
 
 ### 3. Hybrid Query
 
-This query performs a "Vector-to-Graph" re-ranking pipeline.
+This query performs a "Vector-to-Graph" re-ranking pipeline for the user `$user_id`.
 
 1.  **Candidate Generation**: Find 50 products semantically similar to the user's current search (e.g., "running shoes").
 2.  **Scoring**:
-    *   Base score = Vector similarity.
-    *   Boost = Count of purchases by *similar* users (Collaborative Filtering signal).
+    *   Base score = Vector similarity (`score`, larger is better).
+    *   Boost = Number of *similar* users, who bought something this user bought, that also bought the product (Collaborative Filtering signal).
 
+The purchases are matched with `OPTIONAL MATCH`. A plain `MATCH` would drop every product no similar user has bought, which is every product for a new user and every new product for all users.
+
+<!-- doc-run: cypher -->
+<!-- doc-run: setup
+import uni_db
+db = uni_db.Uni.temporary()
+(
+    db.schema()
+    .label("User").property("id", "string").property("name", "string").done()
+    .label("Product").property("name", "string").property("price", "float")
+    .vector("embedding", 384)
+    .index("embedding", {"type": "vector", "metric": "cosine"}).done()
+    .edge_type("PURCHASED", ["User"], ["Product"]).done()
+    .apply()
+)
+user_id, search_embedding = "u1", [0.1] * 384
+-->
 ```cypher
 // 1. Generate Candidates (Content-Based)
 CALL uni.vector.query('Product', 'embedding', $search_embedding, 50)
-YIELD node AS product, distance
+YIELD node AS product, score
 
 // 2. Calculate Social Score (Collaborative)
-// Find users who bought this product
-MATCH (other_user:User)-[:PURCHASED]->(product)
-
-// (Optional) Ensure 'other_user' has some overlap with current user
-// MATCH (current_user)-[:PURCHASED]->(:Product)<-[:PURCHASED]-(other_user) ...
+// Find users who share a purchase with this user and bought this product
+OPTIONAL MATCH (me:User {id: $user_id})-[:PURCHASED]->(:Product)<-[:PURCHASED]-(peer:User)-[:PURCHASED]->(product)
+WHERE peer <> me
 
 // 3. Aggregate and Re-rank
-RETURN 
-    product.name, 
-    product.price,
-    distance AS semantic_score,
-    COUNT(other_user) AS popularity_score,
-    // Final score: similarity weighted by log of popularity
-    (1.0 - distance) + LOG(1 + COUNT(other_user)) * 0.5 AS final_score
+WITH product, score, COUNT(DISTINCT peer) AS peers
+RETURN
+    product.name AS name,
+    product.price AS price,
+    score AS semantic_score,
+    peers AS social_score,
+    // Final score: similarity plus the log of the social score
+    score + LOG(1 + peers) * 0.5 AS final_score
 ORDER BY final_score DESC
 LIMIT 10
 ```

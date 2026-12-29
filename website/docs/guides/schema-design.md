@@ -1,6 +1,17 @@
 # Schema Design Guide
 
+<!-- doc-run: cypher -->
+
 A well-designed schema is crucial for performance, maintainability, and query efficiency. This guide covers best practices for modeling your domain in Uni.
+
+To try the Cypher examples, open a database and run them with `session.run(...)`:
+
+```python
+import uni_db
+
+db = uni_db.Uni.temporary()  # or Uni.open("./my-graph")
+session = db.session()
+```
 
 ## Schema Design Principles
 
@@ -204,6 +215,8 @@ Be intentional about nullable properties:
 }
 ```
 
+In the schema builder (Rust and Python), `.property()` and `.vector()` declare a **required** value and `.property_nullable()` an optional one. In Cypher DDL it is the other way round: a property is optional unless it says `NOT NULL`.
+
 ### Property Naming
 
 | Convention | Example | Notes |
@@ -240,8 +253,9 @@ declared name.
 
 **Case matters.** `Paper` and `paper` are two labels, and `KNOWS` and `knows`
 two relationship types, in queries, schema calls, bulk loads, procedures, forks
-and authorization policies. A read that names a known name in another case finds
-nothing of it and warns: ``There is no label `paper`; did you mean `Paper`?``.
+and authorization policies. A read that names a declared name in another case finds
+nothing of it and warns: ``There is no label `paper`; did you mean `Paper`?``. For a
+name that is only in the data, never declared, there is no such hint.
 
 **Labels and relationship types may hold any character**, declared or not, written
 with backticks in Cypher (`` (:`Pull Request`) ``, `` -[:`IN/OUT`]-> ``). A name with
@@ -332,7 +346,7 @@ Pair it with a MUVERA index for fast first-stage retrieval, then exact MaxSim re
 Beyond vectors, properties can declare typed collections — `List<T>` and string-keyed `Map<K, V>`, including nested forms:
 
 ```cypher
-CREATE LABEL Document (
+CREATE LABEL Article (
   tags     LIST<STRING>,             // typed list
   scores   MAP<STRING, FLOAT>,       // typed map
   sections MAP<STRING, LIST<INT>>    // nested
@@ -414,8 +428,8 @@ let results = session.query("
 // Define core properties in schema
 db.schema()
     .label("Person")
-    .property("name", DataType::String)    // Schema property (fast)
-    .property("email", DataType::String)   // Schema property (fast)
+    .property("name", DataType::String)            // Schema property (fast), required
+    .property_nullable("email", DataType::String)  // Schema property (fast), optional
     .apply().await?;
 
 // Create with schema + overflow properties
@@ -514,7 +528,9 @@ If you want to disable schemaless labels and edge types entirely, enable `strict
 
 === "Python"
     ```python
-    db = uni_db.UniBuilder.in_memory().strict_schema(True).build()
+    import uni_db
+
+    strict_db = uni_db.UniBuilder.in_memory().strict_schema(True).build()
     ```
 
 With `strict_schema` enabled:
@@ -777,9 +793,8 @@ ALTER LABEL Paper ADD PROPERTY citation_count INT32
 MATCH (p:Paper) RETURN p.citation_count
 ```
 
-This promotion reads and rewrites the label's table once, so it is the one
-schema change whose cost scales with data size. Declaring properties up front
-avoids it entirely.
+This promotion reads and rewrites the label's table once, so its cost grows with
+the size of the data. Declaring properties up front avoids it entirely.
 
 **Renaming or dropping a property changes the stored rows.** The typed column is
 renamed or dropped without rewriting it, but every row is also kept with all its
@@ -791,21 +806,23 @@ has to be dropped first; see
 
 ### Deprecating Properties
 
-Use state markers for gradual removal:
+The schema has no mark for a deprecated property, and `load_schema` refuses keys it does not know. Replace one in three steps:
 
-```json
-{
-  "Paper": {
-    "old_field": {
-      "type": "String",
-      "state": "deprecated",
-      "deprecated_since": "2024-01-01",
-      "migration_hint": "Use new_field instead"
-    },
-    "new_field": { "type": "String" }
-  }
-}
+```cypher
+// 1. Add the new property and fill it from the old one
+ALTER LABEL Paper ADD PROPERTY digital_object_id STRING
+
+MATCH (p:Paper) WHERE p.doi IS NOT NULL AND p.digital_object_id IS NULL
+SET p.digital_object_id = p.doi
+
+// 2. Move readers and writers to the new name, then
+// 3. drop the old property, and first the index on it
+DROP INDEX paper_doi
+
+ALTER LABEL Paper DROP PROPERTY doi
 ```
+
+Take a snapshot before the last step: a dropped value comes back only by restoring one. If only the name changes, one `ALTER LABEL Paper RENAME PROPERTY doi TO digital_object_id` does it all; see [Alter Schema](cypher-querying.md#alter-schema).
 
 ### Adding Labels/Edge Types
 
@@ -945,3 +962,4 @@ Before deploying your schema:
 - [Data Ingestion](data-ingestion.md) — Import data with your schema
 - [Indexing](../concepts/indexing.md) — Configure indexes
 - [Cypher Querying](cypher-querying.md) — Query your schema
+- [Upgrading](upgrading.md) — When to re-apply a schema after an upgrade

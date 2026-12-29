@@ -11,8 +11,9 @@
 
 // Rust guideline compliant
 
-use super::harness::run;
+use super::harness::{record_btree, run};
 use anyhow::Result;
+use uni_db::core::schema::IndexDefinition;
 use uni_db::{DataType, IndexType, ScalarType, Uni, UniConfig};
 
 fn config() -> UniConfig {
@@ -116,8 +117,8 @@ async fn refusal_pointers_from_the_procedure_and_the_builder() -> Result<()> {
     Ok(())
 }
 
-/// A DURATION or JSON BTree recorded before the refusal (here declared
-/// while the property was undeclared, then typed) builds `Online`, keeps
+/// A DURATION or JSON BTree recorded before the refusal (here while the
+/// property was undeclared, then typed) builds `Online`, keeps
 /// opening, rebuilds, and the queries on it answer.
 #[tokio::test]
 async fn refusal_pointers_existing_duration_and_json_indexes_still_open() -> Result<()> {
@@ -128,8 +129,8 @@ async fn refusal_pointers_existing_duration_and_json_indexes_still_open() -> Res
     {
         let db = Uni::open(&path).config(config()).build().await?;
         run(&db, "CREATE LABEL Doc (id INT)").await?;
-        run(&db, "CREATE INDEX idx_took FOR (d:Doc) ON (d.took)").await?;
-        run(&db, "CREATE INDEX idx_doc FOR (d:Doc) ON (d.doc)").await?;
+        record_btree(&db, "idx_took", "Doc", "took")?;
+        record_btree(&db, "idx_doc", "Doc", "doc")?;
         run(&db, "ALTER LABEL Doc ADD PROPERTY took DURATION").await?;
         run(&db, "ALTER LABEL Doc ADD PROPERTY doc JSON").await?;
         run(
@@ -158,7 +159,7 @@ async fn refusal_pointers_existing_duration_and_json_indexes_still_open() -> Res
         );
         assert!(matches!(
             db.storage().schema_manager().get_index(idx),
-            Some(uni_db::core::schema::IndexDefinition::Scalar(cfg)) if cfg.key.is_none()
+            Some(IndexDefinition::Scalar(cfg)) if cfg.key.is_none()
         ));
     }
     run(
@@ -198,7 +199,7 @@ async fn refusal_pointers_point_index_from_before_keys_is_upgraded() -> Result<(
         run(&db, "CREATE LABEL Spot (id INT)").await?;
         run(&db, "CREATE (:Spot {id: 0})").await?;
         db.flush().await?;
-        run(&db, "CREATE INDEX idx_loc FOR (p:Spot) ON (p.loc)").await?;
+        record_btree(&db, "idx_loc", "Spot", "loc")?;
         run(&db, "ALTER LABEL Spot ADD PROPERTY loc POINT").await?;
         db.storage()
             .schema_manager()

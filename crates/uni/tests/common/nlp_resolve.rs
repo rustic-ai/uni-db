@@ -409,18 +409,18 @@ async fn explain_rule_shows_the_evidence_for_a_merge() -> Result<()> {
             _ => None,
         })
         .expect("an EXPLAIN result");
-    let merge = tree
-        .children
-        .iter()
-        .find(|n| n.rule == "same_as" && text_of(n, "e").as_deref() == Some("Ada Lovelace"))
-        .expect("same_as(Lovelace, Ada Lovelace)");
     // Two signals: the surname clause (1) and the name-similarity clause (2).
-    let mut clauses: Vec<usize> = merge
-        .children
-        .iter()
-        .filter(|n| n.rule == "match_evidence")
-        .map(|n| n.clause_index)
-        .collect();
+    // Each is a derivation of the merge, over the one evidence it folds.
+    let mut clauses: Vec<usize> = Vec::new();
+    for merge in &tree.children {
+        assert_eq!(merge.rule, "same_as");
+        assert_eq!(text_of(merge, "e").as_deref(), Some("Ada Lovelace"));
+        let [evidence] = merge.children.as_slice() else {
+            panic!("one evidence for each derivation: {merge:?}");
+        };
+        assert_eq!(evidence.rule, "match_evidence");
+        clauses.push(evidence.clause_index);
+    }
     clauses.sort_unstable();
     assert_eq!(clauses, vec![1, 2]);
     Ok(())

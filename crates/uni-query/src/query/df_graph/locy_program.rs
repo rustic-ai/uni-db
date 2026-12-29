@@ -931,6 +931,13 @@ async fn run_program(
     allow_partial: bool,
 ) -> DFResult<Vec<RecordBatch>> {
     let start = Instant::now();
+    let post_fold = super::locy_fixpoint::PostFoldCtx {
+        params: params.clone(),
+        graph_ctx: Arc::clone(&graph_ctx),
+        session_ctx: Arc::clone(&session_ctx),
+        storage: Arc::clone(&storage),
+        schema_info: Arc::clone(&schema_info),
+    };
     let mut derived_store = DerivedStore::new();
     // Per-stratum profile rows, accumulated only when profiling is enabled.
     let mut stratum_profiles: Vec<LocyStratumProfile> = Vec::new();
@@ -1319,7 +1326,7 @@ async fn run_program(
                     // (#177). `None` when not profiling, so the metric walk is
                     // not paid on the ordinary path.
                     collector.as_ref().map(|_| &mut iter_ops),
-                    &params,
+                    &post_fold,
                 )
                 .await
                 {
@@ -1799,8 +1806,6 @@ fn convert_to_fixpoint_plans(
 
             let fold_bindings =
                 convert_fold_bindings(&rule.fold_bindings, &rule.yield_schema, plugin_registry)?;
-            let best_by_criteria =
-                convert_best_by_criteria(&rule.best_by_criteria, &rule.yield_schema)?;
 
             let has_priority = rule.priority.is_some();
 
@@ -1840,6 +1845,9 @@ fn convert_to_fixpoint_plans(
                 ArrowSchema::new(fields)
             };
 
+            let best_by_criteria =
+                convert_best_by_criteria(&rule.best_by_criteria, &yield_schema, &fold_bindings)?;
+
             let prob_column_name = rule
                 .yield_schema
                 .iter()
@@ -1876,6 +1884,7 @@ fn convert_to_fixpoint_plans(
                 prob_column_name,
                 non_linear,
                 yield_projection: rule.yield_projection.clone(),
+                node_keys: rule.node_keys.clone(),
             })
         })
         .collect()
@@ -1957,9 +1966,8 @@ fn convert_is_refs(
 
 /// Convert fold binding expressions to physical `FoldBinding`.
 ///
-/// The input column is looked up by the fold binding's output name (e.g., "total")
-/// in the yield schema, since the LocyProject aliases the aggregate input expression
-/// to the fold output name. The aggregate name is resolved against
+/// The input column has the FOLD variable's name (e.g., "total"), since the
+/// LocyProject aliases the aggregate input expression to it. The aggregate name is resolved against
 /// `plugin_registry` to obtain the [`uni_plugin::traits::locy::LocyAggregate`]
 /// trait object at plan time.
 fn convert_fold_bindings(
@@ -1970,7 +1978,7 @@ fn convert_fold_bindings(
     fold_bindings
         .iter()
         .map(|(name, yield_alias, expr)| {
-            let (agg_name, _input_col_name) = parse_fold_aggregate(expr)?;
+            let agg_name = parse_fold_aggregate(expr)?;
             let entry =
                 resolve_locy_aggregate(plugin_registry, agg_name.as_str()).ok_or_else(|| {
                     datafusion::error::DataFusionError::Plan(format!(
@@ -1992,14 +2000,15 @@ fn convert_fold_bindings(
                 });
             }
 
-            // The LocyProject projects the aggregate input expression AS the fold
-            // output name, so the input column index matches the yield schema position.
-            // Also store the column name for name-based resolution at execution time
-            // (more robust when schema reconciliation changes column ordering).
+            // The LocyProject projects the aggregate input expression AS the
+            // FOLD variable, by which the input is found at execution time. The
+            // position is that of its output among the YIELD columns; an output
+            // that is not yielded has none, and must not pass for column 0,
+            // the KEY.
             let input_col_index = yield_schema
                 .iter()
-                .position(|yc| yc.name == *name || yc.name == *yield_alias)
-                .unwrap_or(0);
+                .position(|yc| yc.name == *yield_alias)
+                .unwrap_or(usize::MAX);
             Ok(FoldBinding {
                 output_name: yield_alias.clone(),
                 name: agg_name,
@@ -2012,13 +2021,13 @@ fn convert_fold_bindings(
         .collect()
 }
 
-/// Parse a fold aggregate expression into (canonical_name, input_column_name).
+/// The canonical name of the aggregate a fold calls.
 ///
 /// Normalizes grammar aliases to canonical names: `MMAX`→`MAX`,
 /// `MMIN`→`MIN`, `MCOUNT`→`COUNT`. The zero-arg `COUNT()`/`MCOUNT()` form
 /// returns the `COUNTALL` sentinel. `MSUM`/`MNOR`/`MPROD` are already
 /// canonical (`MSUM` takes numbers only, so it is not `SUM`).
-fn parse_fold_aggregate(expr: &Expr) -> DFResult<(smol_str::SmolStr, String)> {
+fn parse_fold_aggregate(expr: &Expr) -> DFResult<smol_str::SmolStr> {
     match expr {
         Expr::FunctionCall { name, args, .. } => {
             let upper = name.to_uppercase();
@@ -2026,7 +2035,7 @@ fn parse_fold_aggregate(expr: &Expr) -> DFResult<(smol_str::SmolStr, String)> {
 
             // COUNT/MCOUNT with zero args → CountAll (like SQL COUNT(*))
             if is_count && (args.is_empty() || matches!(args.as_slice(), [Expr::Wildcard])) {
-                return Ok((smol_str::SmolStr::new_static("COUNTALL"), String::new()));
+                return Ok(smol_str::SmolStr::new_static("COUNTALL"));
             }
 
             let canonical = match upper.as_str() {
@@ -2053,17 +2062,12 @@ fn parse_fold_aggregate(expr: &Expr) -> DFResult<(smol_str::SmolStr, String)> {
                     )));
                 }
             };
-            let col_name = match args.first() {
-                Some(Expr::Variable(v)) => v.clone(),
-                Some(Expr::Property(_, prop)) => prop.clone(),
-                Some(other) => other.to_string_repr(),
-                None => {
-                    return Err(datafusion::error::DataFusionError::Plan(
-                        "FOLD aggregate function requires at least one argument".to_string(),
-                    ));
-                }
-            };
-            Ok((canonical, col_name))
+            if args.is_empty() {
+                return Err(datafusion::error::DataFusionError::Plan(
+                    "FOLD aggregate function requires at least one argument".to_string(),
+                ));
+            }
+            Ok(canonical)
         }
         _ => Err(datafusion::error::DataFusionError::Plan(
             "FOLD binding must be a function call (e.g., SUM(x))".to_string(),
@@ -2071,45 +2075,45 @@ fn parse_fold_aggregate(expr: &Expr) -> DFResult<(smol_str::SmolStr, String)> {
     }
 }
 
-/// Convert best-by criteria expressions to physical `SortCriterion`.
+/// Convert a rule's ranking columns to physical `SortCriterion`.
 ///
-/// Resolves the criteria column by trying:
-/// 1. Property name (e.g., `e.cost` → "cost")
-/// 2. Variable name (e.g., `cost`)
-/// 3. Full expression string (e.g., "e.cost" as a variable name)
+/// Each is a column of the rule's rows by its exact name, as the planner
+/// resolved the `BEST BY`: a YIELD column, a hidden one of `yield_schema`, or
+/// the input of one of `folds`, which the rows carry under its FOLD variable.
+///
+/// # Errors
+///
+/// Anything else. Taken by its last name, a criterion ranked by another column.
 fn convert_best_by_criteria(
     criteria: &[(Expr, bool)],
-    yield_schema: &[LocyYieldColumn],
+    yield_schema: &ArrowSchema,
+    folds: &[FoldBinding],
 ) -> DFResult<Vec<SortCriterion>> {
     criteria
         .iter()
         .map(|(expr, ascending)| {
-            let col_name = match expr {
-                Expr::Property(_, prop) => prop.clone(),
-                Expr::Variable(v) => v.clone(),
-                _ => {
-                    return Err(datafusion::error::DataFusionError::Plan(
-                        "BEST BY criterion must be a variable or property reference".to_string(),
-                    ));
-                }
+            let resolved = match expr {
+                Expr::Variable(name) => yield_schema
+                    .index_of(name)
+                    .ok()
+                    .or_else(|| {
+                        folds
+                            .iter()
+                            .find(|fold| fold.input_col_name.as_ref() == Some(name))
+                            .map(|fold| fold.input_col_index)
+                    })
+                    .map(|col_index| (name, col_index)),
+                _ => None,
             };
-            // Try exact match first, then try just the last component after '.'
-            let col_index = yield_schema
-                .iter()
-                .position(|yc| yc.name == col_name)
-                .or_else(|| {
-                    let short_name = col_name.rsplit('.').next().unwrap_or(&col_name);
-                    yield_schema.iter().position(|yc| yc.name == short_name)
-                })
-                .ok_or_else(|| {
-                    datafusion::error::DataFusionError::Plan(format!(
-                        "BEST BY column '{}' not found in yield schema",
-                        col_name
-                    ))
-                })?;
+            let (column, col_index) = resolved.ok_or_else(|| {
+                datafusion::error::DataFusionError::Plan(format!(
+                    "BEST BY ranks by `{}`, which is no column of the rule's rows",
+                    expr.to_string_repr()
+                ))
+            })?;
             Ok(SortCriterion {
                 col_index,
-                column: yield_schema[col_index].name.clone(),
+                column: column.clone(),
                 ascending: *ascending,
                 nulls_first: false,
             })
@@ -2450,9 +2454,8 @@ mod tests {
             distinct: false,
             window_spec: None,
         };
-        let (kind, col) = parse_fold_aggregate(&expr).unwrap();
+        let kind = parse_fold_aggregate(&expr).unwrap();
         assert_eq!(kind.as_str(), "SUM");
-        assert_eq!(col, "cost");
     }
 
     #[test]
@@ -2463,9 +2466,30 @@ mod tests {
             distinct: false,
             window_spec: None,
         };
-        let (kind, col) = parse_fold_aggregate(&expr).unwrap();
+        let kind = parse_fold_aggregate(&expr).unwrap();
         assert_eq!(kind.as_str(), "MAX");
-        assert_eq!(col, "score");
+    }
+
+    /// A ranking column is one of the rows' columns by its exact name: the
+    /// property a criterion ends in, and what a dotted name ends in, are not.
+    #[test]
+    fn best_by_columns_are_exact_names() {
+        let rows = ArrowSchema::new(vec![
+            Field::new("a", DataType::UInt64, true),
+            Field::new("c", DataType::Float64, true),
+            Field::new("__deriv_rank_0", DataType::LargeBinary, true),
+        ]);
+        let by = |expr: Expr| convert_best_by_criteria(&[(expr, true)], &rows, &[]);
+        let variable = |name: &str| Expr::Variable(name.to_string());
+
+        let ranked = by(variable("__deriv_rank_0")).unwrap();
+        assert_eq!(
+            (ranked[0].col_index, ranked[0].column.as_str()),
+            (2, "__deriv_rank_0")
+        );
+        assert_eq!(by(variable("c")).unwrap()[0].col_index, 1);
+        assert!(by(variable("e.c")).is_err());
+        assert!(by(Expr::Property(Box::new(variable("e")), "c".to_string())).is_err());
     }
 
     #[test]

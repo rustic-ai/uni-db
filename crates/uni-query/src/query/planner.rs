@@ -27,13 +27,13 @@ use uni_common::core::schema::{
     ScalarIndexType, Schema, SparseVectorIndexConfig, TokenizerConfig, VectorIndexConfig,
 };
 use uni_cypher::ast::{
-    AlterEdgeType, AlterLabel, BinaryOp, CallKind, Clause, CreateConstraint, CreateEdgeType,
-    CreateFullTextIndex, CreateInvertedIndex, CreateJsonFtsIndex, CreateLabel, CreateScalarIndex,
-    CreateVectorIndex, CypherLiteral, Direction, DropConstraint, DropEdgeType, DropLabel, Expr,
-    MapProjectionItem, MatchClause, MergeClause, NodePattern, PathPattern, Pattern, PatternElement,
-    Query, RelationshipPattern, RemoveItem, ReturnClause, ReturnItem, SchemaCommand, SetClause,
-    SetItem, ShortestPathMode, ShowConstraints, SortItem, Statement, UnaryOp, WithClause,
-    WithRecursiveClause,
+    AlterEdgeType, AlterLabel, BinaryOp, CallClause, CallKind, Clause, CreateConstraint,
+    CreateEdgeType, CreateFullTextIndex, CreateInvertedIndex, CreateJsonFtsIndex, CreateLabel,
+    CreateScalarIndex, CreateVectorIndex, CypherLiteral, Direction, DropConstraint, DropEdgeType,
+    DropLabel, Expr, MapProjectionItem, MatchClause, MergeClause, NodePattern, PathPattern,
+    Pattern, PatternElement, Query, RelationshipPattern, RemoveItem, ReturnClause, ReturnItem,
+    SchemaCommand, SetClause, SetItem, ShortestPathMode, ShowConstraints, SortItem, Statement,
+    UnaryOp, WithClause, WithRecursiveClause,
 };
 use uni_cypher::visit::{Mentions, Visitor, may_read, reads_of, reads_only, unbound_name};
 use uni_query_functions::functions;
@@ -42,9 +42,11 @@ use uni_query_functions::row_eval::node;
 #[doc(inline)]
 pub use crate::query::scope::{VariableInfo, VariableType};
 
+mod content_uid;
 mod pushdown;
 mod renamed_parameters;
 mod required;
+mod stored_only;
 mod windows;
 
 #[doc(inline)]
@@ -54,6 +56,7 @@ pub(crate) use required::{
 };
 #[doc(hidden)]
 pub use required::{set_unread_column_dropping, unread_column_drops};
+pub(crate) use stored_only::tests_no_node_passes;
 
 use pushdown::{Edit, Reader, bound_by};
 use windows::{ClauseWindows, contains_window, grouped_aggregates};
@@ -226,7 +229,7 @@ fn collect_expr_parameters(expr: &Expr, names: &mut Vec<String>) {
                 names.push(name.clone());
             }
         }
-        Expr::UnaryOp { expr: e, .. } => collect_expr_parameters(e, names),
+        Expr::UnaryOp { expr: e, .. } | Expr::Property(e, _) => collect_expr_parameters(e, names),
         Expr::BinaryOp { left, right, .. } => {
             collect_expr_parameters(left, names);
             collect_expr_parameters(right, names);
@@ -1029,6 +1032,34 @@ fn const_number(value: uni_common::Value) -> Result<ConstNumber> {
     }
 }
 
+/// The value of a key of a map parameter, as `$session.page_size`; null for a
+/// key the map does not have.
+fn const_map_entry<'a>(
+    expr: &Expr,
+    params: &'a uni_common::Params,
+) -> Result<&'a uni_common::Value> {
+    match expr {
+        Expr::Parameter(name) => params.get(name).ok_or_else(|| {
+            anyhow::Error::new(uni_common::UniError::ParameterMissing {
+                names: vec![name.clone()],
+            })
+        }),
+        Expr::Property(map, key) => match const_map_entry(map, params)? {
+            uni_common::Value::Map(entries) => {
+                Ok(entries.get(key).unwrap_or(&uni_common::Value::Null))
+            }
+            uni_common::Value::Null => Ok(&uni_common::Value::Null),
+            other => Err(anyhow!(
+                "TypeError: InvalidArgumentType - the key `{key}` is read of {}, not of a map",
+                other.type_name()
+            )),
+        },
+        _ => Err(anyhow!(
+            "SyntaxError: InvalidArgumentType - expression is not a constant integer expression"
+        )),
+    }
+}
+
 fn eval_const_numeric_expr(expr: &Expr, params: &uni_common::Params) -> Result<ConstNumber> {
     match expr {
         Expr::Literal(CypherLiteral::Integer(n)) => Ok(ConstNumber::Int(*n)),
@@ -1050,6 +1081,15 @@ fn eval_const_numeric_expr(expr: &Expr, params: &uni_common::Params) -> Result<C
             None => Err(anyhow::Error::new(uni_common::UniError::ParameterMissing {
                 names: vec![name.to_string()],
             })),
+        },
+        Expr::Property(_, key) => match const_map_entry(expr, params)? {
+            uni_common::Value::Int(n) => Ok(ConstNumber::Int(*n)),
+            uni_common::Value::Float(f) => Ok(ConstNumber::Float(*f)),
+            other => Err(anyhow!(
+                "TypeError: InvalidArgumentType - expected numeric value for the key `{key}` \
+                 of a map parameter, got {}",
+                other.type_name()
+            )),
         },
         Expr::UnaryOp {
             op: uni_cypher::ast::UnaryOp::Neg,
@@ -1587,6 +1627,7 @@ fn validate_expression(expr: &Expr, vars_in_scope: &[VariableInfo]) -> Result<()
     validate_boolean_expression(expr)?;
     validate_no_nested_aggregation(expr)?;
     reject_distinct_on_scalar_functions(expr)?;
+    content_uid::refuse_reads(expr, vars_in_scope)?;
     validate_names_and_types(expr, vars_in_scope)
 }
 
@@ -1801,6 +1842,46 @@ pub enum FusionKind {
     /// indexes. Reserved: emitted once fork-local sparse indexes land
     /// (issue #95 Task #4 introduces `ForkLocalIndexKind::Sparse`).
     SparseDot,
+}
+
+/// Refuses a statement, or the body of a `CALL { }` in it, that no clause
+/// concludes.
+///
+/// `RETURN`, a clause that writes and a last `CALL` conclude one. A write
+/// before the last clause does not: openCypher ends a query with `RETURN` or an
+/// updating clause.
+fn refuse_unconcluded(query: &Query) -> Result<()> {
+    let statement = match query {
+        Query::Single(statement) => statement,
+        Query::Union { left, right, .. } => {
+            refuse_unconcluded(left)?;
+            return refuse_unconcluded(right);
+        }
+        Query::Explain(inner) | Query::TimeTravel { query: inner, .. } => {
+            return refuse_unconcluded(inner);
+        }
+        Query::Schema(_) => return Ok(()),
+    };
+    for clause in &statement.clauses {
+        if let Clause::Call(CallClause {
+            kind: CallKind::Subquery(body),
+            ..
+        }) = clause
+        {
+            refuse_unconcluded(body)?;
+        }
+    }
+    let last = match statement.clauses.last() {
+        Some(Clause::Match(m)) if m.optional => "OPTIONAL MATCH",
+        Some(Clause::Match(_)) => "MATCH",
+        Some(Clause::With(_) | Clause::WithRecursive(_)) => "WITH",
+        Some(Clause::Unwind(_)) => "UNWIND",
+        _ => return Ok(()),
+    };
+    Err(anyhow!(
+        "SyntaxError: InvalidClauseComposition - A query cannot end with {last}: it must end with \
+         RETURN or with a clause that writes (CREATE, MERGE, SET, REMOVE, DELETE, FOREACH)"
+    ))
 }
 
 /// How a variable imported into a subquery body ([`LogicalPlan::OuterRow`])
@@ -3573,6 +3654,54 @@ pub(crate) enum WhereScope {
     },
 }
 
+/// One label of a scan that reads the nodes with any of several.
+#[derive(Debug)]
+struct LabelBranch {
+    label: String,
+    /// The label whose own table is read, a plugin's included; without one, the
+    /// nodes with the label are read from the main table.
+    id: Option<u16>,
+}
+
+/// Scans the nodes that have any of the labels of `branches`, each node once.
+///
+/// One scan per label under a deduplicating union, rather than one scan of all:
+/// several labels in a `ScanMainByLabels` mean a node that has all of them.
+///
+/// # Panics
+///
+/// Panics if `branches` is empty.
+fn scan_any_label(
+    branches: &[LabelBranch],
+    variable: &str,
+    filter: Option<Expr>,
+    optional: bool,
+) -> LogicalPlan {
+    branches
+        .iter()
+        .map(|branch| match branch.id {
+            Some(label_id) => LogicalPlan::Scan {
+                label_id,
+                labels: vec![branch.label.clone()],
+                variable: variable.to_string(),
+                filter: filter.clone(),
+                optional,
+            },
+            None => LogicalPlan::ScanMainByLabels {
+                labels: vec![branch.label.clone()],
+                variable: variable.to_string(),
+                filter: filter.clone(),
+                optional,
+            },
+        })
+        .reduce(|left, right| LogicalPlan::Union {
+            left: Box::new(left),
+            right: Box::new(right),
+            all: false,
+        })
+        .expect("a disjunction has labels")
+}
+
 impl QueryPlanner {
     /// Create a root planner for `env`.
     ///
@@ -3997,9 +4126,10 @@ impl QueryPlanner {
     /// openCypher: YIELD selects fields of the procedure's declared output, so
     /// an unknown one is a compile-time error. It used to produce a column of
     /// NULLs. Checked against the plugin procedure's or algorithm's declared
-    /// outputs; a procedure whose signature tags a node-shaped yield
-    /// (`_yield_kind = node_vid_source`, the search procedures) maps any other
-    /// name to the node or a canonical score column, so it accepts every name.
+    /// outputs. A procedure whose signature tags a node-shaped yield
+    /// (`_yield_kind = node_vid_source`, the search procedures) gives the node
+    /// under any name but those of the search scores and ids: such a name is
+    /// refused unless the procedure declares it.
     /// A procedure the plugin registry does not know is resolved, and its
     /// outputs checked, when it runs.
     fn check_yield_names(
@@ -4010,21 +4140,19 @@ impl QueryPlanner {
         if yields.is_empty() {
             return Ok(());
         }
+        let mut node_yield = false;
         let declared: Vec<String> = if let Some(entry) = self.resolve_plugin_procedure(procedure) {
-            let node_yield = entry.signature.yields.iter().any(|f| {
+            node_yield = entry.signature.yields.iter().any(|f| {
                 f.metadata()
                     .get("_yield_kind")
                     .is_some_and(|v| v == "node_vid_source")
             });
+            let outputs = entry.signature.yields.iter().map(|f| f.name().to_string());
             if node_yield {
-                return Ok(());
+                std::iter::once("node".to_string()).chain(outputs).collect()
+            } else {
+                outputs.collect()
             }
-            entry
-                .signature
-                .yields
-                .iter()
-                .map(|f| f.name().to_string())
-                .collect()
         } else if let Some(entry) = self.resolve_plugin_algorithm(procedure) {
             entry
                 .provider
@@ -4037,7 +4165,13 @@ impl QueryPlanner {
             return Ok(());
         };
         for (name, _) in yields {
-            if !declared.iter().any(|d| d == name) {
+            // A search procedure also knows other spellings (`dist`, `_vid`).
+            let provided = if node_yield {
+                super::df_graph::procedure_call::map_yield_to_canonical(name)
+            } else {
+                name.as_str()
+            };
+            if !declared.iter().any(|d| d == provided) {
                 let listed = if declared.is_empty() {
                     "it declares no outputs".to_string()
                 } else {
@@ -4050,6 +4184,32 @@ impl QueryPlanner {
             }
         }
         Ok(())
+    }
+
+    /// Refuses a call inside a query, without `YIELD`, of a procedure that has
+    /// results: a query names what it takes from a call (openCypher).
+    ///
+    /// `written` is the name in the statement, `resolved` the one that runs. A
+    /// procedure that neither the plugin registry nor the executor knows is
+    /// resolved when it runs.
+    fn check_calls_without_results(&self, written: &str, resolved: &str) -> Result<()> {
+        let output = if let Some(entry) = self.resolve_plugin_procedure(resolved) {
+            entry.signature.yields.first().map(|f| f.name().to_string())
+        } else if let Some(entry) = self.resolve_plugin_algorithm(resolved) {
+            let fields = &entry.provider.signature().output_fields;
+            fields.first().map(|f| f.name().to_string())
+        } else {
+            crate::query::executor::procedure::builtin_procedure_output(resolved)
+                .map(str::to_string)
+        };
+        match output {
+            Some(output) => Err(anyhow!(
+                "SyntaxError: InvalidProcedureCall - procedure `{written}` returns results, \
+                 so a call to it inside a query must name them with YIELD (for example \
+                 `CALL {written}(...) YIELD {output}`)"
+            )),
+            None => Ok(()),
+        }
     }
 
     /// The plugin registry's algorithm entry for a user-typed name, under the
@@ -4127,6 +4287,20 @@ impl QueryPlanner {
             }
         };
         crate::query::rewrite::function_rename::rewrite_function_calls_in_query(query, &mut rename)
+    }
+
+    /// Plans `query`, a whole statement as its caller wrote it.
+    ///
+    /// The body of an `EXISTS` or a clause of a Locy program is a query too,
+    /// and may end with a `MATCH`; [`Self::plan`] is for those.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::plan`], and a syntax error for a statement whose last
+    /// clause neither returns nor writes.
+    pub fn plan_statement(&self, query: Query) -> Result<LogicalPlan> {
+        refuse_unconcluded(&query)?;
+        self.plan(query)
     }
 
     /// Plan a Cypher query with no pre-bound variables.
@@ -4724,6 +4898,7 @@ impl QueryPlanner {
         for (clause_idx, clause) in query.clauses.into_iter().enumerate() {
             uni_common::statement_limits::check()?;
             refuse_write_to_shared_column(&clause, &vars_in_scope)?;
+            content_uid::refuse_in_clause(&clause, &vars_in_scope)?;
             match clause {
                 Clause::Match(match_clause) => {
                     plan = self.plan_match_clause(&match_clause, plan, &mut vars_in_scope)?;
@@ -4899,6 +5074,11 @@ impl QueryPlanner {
                             self.check_yield_names(&procedure_name, &yields)?;
                             self.check_procedure_argument_literals(&procedure_name, arguments)?;
                             self.check_procedure_arity(&procedure_name, arguments.len())?;
+                            let in_query = !matches!(plan, LogicalPlan::Empty)
+                                || clause_idx + 1 < clause_count;
+                            if in_query && call_clause.yield_items.is_empty() {
+                                self.check_calls_without_results(procedure, &procedure_name)?;
+                            }
                             if matches!(plan, LogicalPlan::Empty) {
                                 // Standalone CALL (first clause) — use directly
                                 plan = LogicalPlan::ProcedureCall {
@@ -4918,19 +5098,6 @@ impl QueryPlanner {
                                 if has_yield_star {
                                     return Err(anyhow!(
                                         "SyntaxError: UnexpectedSyntax - YIELD * is only allowed in standalone procedure calls"
-                                    ));
-                                }
-                                if let Some(entry) = self.resolve_plugin_procedure(&procedure_name)
-                                    && !entry.signature.yields.is_empty()
-                                {
-                                    return Err(anyhow!(
-                                        "SyntaxError: InvalidProcedureCall - procedure `{}` \
-                                         returns results, so a call to it inside a query \
-                                         must name them with YIELD (for example \
-                                         `CALL {}(...) YIELD {}`)",
-                                        procedure,
-                                        procedure,
-                                        entry.signature.yields[0].name()
                                     ));
                                 }
                                 let (input, arguments) = hoist_procedure_arguments(
@@ -6308,57 +6475,66 @@ impl QueryPlanner {
             _ => return Err(anyhow!("ShortestPath must end with a node")),
         };
 
-        let source_var = source_node
-            .variable
-            .clone()
-            .ok_or_else(|| anyhow!("Source node must have variable in shortestPath"))?;
-        let target_var = target_node
-            .variable
-            .clone()
-            .ok_or_else(|| anyhow!("Target node must have variable in shortestPath"))?;
-        // The unnamed form, `MATCH shortestPath((a)-[*]->(b))`, still matches
-        // per path; a hidden variable carries the path the operator needs.
-        let path_var = path
-            .variable
-            .clone()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| self.next_anon_var());
+        // An end without a name is bound under a hidden one. So is the path of
+        // the unnamed form, `MATCH shortestPath((a)-[*]->(b))`, which still
+        // matches per path.
+        let named = |variable: &Option<String>| {
+            variable
+                .clone()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| self.next_anon_var())
+        };
+        let source_var = named(&source_node.variable);
+        let target_var = named(&target_node.variable);
+        let path_var = named(&path.variable);
 
         let source_bound = is_var_in_scope(vars_in_scope, &source_var);
-        let target_bound = is_var_in_scope(vars_in_scope, &target_var);
+        // `(a)-[*0..]->(a)`: the source binds the target too.
+        let target_bound = is_var_in_scope(vars_in_scope, &target_var) || target_var == source_var;
+        for end in [&source_var, &target_var] {
+            refuse_bound_non_node(vars_in_scope, end)?;
+        }
 
         // Plan source node if not bound
         if !source_bound {
             plan = self.plan_unbound_node(source_node, &source_var, plan, optional)?;
-        } else if let Some(prop_filter) =
-            self.properties_to_expr(&source_var, &source_node.properties)
+        } else if let Some(node_filter) =
+            self.node_filter_expr(&source_var, &source_node.labels, &source_node.properties)
         {
             plan = LogicalPlan::Filter {
                 input: Box::new(plan),
-                predicate: prop_filter,
+                predicate: node_filter,
                 optional_variables: HashSet::new(),
             };
         }
 
         // Plan target node if not bound
-        let target_label_id = if !target_bound {
-            // Use first label for target_label_id
-            let target_label_name = target_node
-                .labels
-                .first()
-                .ok_or_else(|| anyhow!("Target node must have label if not already bound"))?;
+        let target_label_id = if target_bound {
+            if let Some(node_filter) =
+                self.node_filter_expr(&target_var, &target_node.labels, &target_node.properties)
+            {
+                plan = LogicalPlan::Filter {
+                    input: Box::new(plan),
+                    predicate: node_filter,
+                    optional_variables: HashSet::new(),
+                };
+            }
+            0 // Wildcard for already-bound target
+        } else if let Some(target_label_name) = target_node.labels.first() {
             // Native lookup first; then consult `CatalogProvider` /
             // `ReplacementScanProvider` and allocate a virtual label-id
             // (M5b follow-up #6). Virtual ids dispatch to
             // `CatalogVertexScanExec` at physical-plan time.
-            let target_label_id =
-                if let Some(meta) = self.env.schema.resolve_label(target_label_name) {
-                    Some(meta.id)
-                } else if let Some((vid, _)) = self.allocate_virtual_label(target_label_name)? {
-                    Some(vid)
-                } else {
-                    None
-                };
+            let target_label_id = if target_node.labels.is_proper_disjunction() {
+                // Several labels in one `Scan` mean a node that has them all.
+                None
+            } else if let Some(meta) = self.env.schema.resolve_label(target_label_name) {
+                Some(meta.id)
+            } else if let Some((vid, _)) = self.allocate_virtual_label(target_label_name)? {
+                Some(vid)
+            } else {
+                None
+            };
 
             if let Some(target_label_id) = target_label_id {
                 // An entry naming another variable — `(b {x: a.x})` — cannot be
@@ -6386,22 +6562,17 @@ impl QueryPlanner {
                 }
                 target_label_id
             } else {
-                // A label the schema does not declare: scan it schemalessly,
-                // as the source is, and walk to that scan's rows — the
+                // A label the schema does not declare, or any of several: scan
+                // it as the source is, and walk to that scan's rows — the
                 // already-bound case below.
                 plan = self.plan_unbound_node(target_node, &target_var, plan, optional)?;
                 0
             }
         } else {
-            if let Some(prop_filter) = self.properties_to_expr(&target_var, &target_node.properties)
-            {
-                plan = LogicalPlan::Filter {
-                    input: Box::new(plan),
-                    predicate: prop_filter,
-                    optional_variables: HashSet::new(),
-                };
-            }
-            0 // Wildcard for already-bound target
+            // Any node may be the target. The physical planner expands from the
+            // source instead of building the product with this scan.
+            plan = self.plan_unbound_node(target_node, &target_var, plan, optional)?;
+            0
         };
 
         // Add ShortestPath operator
@@ -8666,7 +8837,13 @@ impl QueryPlanner {
             } else {
                 Reader::Mandatory
             };
-            self.place(&mut plan, source_variable, reader, Edit::LabelUnion(labels));
+            let branches = self.label_branches(&labels)?;
+            self.place(
+                &mut plan,
+                source_variable,
+                reader,
+                Edit::LabelUnion(branches),
+            );
         }
 
         let mut plan = LogicalPlan::Traverse {
@@ -8918,6 +9095,37 @@ impl QueryPlanner {
         true
     }
 
+    /// How each of `labels` is read by a scan of the nodes that have any of them.
+    ///
+    /// Per-label branches under a `Union` only line up when every branch
+    /// produces the same Arrow schema. The narrow `Scan` resolves its columns
+    /// *per label*, so labels with different properties, or an undeclared one
+    /// among them, yield mismatched widths, and DataFusion's `UnionExec::try_new`
+    /// panics inside `union_schema` (issue rustic-ai/uni-db#62). Then every
+    /// stored label is read from the main table, whose scan takes its columns
+    /// from what the query reads, and so is a label that a plugin serves
+    /// (`HybridPhysicalPlanner::plan_union_branch`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no id is left for a label that a plugin serves.
+    fn label_branches(&self, labels: &[String]) -> Result<Vec<LabelBranch>> {
+        let share_schema = self.label_branches_share_property_schema(labels);
+        labels
+            .iter()
+            .map(|label| {
+                let id = match self.env.schema.resolve_label(label) {
+                    Some(meta) => share_schema.then_some(meta.id),
+                    None => self.allocate_virtual_label(label)?.map(|(id, _)| id),
+                };
+                Ok(LabelBranch {
+                    label: label.clone(),
+                    id,
+                })
+            })
+            .collect()
+    }
+
     /// Plan an unbound node (creates a Scan, ScanAll, ScanMainByLabel, ExtIdLookup, or CrossJoin).
     fn plan_unbound_node(
         &self,
@@ -9003,64 +9211,8 @@ impl QueryPlanner {
         // is encoded the same way the parser already encodes single edge
         // types, and reduces to one Scan with no Union wrapping.
         if node.labels.is_proper_disjunction() {
-            let label_names: Vec<String> = node.labels.names().to_vec();
-
-            // Per-label branches under a `Union` only line up when every
-            // branch produces the same Arrow schema. The narrow-scan
-            // `Scan` path resolves columns *per label*, so heterogeneous
-            // property sets (or any schemaless label in the mix) yield
-            // mismatched widths and DataFusion's `UnionExec::try_new`
-            // panics inside `union_schema` (issue rustic-ai/uni-db#62).
-            //
-            // For those cases, lower every branch to a *single-label*
-            // `ScanMainByLabels` instead. The schemaless main-table scan
-            // resolves columns from `all_properties` directly (no per-label
-            // expansion), so all branches emit a uniform schema and the
-            // outer `Union { all: false }` deduplicates correctly. We
-            // keep the per-branch Union shape (rather than collapsing to
-            // a single multi-label scan) because multi-label
-            // `ScanMainByLabels` has AND/intersection semantics — wrong
-            // for a disjunction.
-            let use_main_table_branches = !self.label_branches_share_property_schema(&label_names);
-
-            let mut branches: Vec<LogicalPlan> = Vec::with_capacity(label_names.len());
-            for label_name in &label_names {
-                let branch = if use_main_table_branches {
-                    LogicalPlan::ScanMainByLabels {
-                        labels: vec![label_name.clone()],
-                        variable: variable.to_string(),
-                        filter: node_scan_filter.clone(),
-                        optional,
-                    }
-                } else {
-                    let meta = self
-                        .env
-                        .schema
-                        .resolve_label(label_name)
-                        .expect("share_property_schema true implies all labels in schema");
-                    LogicalPlan::Scan {
-                        label_id: meta.id,
-                        labels: vec![label_name.clone()],
-                        variable: variable.to_string(),
-                        filter: node_scan_filter.clone(),
-                        optional,
-                    }
-                };
-                branches.push(branch);
-            }
-            // Left-leaning Union: Union(Union(A, B), C). All inner
-            // unions dedupe by row, so the outer one does too.
-            let mut iter = branches.into_iter();
-            let mut union_plan = iter
-                .next()
-                .expect("is_proper_disjunction implies at least 2 labels");
-            for next in iter {
-                union_plan = LogicalPlan::Union {
-                    left: Box::new(union_plan),
-                    right: Box::new(next),
-                    all: false,
-                };
-            }
+            let branches = self.label_branches(node.labels.names())?;
+            let union_plan = scan_any_label(&branches, variable, node_scan_filter, optional);
             let joined = Self::join_with_plan(plan, union_plan);
             return Ok(apply_residual_filter(joined, node_residual_filter));
         }
@@ -9242,7 +9394,18 @@ impl QueryPlanner {
 
         // 2. Label and type disjunctions narrow what is scanned. Before the
         //    filters, which a union of scans does not take.
-        conjuncts.retain(|c| !self.place_disjunction(&mut plan, c, vars_in_scope, reader));
+        let mut others = Vec::with_capacity(conjuncts.len());
+        let mut scans_several_labels = false;
+        for conjunct in conjuncts {
+            if self.place_disjunction(&mut plan, &conjunct, vars_in_scope, reader)? {
+                scans_several_labels |= vars_in_scope
+                    .iter()
+                    .any(|var| try_label_or_to_union(&conjunct, &var.name).is_some());
+            } else {
+                others.push(conjunct);
+            }
+        }
+        let mut conjuncts = others;
 
         // 3. A property against a constant goes to the scan or step that binds
         //    its variable, where an index can serve it.
@@ -9257,6 +9420,13 @@ impl QueryPlanner {
 
         // 5. Add Filter node for any remaining predicates
         let remaining = Self::combine_predicates(conjuncts).filter(|p| !p.is_true_literal());
+        // The optional scans of several labels emit a NULL row each. The filter
+        // that preserves NULL rows leaves one per entering row, and none beside a
+        // match, also when it has nothing left to test.
+        let remaining = remaining.or_else(|| {
+            (scans_several_labels && !optional_vars.is_empty())
+                .then_some(Expr::Literal(CypherLiteral::Bool(true)))
+        });
         if let Some(current_predicate) = remaining {
             // A subquery (`EXISTS { }`, `COUNT { }`, `COLLECT { }`) runs once
             // per row it is evaluated for, so it is evaluated last: only for

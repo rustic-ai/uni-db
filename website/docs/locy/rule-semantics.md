@@ -72,10 +72,27 @@ QUERY linked RETURN a.name AS a, b.name AS b   // the three derived edges
 - `result.derived` holds every rule's facts as they stood before the first
   command. Read a later state with a `QUERY` after the write.
 
-Before this, every command read the facts derived before the first command:
-a `QUERY` after a `DERIVE` answered without the derived edges, and a Cypher
-write ahead of the program's first `DERIVE` failed with "Mutation context not
-set".
+### In a session, a transaction and a scratch transaction
+
+| | `session.locy` | `tx.locy` | `session.scratch()`, then `locy` |
+|---|---|---|---|
+| Reads | the last committed state | the transaction's state, its own writes included | as `tx.locy` |
+| Writes | come back as `derived_fact_set` | go into the transaction | are discarded at the end |
+| Rules it knows | the session's | the session's and the transaction's | the same |
+| `$session.<key>` | from `session.params()` | the same | the same |
+
+Because a session-level program takes effect only when its writes are applied, `session.locy`
+refuses what cannot be deferred: a schema statement (`CREATE LABEL`, `CREATE VECTOR INDEX`, ...),
+an administrative statement, a procedure of either kind, and a procedure that declares external
+side effects. Run those with `session.run()`, or the program with `tx.locy()`. An `ASSUME` body
+refuses them everywhere, because its state is discarded.
+
+A program that fails after one of its commands wrote leaves half its writes in the transaction.
+The transaction is then **rollback-only**: every later statement and `commit()` fail with
+`TransactionRollbackOnly` (Python: `UniTransactionRollbackOnlyError`), and only `rollback()`
+remains. A program that fails before its first write, a compile error for example, leaves the
+transaction as it was. To try a program whose failure must not cost the transaction its other
+work, run it in a transaction of its own.
 
 The row-level evaluator (also used for `QUERY ... WHERE / RETURN / ORDER BY` and
 `EXPLAIN RULE ... WHERE`) answers operators as a Cypher `RETURN` does: `+`
@@ -87,6 +104,30 @@ not order (`duration('P1D') < duration('PT25H')` is `NULL`); `=~` matches a
 regular expression; `STARTS WITH` / `ENDS WITH` / `CONTAINS` over a non-string
 is `NULL`; any operator over `NULL` is `NULL` except Kleene `AND` / `OR`; and
 `AND` / `OR` with a non-boolean operand is a type error.
+
+## Incremental Re-evaluation
+
+A write command, an `ASSUME` and every `ABDUCE` candidate change the graph the rules are read from.
+Locy then derives again only the strata the change can reach. A stratum is derived again when one of
+its rules
+
+- reads what was written: a node pattern whose labels fit a node that was created, deleted or
+  relabeled, a relationship pattern whose types fit a created or deleted relationship, or a
+  property that was set;
+- refers with `IS` or `IS NOT` to a rule that is derived again; or
+- calls something whose inputs cannot be read off its text: a subquery or pattern comprehension, a
+  generator, a model, a function of a plugin, a retrieval function such as `similar_to`, or a
+  non-deterministic function such as `rand()`.
+
+Everything else keeps its facts, so the answers are those of a full evaluation. To profit, name
+labels and relationship types in patterns: `MATCH (a)-[r]->(b)` fits every write.
+Deleting a node counts as a change of every label and type, because its other labels and its
+detached relationships are not in the statement; `SET n = {...}` and `SET n += ...` count as a
+change of every property.
+
+`LocyStats` counts the split: `sequenced_strata_evaluated` and `sequenced_strata_reused` after a
+write command, `hypothetical_strata_evaluated` and `hypothetical_strata_reused` in `ASSUME` and
+`ABDUCE`.
 
 ## Which Rows Are One Fact
 
@@ -121,7 +162,7 @@ derivation merged into a fact counts in the fact's probability.
 
 ## Semi-Naive Evaluation
 
-Within a recursive stratum, Locy only re-evaluates rules using *newly derived* facts (the delta) rather than all known facts each iteration. This provides exponential speedup for transitive closures:
+Within a recursive stratum, Locy only re-evaluates rules using *newly derived* facts (the delta) rather than all known facts each iteration. For a transitive closure an iteration then costs its new facts, not all facts so far:
 
 ```
 Iteration 0: delta₀ = base facts from MATCH
@@ -147,9 +188,10 @@ The clauses must agree on what the relation is:
   may differ. Name a column with `AS` where a clause's expression would name it differently
   (`YIELD KEY a, KEY c AS b`).
 - Every clause that folds states the same `FOLD` names and aggregates (each over its own
-  argument), post-FOLD `WHERE`, `REQUIRE` and `BEST BY`, because these apply to the union. A
-  clause without `FOLD` seeds the fold and states none of them. In a rule without `FOLD`, every
-  clause states the same `BEST BY` or none does.
+  argument), post-FOLD `WHERE`, `REQUIRE` and `BEST BY`, and yields the same expression under
+  each non-KEY column, because these apply to the union. A clause without `FOLD` seeds the fold
+  and states none of them. In a rule without `FOLD`, every clause states the same `BEST BY` or
+  none does.
 
 A disagreement is a compile error (`YieldSchemaMismatch` or `ClauseMismatch`).
 
@@ -233,6 +275,41 @@ The facts of a program do not depend on the order its rows are stored or read in
 does the spelling a merged fact shows (see [Which Rows Are One Fact](#which-rows-are-one-fact)).
 
 `BEST BY` can use deterministic tie-breaking through config (`deterministic_best_by = true`).
+
+## EXPLAIN RULE
+
+`EXPLAIN RULE name [WHERE ...]` returns one tree. The root stands for the goal; each child is one
+derivation of a matching fact, and the children of a derivation are the facts of other rules (or
+of the same rule) it referenced. A derivation without children rests on the graph alone.
+
+| Field | Content |
+|---|---|
+| `rule`, `clause_index` | The rule, and which of its clauses (from 0) derived the fact |
+| `priority` | The clause's `PRIORITY`, if it has one |
+| `bindings` | The fact's columns |
+| `along_values` | The `ALONG` values carried to this step |
+| `graph_fact` | A short text of the fact, with the iteration that derived it |
+| `proof_probability` | The derivation's own `PROB` value: its local weight times every probability it referenced (1.0 in a rule without probabilities) |
+| `neural_calls` | One record for each model call; see [EXPLAIN with NeuralProvenance](advanced/neural-predicates.md#explain-with-neuralprovenance) |
+| `children` | The derivations of the facts this one used |
+
+For `A -> B -> C` and the recursive `reachable`, the tree of `reachable(A, C)` is
+
+```text
+reachable                             the goal
+  clause 1  {a: A, b: C}  [iter=1]    A -> B, and
+    clause 0  {a: B, b: C}  [iter=0]  B -> C
+```
+
+A fact with a `FOLD` has one child for each derivation it folds, not one for the fact. All of them
+show the folded value in `bindings`; what each contributed is in its `graph_fact` (`from {..}`) and
+`proof_probability`. In a rule with `BEST BY` or `PRIORITY` and no `FOLD`, the derivations of rows
+that were not kept are listed too.
+
+A fact used several times is expanded where it first appears. Elsewhere it is a leaf marked
+`(derived above)`, `(cycle)` when it lies on its own path, or `(depth limit)` where
+`max_explain_depth` cuts the tree. An evaluation that will be explained records every derivation
+as it goes, so an `EXPLAIN RULE` anywhere in a program makes the whole program slower.
 
 ## Limits and Guardrails
 

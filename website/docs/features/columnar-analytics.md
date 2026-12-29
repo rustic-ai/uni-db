@@ -46,3 +46,5 @@ Uni executes filters, projections, and aggregations using columnar, vectorized e
 ## When To Use
 
 Choose columnar analytics when you need fast aggregations and scans over large datasets, but still want graph and vector queries in the same system.
+
+To see how a query is executed and what it costs, use `EXPLAIN` and `PROFILE`: [Performance Tuning](../guides/performance-tuning.md). For ranking and running totals, see [Window Functions](window-functions.md).

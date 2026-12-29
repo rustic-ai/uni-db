@@ -575,7 +575,7 @@ impl GraphScanExec {
     /// property name, so a `v: Float64` declared on one label typed `s.v` on
     /// an unrelated schemaless label, and an integer stored there read back
     /// widened: `9007199254740993` as `9007199254740992.0`.
-    fn build_schemaless_vertex_schema(
+    pub(super) fn build_schemaless_vertex_schema(
         variable: &str,
         scanned: &[&str],
         properties: &[String],

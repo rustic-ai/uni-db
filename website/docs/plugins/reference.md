@@ -7,7 +7,8 @@ guides see [Loaders](loaders/index.md).
 
 The Python load methods are instance-scoped: a plugin loaded through `Uni` /
 `AsyncUni` is visible to every session on that instance until it is removed
-with `remove_plugin` or the instance is dropped.
+with `remove_plugin` or the instance is dropped. Plugins are not saved in the
+database: a process that opens it loads them again.
 
 ## Python API
 
@@ -25,21 +26,31 @@ grants `ScalarFn`, `AggregateFn`, `Procedure`. The same list drives both the
 **surface-registration gate** (which kinds the plugin may register) and the
 **host-fn grant set** (which capability-gated host imports are linked in).
 
+`limits` bounds each call of this plugin. Its keys are in
+[Resource quotas](#resource-quotas), its defaults in
+[Quotas](trust-and-capabilities.md#quotas).
+
 === "Sync (Uni)"
+
+    <!-- doc-run: skip reason="a signature" -->
 
     ```python
     def load_wasm_component(
         self,
         wasm_bytes: bytes,
         grants: list[str] | None = None,
+        limits: dict | None = None,
     ) -> dict: ...
 
     def load_wasm_extism(
         self,
         wasm_bytes: bytes,
         grants: list[str] | None = None,
+        limits: dict | None = None,
     ) -> dict: ...
     ```
+
+    <!-- doc-run: skip reason="the wheel has no WebAssembly loaders" -->
 
     ```python
     from uni_db import Uni
@@ -54,21 +65,27 @@ grants `ScalarFn`, `AggregateFn`, `Procedure`. The same list drives both the
 
 === "Async (AsyncUni)"
 
+    <!-- doc-run: skip reason="a signature" -->
+
     ```python
     async def load_wasm_component(
         self,
         wasm_bytes: bytes,
         grants: list[str] | None = None,
+        limits: dict | None = None,
     ) -> dict: ...
 
     async def load_wasm_extism(
         self,
         wasm_bytes: bytes,
         grants: list[str] | None = None,
+        limits: dict | None = None,
     ) -> dict: ...
     ```
 
     The async variants return an awaitable.
+
+    <!-- doc-run: skip reason="the wheel has no WebAssembly loaders" -->
 
     ```python
     from uni_db import AsyncUni
@@ -95,6 +112,7 @@ Both methods return a `dict` with the following keys:
 | `algorithms_registered` | `list[str]` | Qnames registered as graph algorithms. |
 | `effective_capabilities` | `list[str]` | Capabilities granted (manifest declared ∩ host grants). |
 | `denied_capabilities` | `list[str]` | Capabilities the plugin declared but the host did not grant. |
+| `limits` | `dict` | The six limits each call runs under, by the names of `limits`; `None` is no limit. |
 
 ### Rhai and Python (PyO3) loads
 
@@ -103,17 +121,17 @@ with different signatures from the two WASM methods above:
 
 | Method | On | Async? | Signature | Scope |
 | --- | --- | --- | --- | --- |
-| `load_rhai_plugin` | `Uni` / `AsyncUni` | both | `(script: str, grants: list[str] \| None = None) -> dict` | instance |
-| `load_python_plugin` | `Uni` / `AsyncUni` | both | `(module_src: str, module_name: str, grants: list[str] \| None = None) -> dict` | instance |
-| `load_python_plugin` | `Session` / `AsyncSession` (from `db.session()`) | both | `(module_src: str, module_name: str, grants: list[str] \| None = None) -> dict` | session |
+| `load_rhai_plugin` | `Uni` / `AsyncUni` | both | `(script: str, grants: list[str] \| None = None, limits: dict \| None = None) -> dict` | instance |
+| `load_python_plugin` | `Uni` / `AsyncUni` | both | `(module_src: str, module_name: str, grants: list[str] \| None = None, limits: dict \| None = None) -> dict` | instance |
+| `load_python_plugin` | `Session` / `AsyncSession` (from `db.session()`) | both | `(module_src: str, module_name: str, grants: list[str] \| None = None, limits: dict \| None = None) -> dict` | session |
 
 `Session` also exposes the decorator surface — `@session.scalar_fn(...)` /
 `@session.aggregate_fn(...)` / `@session.procedure(...)` plus
-`session.finalize_plugin(plugin_id, version=None, grants=None) -> dict` — as an
+`session.finalize_plugin(plugin_id, version=None, grants=None, limits=None) -> dict` — as an
 alternative to loading from a source string. All of these return a dict with
 `plugin_id`, `version`, `scalars_registered`, `aggregates_registered`,
-`procedures_registered`, `algorithms_registered`, and `denied_capabilities` (note: no
-`effective_capabilities` key, unlike the two WASM methods). See
+`procedures_registered`, `algorithms_registered`, `denied_capabilities` and `limits`
+(note: no `effective_capabilities` key, unlike the two WASM methods). See
 [Rhai](loaders/rhai.md) and [PyO3](loaders/pyo3.md) for usage.
 
 ### Listing and removing plugins
@@ -125,6 +143,21 @@ entry. Loading a plugin whose id is already installed is refused.
 | --- | --- | --- |
 | `plugins()` | `Uni` (sync); `await AsyncUni.plugins()` | `list[tuple[str, int, str]]` — `(plugin_id, generation, state)`, state lowercase (e.g. `"active"`) |
 | `remove_plugin(plugin_id)` | `Uni` (sync); `await AsyncUni.remove_plugin(plugin_id)` | `None`; unregisters everything the plugin registered |
+
+<!-- doc-run: fresh -->
+<!-- doc-run: setup
+from uni_db import Uni
+
+db = Uni.temporary()
+script = '''
+fn uni_manifest() {
+    #{ id: "ai.example.geo", version: "0.1.0",
+       scalar_fns: [#{ name: "zero", args: ["float"], returns: "float" }] }
+}
+fn zero(x) { 0.0 }
+'''
+db.load_rhai_plugin(script)
+-->
 
 ```python
 for plugin_id, generation, state in db.plugins():
@@ -188,7 +221,7 @@ For typed, in-process plugins use `add_plugin`:
 pub fn add_plugin<P: uni_plugin::Plugin>(&self, plugin: P) -> Result<()>;
 ```
 
-`add_plugin` is where the host **signature trust policy is enforced today**: the
+`add_plugin` and `reload` are where the host **signature trust policy** is enforced: the
 plugin's manifest is checked against the configured `PluginTrustConfig` before
 any registration runs. It then checks the ABI range, `scope = instance`, that the
 id is not already installed and that every non-optional dependency is installed;
@@ -203,7 +236,9 @@ pub fn plugins(&self) -> Vec<(PluginId, PluginHandle, LifecycleState)>;
 pub fn plugin(&self, id: &PluginId) -> Option<PluginHandle>;
 pub fn remove_plugin(&self, handle: &PluginHandle) -> Result<()>;
 pub fn reload<P: uni_plugin::Plugin>(&self, handle: &PluginHandle, plugin: P) -> Result<PluginHandle>;
-``` The default policy (`SignaturePolicy::Disabled`) accepts
+```
+
+The default policy (`SignaturePolicy::Disabled`) accepts
 everything; `RequireSigned` rejects an unsigned manifest or one signed by an
 untrusted key. Compile-time built-in plugins are implicitly trusted.
 
@@ -235,6 +270,7 @@ keep adapters alive):
 | `version` | `String` | Plugin version from the manifest. |
 | `effective_capabilities` | `Vec<String>` | Capabilities granted (declared ∩ host). |
 | `denied_capabilities` | `Vec<String>` | Capabilities declared but not granted. |
+| `limits` | `PluginLimits` | The limits each call runs under. |
 | `scalars_registered` | `Vec<String>` | Qnames registered as scalar fns. |
 | `aggregates_registered` | `Vec<String>` | Qnames registered as aggregate fns. |
 | `procedures_registered` | `Vec<String>` | Qnames registered as procedures. |
@@ -264,16 +300,21 @@ Rust; as plain grant strings they request the variant.
 | --- | --- | --- |
 | `Network` | `allow` [URL patterns](trust-and-capabilities.md#url-patterns) | HTTP egress. |
 | `Filesystem` | `read` / `write` [path patterns](trust-and-capabilities.md#other-patterns) | Filesystem read / write. |
-| `HostQuery` | `read_only`, `scopes` (label / edge-type prefixes) | Cypher / Locy queries back into the host session. |
+| `HostQuery` | `read_only`, `scopes` (label / edge-type prefixes) | Projecting a graph for `GraphCompute`: the labels and edge types an algorithm may read. No loader has a host function that runs a query. |
 | `Kms` | `key_ids` | KMS sign / verify. |
 | `Secret` | `ids` | Acquiring named secret handles. |
 | `Lock` | `granularity` (`Nodes`/`Edges`/`Both`/`Global`; the narrower side holds) | Explicit node / edge lock primitives. **Reserved** — the capability is declared and intersected, but the host functions are not yet callable. |
-| `Config` | `keys` patterns | Scoped configuration K/V access. |
+| `Config` | `keys` patterns | Scoped configuration K/V access. **Reserved** — declared and intersected, host functions not yet callable. |
 
 Grant strings accept either the PascalCase variant name (`HostQuery`) or the
-serde kebab-case tag (`host-query`); both fold to the same capability. Bucket-B
-names build with a permissive default payload (e.g. `HostQuery` → `read_only`,
-`scopes: ["**"]`), which the host then attenuates against its own grant.
+serde kebab-case tag (`host-query`); both fold to the same capability.
+
+!!! danger "A bare name is unlimited"
+
+    A grant string carries no list, so it stands for `["**"]`: `"Filesystem"` is every
+    file the process can read or write, `"Network"` every address, `"HostQuery"` every
+    label and edge type. Nothing narrows it afterwards. A narrower grant needs Rust; see
+    [Bare names](trust-and-capabilities.md#bare-names).
 
 In a manifest, an omitted or empty list is **nothing** and `["**"]` (or `["*"]`)
 is **everything**; an omitted `read_only` is `true`. An unknown field and a
@@ -314,31 +355,6 @@ The Python load methods default to `ScalarFn`, `AggregateFn`, `Procedure` when
 `HostQuery` (project the graph) — see
 [Graph Algorithms](graph-algorithms.md) for the kernel catalogue and a worked example.
 
-### Capability slices
-
-Separately from grants, an algorithm declares the **kernel slices** it needs, and
-the host checks them at registration. A slice is a versioned kernel family, so a
-guest written against a newer host fails to load with a clear typed error
-(`0x86A`) instead of trapping later on an unknown kernel.
-
-| Slice | Provides |
-| --- | --- |
-| `graph-compute@1` | The read-only coarse kernels over a projected graph: traversal, SpMV, set and edge-mask operations, sampling, similarity, emit. |
-| `graph-arena@1` | Mutable session-local structure a guest **grows** during a call — search trees, residual networks, agent populations — plus `arena_freeze` to turn one into an ordinary graph. |
-
-Declare them on your `AlgorithmSignature`:
-
-```rust
-slices: vec![
-    SliceReq { slice: "graph-compute".into(), version: 1 },
-    SliceReq { slice: "graph-arena".into(),   version: 1 },
-],
-```
-
-Omitting a slice you use is not an error today — the kernels are gated by the
-`GraphCompute` grant, not by the declaration. Declaring them is what buys you the
-load-time compatibility check, so declare what you use.
-
 ### Algorithm argument typing
 
 `AlgorithmSignature.args` declares the arguments the algorithm expects. The
@@ -362,22 +378,22 @@ for the full contract and the worked `CALL` examples.
 
 These capabilities exist but are **never** grantable from a bare grant string —
 `Capability::parse_grant` rejects them, and only first-party host code may
-construct them directly. Requesting one is an error on the strict path (the
-Rhai loader) and is dropped on the lenient paths (the WASM and Extism methods,
-the Python plugin loaders, the decorator surface, and the CLI, which warns).
+construct them directly. Requesting one from Python raises `ValueError`, as an unknown
+name does; the CLI prints a warning and goes on without it.
 
 | Name | Purpose |
 | --- | --- |
 | `Auth` | Authentication providers. |
 | `Authz` | Authorization policies. |
 | `Cdc` | CDC output sinks. |
-| `Catalog` | Catalogs / virtual schemas. |
+| `Catalog` | Catalogs / virtual schemas ([guide](catalog-providers.md)). |
 | `PluginDeclare` | Authority to call `uni.plugin.declare*` meta-procedures. |
 
 ### Resource quotas
 
 Quotas carry a number, so `Capability::parse_grant` rejects a bare quota name. In
-Python the number goes into the `limits` of the load. In a manifest's
+Python the number goes into the `limits` of the load; the quotas without a key in the
+last column can be set only from Rust. In a manifest's
 `capabilities:` list it is `value`: `{"kind": "memory-bytes", "value": 1048576}`.
 
 A quota is a ceiling. The host's holds for a plugin that does not mention it, a

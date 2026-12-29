@@ -1,123 +1,53 @@
 # uni-tck: openCypher TCK Test Harness for Uni
 
-Complete Technology Compatibility Kit (TCK) test harness for validating Uni's openCypher compliance against the M23 specification.
+Runs the openCypher Technology Compatibility Kit (TCK, milestone M23) against Uni: 3,929 scenarios in 221 feature files.
 
-## Overview
+The last full run without a declared schema failed none of them and skipped one; see `compliance_reports/schemaless/last_run_report.md`, and `compliance_reports/schema/` for the run with a schema.
 
-This crate implements a comprehensive test harness that runs all 3,929 TCK scenarios across 221 feature files to verify Uni's compliance with the openCypher specification.
+## Running
+
+Use the script. It runs every scenario as a test of its own, in parallel, and writes the reports:
+
+```bash
+scripts/run_tck_with_report.sh              # all scenarios, without a schema
+scripts/run_tck_with_report.sh --both       # without and with a declared schema
+UNI_TCK_SCHEMA_MODE=sidecar scripts/run_tck_with_report.sh   # with a declared schema only
+scripts/run_tck_with_report.sh "~Match1"    # the scenarios whose name contains Match1
+```
+
+Results are written to `target/cucumber/`. A full run also updates `compliance_reports/`; a filtered run does not.
+
+The test targets are:
+
+| Target | What it runs |
+|---|---|
+| `tck` (`tests/tck.rs`) | the scenarios, each one a test (`harness = false`) |
+| `integration` (`tests/integration.rs`) | tests of the harness itself |
+
+```bash
+cargo nextest run -p uni-tck --test integration
+```
 
 ## Structure
 
 ```
 crates/uni-tck/
 ├── src/
-│   ├── world.rs           # UniWorld - test state management
-│   ├── steps/             # Cucumber step definitions
-│   │   ├── given.rs       # Setup steps (empty graph, named graphs, etc.)
-│   │   ├── when_step.rs   # Execution steps (query execution)
-│   │   ├── then.rs        # Assertion steps (result validation)
-│   │   └── and.rs         # Side effect verification
-│   ├── parser/            # TCK syntax parser
-│   │   ├── value.rs       # Parse TCK values (nodes, edges, paths, scalars)
-│   │   └── table.rs       # Parse Gherkin tables
-│   ├── matcher/           # Result comparison
-│   │   ├── result.rs      # Query result matching (order-sensitive & agnostic)
-│   │   └── error.rs       # Error classification and matching
-│   └── fixtures/          # Named graph loaders
-│       └── binary_tree.rs # Example fixtures
+│   ├── world.rs           # UniWorld: the state of a scenario
+│   ├── run_summary.rs     # Summary of a run
+│   ├── steps/             # The steps: given, when, then, side effects, procedures
+│   ├── parser/            # TCK values (nodes, edges, paths, scalars) and tables
+│   ├── matcher/           # Comparison of results and errors
+│   └── fixtures/          # Loads the named graphs
 ├── tests/
-│   └── cucumber.rs        # Test runner
-└── features/              # 220 TCK feature files (copied from grammar/tck-M23)
-    ├── clauses/           # MATCH, CREATE, WHERE, etc.
-    ├── expressions/       # Literals, operators, functions
-    └── useCases/          # Real-world scenarios
+│   ├── tck.rs             # Finds and runs the scenarios
+│   └── integration.rs     # Tests of the harness
+└── tck/
+    ├── features/          # The 221 feature files of the TCK
+    └── graphs/            # The named graphs of the TCK
 ```
 
-## Running Tests
-
-### Run all TCK tests
-```bash
-cargo test -p uni-tck --test cucumber
-```
-
-### Run specific feature file
-```bash
-cargo test -p uni-tck --test cucumber -- features/expressions/literals/Literals1.feature
-```
-
-### Run specific scenario
-```bash
-cargo test -p uni-tck --test cucumber -- "Return a boolean true"
-```
-
-## Implementation Status
-
-### ✅ Completed (Phase 1)
-
-1. **Crate Structure**
-   - All dependencies configured
-   - Module organization in place
-   - Test runner infrastructure
-
-2. **UniWorld State Management**
-   - In-memory database initialization
-   - Query result/error tracking
-   - Side effects capture (nodes, edges, labels)
-   - Parameter storage
-
-3. **Step Definitions**
-   - **Given**: `an empty graph`, `any graph`, `the (.+) graph`, `having executed:`
-   - **When**: `executing query:`, `executing query with parameters:`
-   - **Then**: `result should be empty`, `result should be in order/any order`, `error should be raised`
-   - **And**: `no side effects`, `side effects should be:`
-
-4. **Value Parser** (nom-based)
-   - Scalars: null, bool, int, float, string
-   - Collections: lists, maps
-   - Graph types: nodes, edges, paths (basic)
-   - Escape sequences in strings
-
-5. **Result Matcher**
-   - Order-sensitive comparison
-   - Order-agnostic comparison (multiset algorithm)
-   - Float epsilon comparison (NaN/Infinity handling)
-   - Recursive value comparison
-   - Graph type comparison (nodes, edges, paths)
-
-6. **Error Matcher**
-   - Phase classification (compile-time vs runtime)
-   - Error type mapping (SyntaxError, TypeError, etc.)
-   - Detail code substring matching
-
-7. **Named Graph Fixtures**
-   - Registry pattern
-   - Placeholder implementations for binary trees
-   - Extensible design
-
-8. **Feature Files**
-   - All 221 TCK M23 feature files copied
-   - 3,929 scenarios available
-
-9. **Test Runner**
-   - Cucumber integration
-   - Tracing setup
-   - Libtest-compatible output
-
-### ✅ Status
-
-The suite is complete and green. The most recent run
-(`compliance_reports/schemaless/last_run_report.md`) is **3925 / 3926 scenarios,
-100.0% pass rate, 0 failures**; `src/` contains **zero** `todo!()`.
-
-Step implementations, the value parser (including path syntax and temporal
-types), named graph fixtures, error mapping and side-effect table parsing are
-all implemented — the "Phase 2" work items that used to be listed here are done.
-
-Run the suite with `scripts/run_tck_with_report.sh`, or a filtered subset with
-`scripts/run_tck_with_report.sh "~Match1"`. Artifacts land under
-`target/cucumber/` and are synced into `compliance_reports/` by mode.
-
-## Example TCK Scenario
+## A scenario
 
 ```gherkin
 Scenario: Return a boolean true lower case
@@ -132,28 +62,7 @@ Scenario: Return a boolean true lower case
   And no side effects
 ```
 
-## Development Workflow
-
-1. **Run subset of tests** to identify which scenarios work
-2. **Fix parsers/matchers** based on failures
-3. **Implement missing fixtures** as needed
-4. **Iterate** until compliance reaches target %
-
-## Success Criteria
-
-- ✅ All 221 feature files load without parse errors
-- ✅ Test runner executes scenarios
-- ⏳ Clear pass/fail reporting per scenario
-- ⏳ No crashes (only expected test failures)
-- ⏳ Can identify which Cypher features need implementation
-
-## Dependencies
-
-- `cucumber` - BDD test framework
-- `nom` - Parser combinator library
-- `uni-db` - Uni database
-- `uni-query` - Query types and execution
-- `uni-common` - Common error types
+The harness compares rows in order or as a multiset, as the scenario says, floats with a small tolerance, and errors by phase, type and detail code.
 
 ## License
 

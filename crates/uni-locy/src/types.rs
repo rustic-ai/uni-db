@@ -29,7 +29,9 @@ impl CompiledProgram {
     /// for probabilistic folds), anywhere: at the top level or in an
     /// `ASSUME` body, its own rules and commands included, at any depth.
     /// The runtime attaches a tracker when this holds, and under exact or
-    /// top-k inference also when [`Self::derives_probabilities`] does, to the
+    /// top-k inference also when [`Self::derives_probabilities`] does (under
+    /// default inference that attaches one which only warns, changes no value
+    /// and leaves strata reusable in a hypothetical state), to the
     /// program's own run and to every re-evaluation of it (after a write, in
     /// a hypothetical state), unless the planned program shows it has nothing
     /// to record (no `EXPLAIN RULE`, no fact that can share a proof, default
@@ -61,7 +63,8 @@ impl CompiledProgram {
     /// The rules of `ASSUME` bodies count, at any depth. Exact and top-k
     /// inference need the lineage of every such rule: a fact of a rule
     /// without a fold can have several derivations, or read one piece of
-    /// evidence twice, as a folded one can.
+    /// evidence twice, as a folded one can. Default inference warns of such
+    /// a fact.
     #[must_use]
     pub fn derives_probabilities(&self) -> bool {
         fn any_body(commands: &[CompiledCommand]) -> bool {
@@ -553,6 +556,31 @@ pub enum SemiringKind {
     },
 }
 
+impl SemiringKind {
+    /// Whether shared proofs are evaluated exactly, over possible worlds.
+    ///
+    /// Of a [`LocyConfig`](crate::LocyConfig), ask this of the semiring that
+    /// [`resolve`](crate::LocyConfig::resolve) gives, never of
+    /// `exact_probability` alone: either setting selects exact inference.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use uni_locy::{LocyConfig, SemiringKind};
+    ///
+    /// let config = LocyConfig {
+    ///     semiring: SemiringKind::BddExact,
+    ///     ..Default::default()
+    /// };
+    /// assert!(config.resolve().unwrap().kind.is_exact());
+    /// assert!(!SemiringKind::AddMultProb.is_exact());
+    /// ```
+    #[must_use]
+    pub fn is_exact(self) -> bool {
+        matches!(self, Self::BddExact)
+    }
+}
+
 /// Classification of runtime warnings emitted during evaluation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuntimeWarningCode {
@@ -561,6 +589,10 @@ pub enum RuntimeWarningCode {
     /// value was computed as if they did not: exact inference was off, or a
     /// shared group fell back to the independence value. The result may
     /// overestimate. [`RuntimeWarning::probability`] says which.
+    ///
+    /// Also raised for a PROB rule without a FOLD, when one of its facts has
+    /// several derivations or reads one piece of evidence twice. Its value is
+    /// that of one derivation, which can be too low as well.
     SharedProbabilisticDependency,
     /// Proof paths share an intermediate fact, and inference evaluated every
     /// shared group under possible-worlds semantics, so the values are not

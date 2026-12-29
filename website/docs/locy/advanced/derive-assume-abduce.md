@@ -39,7 +39,12 @@ What a head can say:
 - An endpoint names a node the rule's body binds, or is marked `NEW`. Any other
   endpoint is refused. Labels and properties written on a bound endpoint are
   ignored; set them with a Cypher command.
+- `(NEW c:Category {name: a.kind})` creates a node for each matched row. The endpoint it is
+  connected to must be bound by the rule's `MATCH`, not only by an `IS` reference
+  (`WardednessViolation`): add the variable to `MATCH`.
 - A variable marked `NEW` in two patterns of one head makes two nodes.
+- Several edges are separated by commas, and an arrow may point either way:
+  `DERIVE (a)-[:PAYS {amount: t.amount}]->(b), (b)<-[:KNOWN_TO]-(a)`.
 - A property map is evaluated for each matched row. It may read every variable
   of the body, `ALONG` values and `$params`.
 - `FOLD`, `REQUIRE`, a `WHERE` after `FOLD`, `BEST BY`, and `PRIORITY` values
@@ -81,6 +86,47 @@ a second `DERIVE`, `EXPLAIN RULE`, `ABDUCE`, an `ASSUME`, a Cypher read —
 sees what the `DERIVE` wrote. A Cypher write command (`CREATE`, `MERGE`,
 `SET`, ...) works the same way. See
 [Commands run in sequence](../rule-semantics.md#commands-run-in-sequence).
+
+### Applying the writes of a session program
+
+`session.locy(...)` writes nothing to the database. Its result carries all writes of the program,
+from `DERIVE` and from Cypher commands, as one `derived_fact_set`; `tx.apply(...)` performs them
+in a transaction. In between you can inspect them:
+
+```python
+import uni_db
+
+db = uni_db.Uni.temporary()
+session = db.session()
+with session.tx() as tx:
+    tx.execute("CREATE (:Person {name: 'Ann'})-[:KNOWS]->(:Person {name: 'Bo'})")
+    tx.commit()
+
+result = session.locy("""
+CREATE RULE friend AS
+MATCH (a:Person)-[:KNOWS]->(b:Person)
+DERIVE (a)-[:FRIEND]->(b)
+
+DERIVE friend
+""")
+facts = result.derived_fact_set
+print(facts.vertex_count, facts.edge_count)     # 0 1
+print(facts.edges[0]["edge_type"])              # FRIEND
+
+with session.tx() as tx:
+    applied = tx.apply(facts)
+    tx.commit()
+print(applied.facts_applied)                    # 1
+```
+
+The facts were derived from the state the program read. `apply` therefore fails with
+`StaleDerivedFacts` (Python `UniStaleDerivedFactsError`) when anything was committed since: run the
+program again. To accept older facts, use `tx.apply_with(facts)` and `.allow_stale()` or
+`.max_version_gap(n)`, then `.run()`. An edit whose nodes are gone by then does nothing; it is
+counted in `facts_unmatched` and named in `warnings`.
+
+A fact set can be applied once. If the derivation and its writes must be one step that a
+concurrent commit cannot come between, run the program with `tx.locy(...)`.
 
 ## ASSUME
 
@@ -124,7 +170,8 @@ ASSUME { CREATE (:Marker) } THEN {
 ```
 
 After a write, only the strata the write can affect are derived again; the
-rest keep their facts (see *Incremental re-evaluation* in the Locy reference).
+rest keep their facts (see
+[Incremental re-evaluation](../rule-semantics.md#incremental-re-evaluation)).
 
 The ASSUME command's result holds **one result per body command**, in order,
 each the result the same command gives at the top level: a `QUERY`'s rows, a

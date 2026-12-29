@@ -1,5 +1,7 @@
 # Follow-up: #310, #311 and #317
 
+> **State on 2026-12-29:** #310 and #311 were fixed in 5.0.0. #317 is open.
+
 Local investigation following PR #319. This records checkout evidence, not a
 claim that any issue is closed, merged or released.
 

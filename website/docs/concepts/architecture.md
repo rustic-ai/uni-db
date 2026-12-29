@@ -11,7 +11,7 @@ Before diving into the architecture, understand the key principles that guided U
 | **Embedded First** | No separate server process; runs as a library in your application |
 | **Multi-Model Unity** | Graph, vector, document, and columnar in one engine, not bolted together |
 | **Object-Store Native** | Designed for cloud storage (S3/GCS/Azure) with local caching for low-latency |
-| **Vectorized Execution** | Batch processing with Apache Arrow for 100x+ speedups |
+| **Vectorized Execution** | Operators process Apache Arrow batches of rows, not one row at a time |
 | **Serializable Snapshot Isolation (OCC)** | No distributed consensus; transactions read a pinned snapshot and validate read/write-sets at commit, aborting on conflict (retry via `transact_with_retry`) |
 | **Late Materialization** | Load properties only when needed to minimize I/O |
 | **Time-Based Durability** | Auto-flush ensures data reaches storage within configurable intervals |
@@ -341,7 +341,7 @@ The Storage Layer provides durable, versioned, columnar storage via Lance.
 
 ### Lance Integration
 
-[Lance](https://lancedb.github.io/lance/) is the core storage format, providing:
+[Lance](https://lance.org/) is the core storage format, providing:
 
 | Feature | Benefit |
 |---------|---------|

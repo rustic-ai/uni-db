@@ -1,6 +1,64 @@
 # Cypher Query Language
 
+<!-- doc-run: cypher -->
+
 Uni supports a substantial subset of the OpenCypher query language, optimized for vectorized execution. This guide covers all supported syntax with practical examples.
+
+## Sample Graph
+
+The examples on this page run on this small graph. Paste the block into a Python session to follow along:
+
+```python
+import uni_db
+
+db = uni_db.Uni.temporary()  # or Uni.open("./my-graph")
+session = db.session()
+
+with session.tx() as tx:
+    for statement in [
+        "CREATE LABEL Paper (title STRING, abstract STRING, year INT32, venue STRING, doi STRING, "
+        "citations INT, tags LIST<STRING>, embedding VECTOR(4))",
+        "CREATE LABEL Author (name STRING NOT NULL, affiliation STRING)",
+        "CREATE LABEL Person (name STRING, age INT)",
+        "CREATE LABEL Document (title STRING, content STRING, tenant_id STRING, embedding VECTOR(4))",
+        "CREATE LABEL Article (title STRING, doc JSON)",
+        "CREATE EDGE TYPE CITES (year INT32) FROM Paper TO Paper",
+        "CREATE EDGE TYPE AUTHORED_BY (position INT32) FROM Paper TO Author",
+        "CREATE EDGE TYPE COAUTHOR (paper STRING) FROM Author TO Author",
+        "CREATE EDGE TYPE KNOWS (since INT) FROM Person TO Person",
+        "CREATE VECTOR INDEX paper_embeddings FOR (p:Paper) ON p.embedding OPTIONS {type: 'flat'}",
+        """
+        CREATE (a:Paper {title: 'Attention Is All You Need', abstract: 'transformer attention', year: 2017,
+                         venue: 'NeurIPS', doi: '10.1/a', citations: 1200, tags: ['nlp'], embedding: [1.0, 0.0, 0.0, 0.0]}),
+               (b:Paper {title: 'Paper A', abstract: 'graph networks', year: 2021,
+                         venue: 'NeurIPS', doi: '10.1/b', citations: 150, tags: ['graphs'], embedding: [0.0, 1.0, 0.0, 0.0]}),
+               (c:Paper {title: 'Paper B', year: 2023,
+                         venue: 'ICML', doi: '10.1/c', citations: 10, embedding: [0.0, 0.0, 1.0, 0.0]}),
+               (alice:Author {name: 'Alice', affiliation: 'MIT'}),
+               (bob:Author {name: 'Bob', affiliation: 'Stanford'}),
+               (c)-[:CITES {year: 2023}]->(b)-[:CITES {year: 2021}]->(a),
+               (b)-[:AUTHORED_BY {position: 1}]->(alice),
+               (c)-[:AUTHORED_BY {position: 1}]->(alice),
+               (c)-[:AUTHORED_BY {position: 2}]->(bob),
+               (alice)-[:COAUTHOR {paper: 'Paper B'}]->(bob)
+        """,
+        """
+        CREATE (alice:Person {name: 'Alice', age: 30}), (bob:Person {name: 'Bob', age: 40}),
+               (carol:Person {name: 'Carol', age: 25}),
+               (alice)-[:KNOWS {since: 2020}]->(bob)-[:KNOWS {since: 2021}]->(carol)
+        """,
+        "CREATE (:Document {title: 'Notes', content: 'graph search', tenant_id: 'acme-corp', embedding: [1.0, 0.0, 0.0, 0.0]})",
+        "CREATE (:Article {title: 'Intro', doc: {title: 'graph basics', body: 'a graph database stores graphs'}})",
+    ]:
+        tx.execute(statement)
+    tx.commit()
+```
+
+Run a statement with `session.run(text)`. Where one takes a parameter such as `$year`, pass it: `session.query(text, {"year": 2023})`, or `tx.execute(text, {...})` for a write. The parameters below are the Python variables of the same name.
+
+Some examples name labels or properties the graph does not have, such as `Employee` or `p.keywords`. They run too and find nothing: labels, relationship types and properties need no declaration.
+
+---
 
 ## Overview
 
@@ -47,6 +105,10 @@ parameter, procedure, index or constraint name) can be written in backticks,
 which allows spaces, punctuation and keywords. A backtick inside the name is
 written doubled:
 
+```python
+params = {"min order": 1}
+```
+
 ```cypher
 MATCH (`the paper`:Paper)
 WHERE `the paper`.`order` = $`min order`
@@ -71,12 +133,15 @@ The `MATCH` clause specifies graph patterns to find.
 ```cypher
 // Any node
 MATCH (n)
+RETURN count(n)
 
 // Node with label
 MATCH (p:Paper)
+RETURN count(p)
 
 // Node with multiple labels
 MATCH (n:Paper:Preprint)
+RETURN count(n)
 
 // Node with variable binding
 MATCH (paper:Paper)
@@ -104,20 +169,26 @@ RETURN p.title
 ```cypher
 // Outgoing relationship
 MATCH (a)-[:KNOWS]->(b)
+RETURN a.name, b.name
 
 // Incoming relationship
 MATCH (a)<-[:KNOWS]-(b)
+RETURN a.name, b.name
 
 // Either direction
 MATCH (a)-[:KNOWS]-(b)
+RETURN a.name, b.name
 
 // Any relationship type
 MATCH (a)-[r]->(b)
+RETURN type(r), count(*)
 
 // Relationship with variable
 MATCH (p:Paper)-[c:CITES]->(cited:Paper)
 RETURN c  // Access edge properties
 ```
+
+A `MATCH` alone is no statement: it needs a `RETURN` or a clause that writes.
 
 ### Multi-Hop Patterns
 
@@ -142,12 +213,15 @@ RETURN a.title, b.title
 
 // Exactly 2 hops
 MATCH (a)-[:KNOWS*2]->(b)
+RETURN a.name, b.name
 
 // No written upper bound — the planner caps this at 100 hops
 MATCH (a)-[:KNOWS*]->(b)
+RETURN a.name, b.name
 
 // Zero or more hops
 MATCH (a)-[:KNOWS*0..]->(b)
+RETURN a.name, b.name
 
 // With path variable
 MATCH path = (a:Paper)-[:CITES*1..5]->(b:Paper)
@@ -249,8 +323,8 @@ A quantified path pattern repeats a whole sub-pattern, rather than a single
 relationship:
 
 ```cypher
-// Alice, then two rounds of "co-authored a paper that cites another paper"
-MATCH (a:Author {name: 'Alice'})((x)-[:AUTHORED]->(p:Paper)-[:CITES]->(y)){2}(b)
+// One or two rounds of "cites a paper that cites another paper"
+MATCH (a:Paper {title: 'Paper B'})((x)-[:CITES]->(p:Paper)-[:CITES]->(y)){1,2}(b)
 RETURN b.title
 ```
 
@@ -267,7 +341,7 @@ Every variable declared inside a quantified pattern binds a **list** with one
 element per iteration of the quantifier — a *group variable*, following GQL:
 
 ```cypher
-MATCH (a:Author {name: 'Alice'})((x)-[r:AUTHORED]->(p:Paper)){3}(b)
+MATCH (a:Paper {title: 'Paper B'})((x)-[r:CITES]->(p:Paper)){2}(b)
 RETURN [n IN p | n.title] AS papers, size(r) AS steps
 ```
 
@@ -326,12 +400,16 @@ MATCH (p:Paper) WHERE p.year = 2023 RETURN p
 
 // Inequality
 MATCH (p:Paper) WHERE p.year <> 2020 RETURN p
+
 MATCH (p:Paper) WHERE p.year != 2020 RETURN p
 
 // Comparison
 MATCH (p:Paper) WHERE p.year > 2020 RETURN p
+
 MATCH (p:Paper) WHERE p.year >= 2020 RETURN p
+
 MATCH (p:Paper) WHERE p.year < 2025 RETURN p
+
 MATCH (p:Paper) WHERE p.year <= 2025 RETURN p
 ```
 
@@ -391,6 +469,7 @@ MATCH (p:Paper) WHERE (p.year > 2020 AND p.venue = 'NeurIPS') OR p.citations > 1
 ```cypher
 // Check for NULL
 MATCH (p:Paper) WHERE p.doi IS NULL RETURN p
+
 MATCH (p:Paper) WHERE p.doi IS NOT NULL RETURN p
 
 // COALESCE (use default if NULL)
@@ -434,10 +513,10 @@ MATCH (p:Paper) WHERE p.title ENDS WITH 'Networks' RETURN p
 MATCH (p:Paper) WHERE p.title CONTAINS 'Transformer' RETURN p
 
 // Substring match on a JSON document column (a JSON FTS index narrows the scan)
-MATCH (a:Article) WHERE a._doc CONTAINS 'graph database' RETURN a
+MATCH (a:Article) WHERE a.doc CONTAINS 'graph database' RETURN a
 
 // Substring match on one path of a JSON document column
-MATCH (a:Article) WHERE a._doc.title CONTAINS 'graph' RETURN a
+MATCH (a:Article) WHERE a.doc.title CONTAINS 'graph' RETURN a
 
 // Regular expression matching: the pattern must match the WHOLE title
 MATCH (p:Paper) WHERE p.title =~ '.*Transform.*' RETURN p
@@ -582,19 +661,27 @@ The `RETURN` clause specifies output columns.
 
 ```cypher
 // Single property
+MATCH (p:Paper)
 RETURN p.title
 
 // Multiple properties
+MATCH (p:Paper)
 RETURN p.title, p.year, p.venue
 
 // All properties as a map
+MATCH (p:Paper)
 RETURN properties(p)
 
-// Map projection: all properties, or selected ones
+// Map projection: all properties
+MATCH (p:Paper)
 RETURN p {.*}
+
+// Map projection: selected properties
+MATCH (p:Paper)
 RETURN p {.title, .year}
 
 // Entire node
+MATCH (p:Paper)
 RETURN p
 ```
 
@@ -602,9 +689,11 @@ RETURN p
 
 ```cypher
 // AS keyword
+MATCH (p:Paper)-[:AUTHORED_BY]->(a:Author)
 RETURN p.title AS paper_title, a.name AS author_name
 
 // Expression aliases
+MATCH (p:Paper)
 RETURN p.year + 1 AS next_year
 ```
 
@@ -612,9 +701,11 @@ RETURN p.year + 1 AS next_year
 
 ```cypher
 // Arithmetic
+MATCH (p:Paper)
 RETURN p.citations * 2 AS double_citations
 
 // String concatenation
+MATCH (p:Paper)
 RETURN p.title + ' (' + p.venue + ')' AS formatted
 
 // A number, boolean or temporal concatenates its toString()
@@ -624,21 +715,21 @@ RETURN 'v' + 1.0, 'due ' + duration('P1D')   // 'v1.0', 'due P1D'
 RETURN 2 ^ 3   // 8.0
 
 // Temporal arithmetic takes durations; subtracting two values of one
-// temporal type gives a duration, and a number is not a duration
-RETURN date('2020-01-02') - date('2020-01-01')   // P1D
-RETURN date('2020-01-01') - date('2020-01-02')   // P-1D (a - b is duration.between(b, a))
-RETURN date('2021-01-04') - date('2020-01-01')   // P1Y3D: months, then days
-RETURN datetime('2021-01-04T00:00Z') - datetime('2020-01-01T00:00Z')
-                                                  // P1YT72H: months, then time
-RETURN duration('P1D') * 2                        // P2D
+// temporal type gives a duration, and a number is not a duration:
 // date('2020-01-02') + 1 is a type error
+RETURN date('2020-01-02') - date('2020-01-01') AS a,   // P1D
+       date('2020-01-01') - date('2020-01-02') AS b,   // P-1D (a - b is duration.between(b, a))
+       date('2021-01-04') - date('2020-01-01') AS c,   // P1Y3D: months, then days
+       datetime('2021-01-04T00:00Z') - datetime('2020-01-01T00:00Z') AS d,   // P1YT72H: months, then time
+       duration('P1D') * 2 AS e                        // P2D
 
-// Text is text, even if it looks like a date or a duration
-RETURN '2020-01-01' + 'P1D'    // '2020-01-01P1D'
-RETURN '10' < '9'              // true
-// 'P1D' * 2 is an error: write duration('P1D') * 2
+// Text is text, even if it looks like a date or a duration:
+// 'P1D' * 2 is an error, so write duration('P1D') * 2
+RETURN '2020-01-01' + 'P1D' AS a,    // '2020-01-01P1D'
+       '10' < '9' AS b               // true
 
 // Conditional (CASE)
+MATCH (p:Paper)
 RETURN CASE
   WHEN p.citations > 1000 THEN 'High Impact'
   WHEN p.citations > 100 THEN 'Medium Impact'
@@ -700,13 +791,20 @@ A `date` covers every year: `date('1600-01-01') < date('2000-01-01')` is `true`,
 and a declared `DATE` property stores it. For a time of day in those years, use
 an [interval](temporal-intervals.md).
 
+**Only a temporal value goes into a temporal property.** A number written to a declared
+`DATE`, `TIME` or `DATETIME` property is a type error, by Cypher, by a bulk load and by
+the Python API alike. `{day: 2020}` is not a year: write `date('2020-01-01')` or, for
+milliseconds since the epoch, `datetime({epochMillis: n})`.
+
 ### DISTINCT
 
 ```cypher
 // Remove duplicates
+MATCH (p:Paper)
 RETURN DISTINCT p.venue
 
 // Distinct combinations
+MATCH (p:Paper)
 RETURN DISTINCT p.venue, p.year
 ```
 
@@ -777,6 +875,7 @@ Window functions perform calculations across a set of rows related to the curren
 ### Basic Syntax
 
 <!-- doc-check: skip reason="signature notation, not a query" -->
+<!-- doc-run: skip reason="signature notation, not a query" -->
 ```cypher
 function_name(args) OVER (
   [PARTITION BY partition_expr, ...]
@@ -956,6 +1055,9 @@ The bulk loader can supply explicit per-row values; otherwise the engine assigns
 
 `similar_to` is an expression function — it works in `WHERE`, `RETURN`, `WITH`, `ORDER BY`, and Locy rule bodies. Unlike `CALL uni.search(...)`, it scores one already-bound node (point computation), not a top-K scan.
 
+These need a vector index with an embedding model on `Document.embedding` and a full-text index on `Document.content`:
+
+<!-- doc-run: skip reason="needs an embedding model" -->
 ```cypher
 // Single vector source with auto-embedding
 MATCH (d:Document) WHERE similar_to(d.embedding, 'search query') > 0.6
@@ -1207,9 +1309,9 @@ runs once per input row, and a procedure that returns results must name the
 ones it uses with `YIELD`; only a procedure with no results may be called
 without it. Each yielded column has the type the procedure declares, and a
 `YIELD` of a name the procedure does not declare is a compile-time error
-(`UndefinedVariable`) listing its outputs; it used to return a column of NULLs.
-The search procedures (`uni.vector.query`, `uni.fts.query`, …) are the
-exception: any other name they are asked for yields the matched node.
+(`UndefinedVariable`) listing its outputs. This holds for the search procedures
+(`uni.vector.query`, `uni.fts.query`, …) too: write `YIELD node AS paper` for the
+matched node under another name.
 
 ```cypher
 UNWIND ['1', '2'] AS s
@@ -1219,7 +1321,11 @@ RETURN s, result + 1 AS next
 
 ### Vector Search
 
-These need a declared `VECTOR(N)` property with a vector index, as in the `CREATE LABEL Paper` and `CREATE VECTOR INDEX` snippets under [Schema DDL](#schema-ddl) and [Create Indexes](#create-indexes).
+These need a declared `VECTOR(N)` property with a vector index, as `Paper.embedding` of the [sample graph](#sample-graph) has.
+
+```python
+query_vector = [1.0, 0.0, 0.0, 0.0]
+```
 
 ```cypher
 // Basic vector search
@@ -1240,6 +1346,7 @@ With a kniv v7 model in the Xervo catalog, extract facts and entities from
 text, or analyse it word by word and sentence by sentence. See
 [NLP Extraction](../features/nlp-extraction.md).
 
+<!-- doc-run: skip reason="needs an NLP model" -->
 ```cypher
 // Facts, with relations taken from the declared edge types
 MATCH (d:Document)
@@ -1300,14 +1407,17 @@ CREATE INDEX paper_year FOR (p:Paper) ON (p.year)
 CREATE INDEX paper_venue FOR (p:Paper) ON (p.venue) OPTIONS {type: 'bitmap'}
 
 // Vector index: the property must be declared VECTOR(N) first
-CREATE LABEL Paper (title STRING, year INT32, tags LIST<STRING>, embedding VECTOR(768))
-CREATE VECTOR INDEX paper_embeddings
-FOR (p:Paper) ON p.embedding
+CREATE VECTOR INDEX document_embeddings
+FOR (d:Document) ON d.embedding
 OPTIONS {type: 'hnsw'}
 
-// JSON Full-Text index (OPTIONS: with_positions, paths)
+// Full-text index on STRING properties, for uni.fts.query, uni.search and similar_to
+CREATE FULLTEXT INDEX paper_text
+FOR (p:Paper) ON EACH [p.title, p.abstract]
+
+// JSON full-text index on a declared JSON property (OPTIONS: with_positions, paths)
 CREATE JSON FULLTEXT INDEX article_fts
-FOR (a:Article) ON _doc
+FOR (a:Article) ON doc
 OPTIONS {with_positions: true}
 
 // Inverted index on a LIST<STRING> property (OPTIONS: normalize, max_terms_per_doc)
@@ -1316,7 +1426,9 @@ FOR (p:Paper) ON (p.tags)
 OPTIONS {normalize: true}
 ```
 
-Every index kind refuses an `OPTIONS` key it does not read, and a value of the
+Every index needs a declared label and declared properties of a type it can index. A
+property has one vector index: `DROP INDEX` the old one before you create another. Every
+index kind refuses an `OPTIONS` key it does not read, and a value of the
 wrong type. A scalar index over a predicate (`CREATE INDEX … WHERE …`) is
 refused: scalar indexes cover every row. See
 [Indexing](../concepts/indexing.md) for each kind's options.
@@ -1338,6 +1450,33 @@ Each row has `name`, `type` and `details`. `type` is one of `SCALAR`,
 `VECTOR`, `FULLTEXT`, `INVERTED`, `JSON_FTS` or `SPARSE`; `uni.schema.indexes()`
 uses the same names.
 
+### Show Configuration and Statistics
+
+```cypher
+SHOW CONFIG
+SHOW STATISTICS
+```
+
+`SHOW CONFIG` has a row for each option the database was opened with, sorted by
+`name`. `value` is text (`true`, `10000`, `30s`), or null for an option that is
+not set. An option of a nested group has the name of both, such as
+`compaction.check_interval`. Two things are not shown: the deprecated
+`partial_lance_writes` and `compaction.worker_threads`, which have no effect, and
+the paths of `file_sandbox.allowed_paths`, of which you see the number.
+
+`SHOW STATISTICS` has a row for each label and edge type that is declared or that
+data has:
+
+| Column | Meaning |
+|--------|---------|
+| `type` | `Label` or `Edge` |
+| `name` | The label or edge type |
+| `count` | Rows that flushes have written for it, those of updates and of nodes deleted since included. `0` before the first flush, and for a label that is not declared |
+| `live` | Nodes or relationships the statement sees now, unflushed ones included |
+
+`live` is counted by a scan of all nodes and relationships, so the statement takes
+a while on a large graph.
+
 ---
 
 ## Query Parameters
@@ -1345,6 +1484,10 @@ uses the same names.
 Use parameters to avoid injection and improve plan caching.
 
 ### Parameter Syntax
+
+```python
+year, venue = 2021, "NeurIPS"
+```
 
 ```cypher
 // In query
@@ -1366,7 +1509,7 @@ uni query "MATCH (p:Paper) WHERE p.year = 2023 RETURN p" \
 
 ## Session Variables
 
-Session variables (`$session.*`) provide scoped context for multi-tenant queries. Set them with `session.params().set(...)`; every later query in that session can read them.
+Session variables (`$session.*`) provide scoped context for multi-tenant queries. Set them with `session.params().set(...)`; every later statement of that session can read them, also in a transaction (`tx.query`, `tx.execute`, `tx.locy`) and from a prepared statement.
 
 === "Rust"
 
@@ -1400,7 +1543,11 @@ Session variables (`$session.*`) provide scoped context for multi-tenant queries
     """)
     ```
 
-Session variables use the `$session.property_name` syntax (a plain `$tenant_id` does not see them) and are resolved at query execution time.
+Session variables use the `$session.property_name` syntax (a plain `$tenant_id` does not see them).
+
+- A statement reads the values that are set when it starts. A value changed after a transaction began, or after a statement was prepared, is seen by the next statement.
+- A parameter `session` that you bind yourself is merged with them, and your keys win: `{"session": {"tenant_id": "other"}}` replaces only `tenant_id`. If the session has parameters and yours is not a map, the statement is refused (`InvalidArgument`, Python `UniInvalidArgumentError`).
+- A fork's session starts with none of its own.
 
 ---
 
@@ -1412,6 +1559,12 @@ Uni provides functions for querying temporal (time-based) data with validity ran
 
 Check if a node or edge was valid at a specific point in time:
 
+```python
+time = check_time = "2024-06-15T12:00:00Z"
+as_of_date = "2024-01-01"
+product_id = 1
+```
+
 ```cypher
 // Basic validAt usage
 MATCH (e:Event)
@@ -1421,8 +1574,8 @@ RETURN e.name, e.valid_from, e.valid_to
 
 **Parameters:**
 - `e`: Node or edge to check
-- `'valid_from'`: Property name for start time
-- `'valid_to'`: Property name for end time
+- `'valid_from'`: Property name for start time, a literal string
+- `'valid_to'`: Property name for end time, a literal string
 - `datetime($time)`: Point in time to check
 
 **Semantics:** `valid_from <= time < valid_to` (half-open interval)
@@ -1539,6 +1692,10 @@ is skipped. The same rules hold for `REMOVE`, for `ON CREATE SET` and `ON MATCH 
 and in the body of a `FOREACH`.
 
 ### Setting Properties with Parameters
+
+```python
+name, new_age = "Alice", 31
+```
 
 ```cypher
 MATCH (p:Person {name: $name})
@@ -1793,11 +1950,9 @@ name; each part returns one column. The query that follows the CTE tests members
 // Find all transitive citations (papers cited by papers cited by...)
 WITH RECURSIVE citation_chain AS (
     // Base case: direct citations
-    MATCH (start:Paper {title: 'Original Paper'})-[:CITES]->(cited:Paper)
+    MATCH (start:Paper {title: 'Paper B'})-[:CITES]->(cited:Paper)
     RETURN cited
-
     UNION
-
     // Recursive case: citations of citations
     MATCH (prev:Paper)-[:CITES]->(cited:Paper)
     WHERE prev IN citation_chain
@@ -1810,7 +1965,7 @@ RETURN p.title AS title
 !!! tip "Alternative: Variable-Length Paths"
     For simpler recursive traversals, variable-length path patterns (`*1..N`) are often more concise:
     ```cypher
-    MATCH (start:Paper {title: 'Original Paper'})-[:CITES*1..5]->(cited:Paper)
+    MATCH (start:Paper {title: 'Paper B'})-[:CITES*1..5]->(cited:Paper)
     RETURN DISTINCT cited.title
     ```
 
@@ -1884,8 +2039,10 @@ print(explain.warnings)  # e.g. ['No index available for filter on Paper.year, u
 
 ## Profiling
 
-There is no `PROFILE` keyword. Call `profile()` on a query builder: it executes the query
-and returns the result together with a `ProfileOutput` of runtime statistics.
+Cypher has no `PROFILE` keyword: in a session it is a syntax error. Call `profile()` on a
+query builder: it executes the query and returns the result together with a
+`ProfileOutput` of runtime statistics. (`uni query "PROFILE ..."` works because the
+[CLI](performance-tuning.md#profile) takes the word off and does the same.)
 
 === "Rust"
 
@@ -1983,7 +2140,7 @@ RETURN a.title, b.title
 
 ### Shortest Path
 
-The `shortestPath` function finds the shortest path between two nodes.
+The `shortestPath` function finds the shortest path between two nodes. Either end may be a new variable, with or without a label, one that an earlier clause has bound, or nameless (`()`). From one bound end the search finds every node it reaches.
 
 ```cypher
 // Basic shortest path
@@ -1995,11 +2152,17 @@ MATCH path = shortestPath((a:Person)-[:KNOWS*1..6]-(b:Person))
 WHERE a.name = 'Alice' AND b.name = 'Bob'
 RETURN path, length(path) AS hops
 
-// Maximum hops only (at most 5 hops)
+// Maximum hops only (at most 5 hops), between nodes bound before
+MATCH (a:Person {name: 'Alice'}), (b:Person {name: 'Bob'})
 MATCH path = shortestPath((a)-[:KNOWS*..5]-(b))
 RETURN path
 
+// Every node that Alice reaches, whatever its label
+MATCH path = shortestPath((a:Person {name: 'Alice'})-[*]->(b))
+RETURN labels(b), length(path) AS hops
+
 // Zero-length path (source equals target with min_hops=0)
+MATCH (a:Person {name: 'Alice'})
 MATCH path = shortestPath((a)-[:KNOWS*0..3]-(a))
 RETURN path
 ```
@@ -2049,7 +2212,7 @@ values; a `NULL` value matches no relationship.
 
 ```cypher
 // Shortest route over roads of the traveller's own class
-MATCH (a:City {name: 'Oslo'}), (b:City {name: 'Rome'}), (t:Traveller {id: $id})
+MATCH (a:City {name: 'Oslo'}), (b:City {name: 'Rome'}), (t:Traveller {id: 1})
 MATCH p = shortestPath((a)-[:ROAD* {class: t.class}]-(b))
 RETURN length(p)
 ```
@@ -2084,12 +2247,14 @@ ORDER BY out_degree DESC
 
 ### Top-K with Ties
 
+`LIMIT 10` returns ten rows and drops others that tie with the tenth. `rank()` keeps them:
+
 ```cypher
 MATCH (p:Paper)
-WITH p, p.citations AS cites
-ORDER BY cites DESC
-LIMIT 10
-RETURN p.title, cites
+WITH p, rank() OVER (ORDER BY p.citations DESC) AS place
+WHERE place <= 10
+RETURN p.title, p.citations, place
+ORDER BY place
 ```
 
 ---
@@ -2099,6 +2264,18 @@ RETURN p.title, cites
 Uni provides graph algorithms as `uni.algo.*` procedures. Most take the node labels and relationship types to project as their first two arguments, followed by algorithm-specific arguments. See [Graph Algorithms](../features/graph-algorithms.md) for more.
 
 They also take a `(graphRef, config)` pair of maps, such as `uni.algo.pageRank({nodeLabels: ['User'], edgeTypes: ['FOLLOWS']}, {dampingFactor: 0.9})`. Every key of both maps is validated: an unknown, mistyped or unsupported key (a negative iteration count, `write` on `labelPropagation`, which is read-only) is refused with an `InvalidArgument` error that lists the accepted keys. See [Configuration Maps](../features/graph-algorithms.md#configuration-maps).
+
+The labels and relationship types an algorithm runs on must be declared: a name that is only in the data fails with `Label 'Station' not found`. The examples use the [sample graph](#sample-graph) and these stations:
+
+```cypher
+CREATE LABEL Station (name STRING)
+
+CREATE EDGE TYPE CONNECTS (distance FLOAT) FROM Station TO Station
+
+CREATE (a:Station {name: 'A'})-[:CONNECTS {distance: 2.0}]->(b:Station {name: 'B'}),
+       (b)-[:CONNECTS {distance: 1.0}]->(c:Station {name: 'C'}),
+       (a)-[:CONNECTS {distance: 4.0}]->(c)
+```
 
 ### Centrality Algorithms
 
@@ -2141,27 +2318,27 @@ YIELD nodeId, score
 
 ```cypher
 // Louvain
-CALL uni.algo.louvain(['User'], ['INTERACTS'])
+CALL uni.algo.louvain(['Person'], ['KNOWS'])
 YIELD nodeId, communityId
 
 // Label Propagation
-CALL uni.algo.labelPropagation(['User'], ['INTERACTS'])
+CALL uni.algo.labelPropagation(['Person'], ['KNOWS'])
 YIELD nodeId, communityId
 
 // Weakly Connected Components
-CALL uni.algo.wcc(['User'], ['INTERACTS'])
+CALL uni.algo.wcc(['Person'], ['KNOWS'])
 YIELD nodeId, componentId
 
 // Strongly Connected Components
-CALL uni.algo.scc(['Task'], ['DEPENDS_ON'])
+CALL uni.algo.scc(['Paper'], ['CITES'])
 YIELD nodeId, componentId
 
 // K-Core Decomposition
-CALL uni.algo.kCore(['User'], ['FRIEND'], 3)
+CALL uni.algo.kCore(['Person'], ['KNOWS'], 3)
 YIELD nodeId, coreNumber
 
 // Triangle Count
-CALL uni.algo.triangleCount(['User'], ['FRIEND'])
+CALL uni.algo.triangleCount(['Station'], ['CONNECTS'])
 YIELD nodeId, triangleCount
 ```
 
@@ -2177,13 +2354,20 @@ YIELD nodeId, triangleCount
 | All Simple Paths | `uni.algo.allSimplePaths` | All paths between nodes |
 | APSP | `uni.algo.allPairsShortestPath` | All pairs shortest path |
 
+The start and end are given by node id:
+
+```python
+rows = session.query("MATCH (s:Station) WHERE s.name IN ['A', 'C'] RETURN id(s) AS id ORDER BY s.name")
+start_id, end_id = [row["id"] for row in rows]
+```
+
 ```cypher
 // Dijkstra shortest path
-CALL uni.algo.dijkstra(['Station'], ['CONNECTS'], $startId, $endId, 'distance')
+CALL uni.algo.dijkstra(['Station'], ['CONNECTS'], $start_id, $end_id, 'distance')
 YIELD path, distance
 
 // K-Shortest Paths
-CALL uni.algo.kShortestPaths(['Station'], ['CONNECTS'], $startId, $endId, 5)
+CALL uni.algo.kShortestPaths(['Station'], ['CONNECTS'], $start_id, $end_id, 5)
 YIELD path, cost
 
 // All Pairs Shortest Path
@@ -2206,11 +2390,11 @@ With `endNode`, `uni.algo.dijkstra` returns one row for that node, or no row whe
 
 ```cypher
 // Node Similarity (Jaccard)
-CALL uni.algo.nodeSimilarity(['Product'], ['PURCHASED'])
+CALL uni.algo.nodeSimilarity(['Paper', 'Author'], ['AUTHORED_BY'])
 YIELD node1, node2, similarity
 
 // Random Walk
-CALL uni.algo.randomWalk(['Page'], ['LINKS'], 10, 5)
+CALL uni.algo.randomWalk(['Paper'], ['CITES'], 10, 5)
 YIELD path
 ```
 
@@ -2227,11 +2411,11 @@ YIELD path
 
 ```cypher
 // Topological sort (for DAGs)
-CALL uni.algo.topoSort(['Task'], ['DEPENDS_ON'])
+CALL uni.algo.topoSort(['Paper'], ['CITES'])
 YIELD nodeId, order
 
 // Find articulation points
-CALL uni.algo.articulationPoints(['Router'], ['CONNECTS'])
+CALL uni.algo.articulationPoints(['Station'], ['CONNECTS'])
 YIELD node
 ```
 
@@ -2246,11 +2430,11 @@ YIELD node
 
 ```cypher
 // Minimum Spanning Tree
-CALL uni.algo.mst(['City'], ['ROAD'], 'distance')
+CALL uni.algo.mst(['Station'], ['CONNECTS'], 'distance')
 YIELD source, target, weight
 
 // Maximum Matching
-CALL uni.algo.maxMatching(['Worker', 'Job'], ['CAN_DO'])
+CALL uni.algo.maxMatching(['Paper', 'Author'], ['AUTHORED_BY'])
 YIELD node1, node2
 ```
 
@@ -2264,7 +2448,7 @@ Uni supports Data Definition Language (DDL) statements for managing schema.
 
 ```cypher
 // Create a label with properties
-CREATE LABEL Paper (
+CREATE LABEL Report (
   title STRING NOT NULL,
   year INT32,
   abstract STRING,
@@ -2272,12 +2456,14 @@ CREATE LABEL Paper (
 )
 
 // Create label with default values
-CREATE LABEL Author (
+CREATE LABEL Reviewer (
   name STRING NOT NULL,
   h_index INT32 DEFAULT 0,
   active BOOLEAN DEFAULT true
 )
 ```
+
+A property is optional unless it is `NOT NULL`. (The schema builder of Rust and Python is the other way round: `.property()` and `.vector()` declare a required value, `.property_nullable()` an optional one.)
 
 A `DEFAULT` is stored when an insert does not name the property: Cypher `CREATE` and `MERGE`, bulk loads and `COPY FROM` alike, on labels and edge types. It is evaluated once, when the DDL runs, and must be a constant expression: literals, lists, maps, operators and functions of constants (`DEFAULT date('2020-01-01')`, `DEFAULT 3 + 4`). Variables, parameters, property reads, aggregates and functions without a fixed result (`rand()`, `timestamp()`, `datetime()`) are refused, as is a value the declared type cannot hold. An explicit `NULL` in a write is kept as NULL (a `NOT NULL` property then refuses it). Rows that exist before the default is declared are not backfilled: `ALTER LABEL ... ADD PROPERTY p T DEFAULT v` fills `p` for new rows only.
 
@@ -2288,7 +2474,7 @@ A `DEFAULT` is stored when an insert does not name the property: Cypher `CREATE`
 Property types can be parameterized, including nested forms:
 
 ```cypher
-CREATE LABEL Document (
+CREATE LABEL Chapter (
   title    STRING,
   embedding VECTOR(384),            // fixed-dimension dense vector
   tags     LIST<STRING>,            // typed list
@@ -2304,12 +2490,12 @@ CREATE LABEL Document (
 
 ```cypher
 // Create edge type with source/destination constraints
-CREATE EDGE TYPE AUTHORED (
+CREATE EDGE TYPE REVIEWED (
   position INT32,
   corresponding BOOLEAN DEFAULT false
-) FROM Author TO Paper
+) FROM Reviewer TO Report
 
-// Edge type between multiple label types
+// Edge type between nodes of one label
 CREATE EDGE TYPE COLLABORATES (
   papers_count INT32
 ) FROM Author TO Author
@@ -2319,14 +2505,18 @@ CREATE EDGE TYPE COLLABORATES (
 
 ```cypher
 // Add a property to an existing label
-ALTER LABEL Paper ADD PROPERTY abstract STRING
-
-// Drop a property
-ALTER LABEL Paper DROP PROPERTY deprecated_field
+ALTER LABEL Report ADD PROPERTY pages INT32
 
 // Rename a property
-ALTER LABEL Paper RENAME PROPERTY old_name TO new_name
+ALTER LABEL Report RENAME PROPERTY pages TO page_count
+
+// Drop a property
+ALTER LABEL Report DROP PROPERTY abstract
 ```
+
+`ALTER LABEL` and `ALTER EDGE TYPE` of a name that is not declared are an error.
+
+Values that nodes or relationships already have for a property you add are converted to its type. If one cannot be converted, `ADD PROPERTY` is refused with `UniError::DeclaredTypeConflict` and changes nothing. Only current values count, not those of deleted rows or values replaced since. While an open transaction still reads such an earlier value, the statement is refused with `UniError::PropertyChangeBlocked`; end that transaction and run it again. A snapshot you took by name keeps the earlier value.
 
 `RENAME PROPERTY` and `DROP PROPERTY` change the stored nodes or relationships with the schema: after a rename every value is under the new name, and after a drop it is gone, also if you add a property of that name later. A dropped value comes back only by restoring a snapshot taken before.
 
@@ -2344,14 +2534,20 @@ ALTER LABEL Paper RENAME PROPERTY old_name TO new_name
 ### Drop Schema Elements
 
 ```cypher
-// Drop a label (must have no vertices)
-DROP LABEL TempLabel
-
 // Drop an edge type (must have no edges)
-DROP EDGE TYPE OLD_RELATIONSHIP
+DROP EDGE TYPE REVIEWED
+
+// Drop a label (must have no vertices)
+DROP LABEL Report
 ```
 
-A drop is refused while data carries the label or edge type, counting unflushed writes and the current transaction's own. The error names it and the count, for example `Cannot drop label 'TempLabel': 3 vertices still carry it; remove the label from them or delete them first`. `uni.schema.dropLabel` and `uni.schema.dropEdgeType` refuse the same way.
+A drop is refused while data carries the label or edge type, counting unflushed writes and the current transaction's own. The error names it and the count, for example `Cannot drop label 'Report': 3 vertices still carry it; remove the label from them or delete them first`. `uni.schema.dropLabel` and `uni.schema.dropEdgeType` refuse the same way. Dropping a name that is not declared is an error, in both forms.
+
+A dropped name is free: `CREATE LABEL`, `CREATE EDGE TYPE` (also with `IF NOT EXISTS`), `uni.schema.createLabel` / `createEdgeType`, the schema builder and a schema file declare it as a new label or type, with new properties and types. Nothing of the old declaration comes back: no property, constraint, index or default.
+
+- The columns of old properties are dropped first, as `ALTER ... DROP PROPERTY` does and with the same effect on other statements, unless the new declaration has the property with the same type.
+- The declaration is refused with `UniError::PropertyChangeBlocked` while such a property cannot be dropped: the database has a fork, or a row written under the name after the drop has a value for it. Drop the fork, remove the value, or declare the property again with the type it had.
+- On a fork, `fork_schema()` declares a name that primary dropped only if it had no properties. Otherwise declare it on the primary database again.
 
 ---
 
@@ -2417,12 +2613,15 @@ Create a backup of the database to a specified destination.
 ```cypher
 // Backup to local path
 BACKUP TO './backups/backup_2026_01_17'
+```
 
+<!-- doc-run: skip reason="needs an S3 bucket" -->
+```cypher
 // Backup to S3
 BACKUP TO 's3://my-bucket/backups/backup_2026_01_17'
 ```
 
-A backup is itself a store: open it with `Uni::open("./backups/backup_2026_01_17")` (or the S3 URI) to read or restore from it. It holds the primary's data, indexes, schema, Locy rules, snapshot history and declared plugins; forks are not included. BACKUP flushes first and returns `status`, `snapshot_id`, `objects` and `bytes`. It fails in a fork session, and for a destination that already holds a store. A URL with the same scheme as the database's object store uses its endpoint and credentials. Local paths and `file://` URIs are checked against the file sandbox. A backup interrupted part way is refused at open: delete it and back up again. The copy is of the live store, so run it while writes are quiet.
+A backup is itself a store: open it with `Uni::open("./backups/backup_2026_01_17")` (or the S3 URI) to read or restore from it. It holds the primary's data, indexes, schema, Locy rules, snapshot history and declared plugins; forks are not included. BACKUP flushes first and returns `status`, `snapshot_id`, `objects` and `bytes`. It fails in a fork session, and for a destination that already holds a store. A URL with the same scheme as the database's object store uses its endpoint and credentials. Local paths and `file://` URIs are checked against the file sandbox. A backup interrupted part way is refused at open: delete it and back up again. It can run while the application writes: the copy holds whole commits only. [Operations](operations.md) has the steps to put a backup in the place of a damaged store, and what to keep beside it.
 
 ### CHECKPOINT
 
@@ -2434,7 +2633,8 @@ CHECKPOINT
 
 ### VACUUM
 
-Flush and compact all L1 runs into L2 for storage hygiene.
+Flush and compact all L1 runs into L2 for storage hygiene. This frees no disk space;
+`CALL uni.admin.compact()` does.
 
 ```cypher
 VACUUM
@@ -2474,10 +2674,12 @@ A store written by an earlier release may hold edges whose endpoints violate
 their type's declared labels, so the planner does not narrow an unlabelled
 endpoint of those types until they are verified:
 
-```cypher
-// Every unverified declared edge type, or one by name
-CALL uni.admin.verifyEdgeEndpoints('WORK_AT')
-YIELD edge_type, edges_checked, source_violations, target_violations, conformance
+```python
+# One declared edge type by name; without an argument, every unverified one
+session.run("""
+    CALL uni.admin.verifyEdgeEndpoints('CITES')
+    YIELD edge_type, edges_checked, source_violations, target_violations, conformance
+""")
 ```
 
 A type with no violation is recorded `verified` and saved at once; one with
@@ -2517,15 +2719,25 @@ YIELD snapshot_id
 // List available snapshots
 CALL uni.admin.snapshot.list()
 YIELD snapshot_id, name, created_at, version_hwm
-
-// Restore to a snapshot (data and schema), by id
-CALL uni.admin.snapshot.restore($snapshot_id)
-YIELD status
-
-// Delete a snapshot, releasing the storage versions it pins
-CALL uni.admin.snapshot.delete($snapshot_id)
-YIELD status
 ```
+
+Restore and delete take the snapshot's id, not its name. `session.run()` takes no parameters, so write the id into the statement or set it as a [session variable](#session-variables), or call the method of the database:
+
+```python
+snapshots = session.query("CALL uni.admin.snapshot.list() YIELD snapshot_id, name")
+snapshot_id = next(row["snapshot_id"] for row in snapshots if row["name"] == "before_migration")
+
+# Restore to a snapshot (data and schema), by id
+session.params().set("snapshot_id", snapshot_id)
+session.run("CALL uni.admin.snapshot.restore($session.snapshot_id) YIELD status")
+# the same: db.restore_snapshot(snapshot_id)
+
+# Delete a snapshot, releasing the storage versions it pins
+session.run("CALL uni.admin.snapshot.delete($session.snapshot_id) YIELD status")
+# the same: db.delete_snapshot(snapshot_id)
+```
+
+A restore puts the whole database back: everything written after the snapshot is gone, and so is what was declared after it. It is refused while a transaction is open or the database has a fork, and for a snapshot that a flush made rather than `snapshot.create` or `db.create_snapshot`. Read [Restoring a Snapshot](../features/snapshots-time-travel.md#restoring-a-snapshot) before you rely on it.
 
 ### Schema Introspection
 
@@ -2579,6 +2791,7 @@ transaction; `session.query()` refuses them. An `AuthzPolicy` sees the action
 CALL uni.schema.createLabel('Product', {
   properties: {
     name: { type: 'STRING', nullable: false },
+    sku: { type: 'STRING' },
     price: { type: 'FLOAT64' },
     embedding: { type: 'VECTOR(384)' }   // a vector type needs its dimension
   }
@@ -2604,16 +2817,16 @@ CALL uni.schema.createIndex('Product', 'embedding', {
 CALL uni.schema.createConstraint('Product', 'UNIQUE', ['sku'])
 CALL uni.schema.createConstraint('CITES', 'EXISTS', ['year'])
 
-// Drop operations
-CALL uni.schema.dropLabel('TempLabel')
-CALL uni.schema.dropEdgeType('OLD_RELATIONSHIP')
-CALL uni.schema.dropIndex('old_index')
-CALL uni.schema.dropConstraint('constraint_name')
+// Drop operations; a name that does not exist is an error
+CALL uni.schema.dropConstraint('Product_sku_unique')
+CALL uni.schema.dropIndex('Product_name_btree')
+CALL uni.schema.dropEdgeType('PURCHASED')
+CALL uni.schema.dropLabel('Product')
 ```
 
 Property types in `createLabel` and `createEdgeType` are `STRING`, `INT` (`INTEGER`,
 `INT64`), `INT32`, `FLOAT` (`FLOAT64`, `DOUBLE`), `FLOAT32`, `BOOL` (`BOOLEAN`),
-`DATETIME`, `DATE`, `BTIC`, `VECTOR`, `LIST<T>` and `MAP<STRING, V>`. The drop procedures
+`DATETIME`, `DATE`, `BTIC`, `VECTOR(N)`, `LIST<T>` and `MAP<STRING, V>`. The drop procedures
 take the name alone; an index or constraint created by a procedure without a `name` is
 named `{label}_{property}_{type}` (for example `Product_name_btree`), and a constraint
 as Cypher names it (`Product_sku_unique`), as `SHOW INDEXES` and `SHOW CONSTRAINTS` list.
@@ -2635,8 +2848,8 @@ Declare CRDT properties with the schema builder:
 use uni_db::{CrdtType, DataType};
 
 db.schema()
-    .label("Paper")
-        .property("title", DataType::String)
+    .label("Page")
+        .property_nullable("title", DataType::String)
         .property_nullable("view_count", DataType::Crdt(CrdtType::GCounter))
         .property_nullable("tags", DataType::Crdt(CrdtType::ORSet))
         .property_nullable("metadata", DataType::Crdt(CrdtType::LWWMap))
@@ -2644,36 +2857,76 @@ db.schema()
     .await?;
 ```
 
-In Python the type is `DataType.crdt(CrdtType.G_COUNTER)` (also `OR_SET`, `LWW_MAP`, and so on). Cypher DDL accepts only `GCOUNTER` and `LWWREGISTER`:
+In Python, `CrdtType.G_COUNTER`, `OR_SET`, `LWW_MAP` and so on are functions, so call them:
+
+```python
+from uni_db import CrdtType, DataType
+
+(
+    db.schema()
+    .label("Page")
+    .property_nullable("title", DataType.STRING())
+    .property_nullable("view_count", DataType.crdt(CrdtType.G_COUNTER()))
+    .property_nullable("tags", DataType.crdt(CrdtType.OR_SET()))
+    .property_nullable("metadata", DataType.crdt(CrdtType.LWW_MAP()))
+    .apply()
+)
+```
+
+Cypher DDL accepts only `GCOUNTER` and `LWWREGISTER`:
 
 ```cypher
-CREATE LABEL Page (title STRING, views GCOUNTER)
+CREATE LABEL Visit (day STRING, views GCOUNTER)
 ```
 
 ### Supported CRDT Types
 
-| Type | Description | Cypher Operations |
-|------|-------------|-------------------|
-| `GCounter` | Grow-only counter | Increment only |
-| `GSet` | Grow-only set | Add only |
-| `ORSet` | Add/remove set (add-wins) | Add, remove |
-| `LWWRegister` | Single value (last-writer-wins) | Set value |
-| `LWWMap` | Key-value map (per-key LWW) | Put, remove keys |
-| `Rga` | Ordered sequence | Insert, delete at position |
+A CRDT value is written and read as its *payload*, a map with the kind `t` and the state `d`:
+
+| Type | Description | Payload |
+|------|-------------|---------|
+| `GCounter` | Grow-only counter | `{t: 'gc', d: {counts: {actor: n}}}` |
+| `GSet` | Grow-only set | `{t: 'gs', d: {elements: [..]}}` |
+| `ORSet` | Add/remove set (add-wins) | `{t: 'os', d: {dots: {element: [[actor, n]]}, vv: {actor: n}}}` |
+| `LWWRegister` | Single value (last-writer-wins) | `{t: 'lr', d: {value: v, timestamp: n}}` |
+| `LWWMap` | Key-value map (per-key LWW) | `{t: 'lm', d: {map: {key: {value: v, timestamp: n}}}}` |
+| `Rga` | Ordered sequence | Built with the `uni-crdt` crate |
+
+### Updating CRDT Properties
+
+Write a payload with `CREATE` or `SET`. A `SET` *merges* it into the stored value instead of replacing it; any other value, a plain number for a counter say, is refused:
+
+```cypher
+// 5 views counted by node_a
+CREATE (:Page {title: 'Home', view_count: {t: 'gc', d: {counts: {node_a: 5}}}})
+
+// 3 views counted by node_b: merged with the 5 of node_a
+MATCH (p:Page {title: 'Home'})
+SET p.view_count = {t: 'gc', d: {counts: {node_b: 3}}}
+```
+
+A counter holds one total for each actor, and a merge keeps the larger of two totals of one actor. So an actor writes its new total, not the increment.
 
 ### Querying CRDT Properties
 
-```cypher
-// Read CRDT values (returns materialized value)
-MATCH (p:Paper {id: 'paper_001'})
-RETURN p.view_count, p.tags
+Reading the property gives the payload, not a total or a list. Take what you need out of it:
 
-// GCounter returns total count
-// ORSet returns list of visible elements
-// LWWMap returns map of non-tombstoned entries
+```cypher
+// {t: 'gc', d: {counts: {node_a: 5, node_b: 3}}}
+MATCH (p:Page)
+RETURN p.view_count
+
+// The total: 8
+MATCH (p:Page)
+WITH p.view_count.d.counts AS counts
+RETURN reduce(total = 0, k IN keys(counts) | total + counts[k]) AS views
+
+// The elements of an ORSet
+MATCH (p:Page) WHERE p.tags IS NOT NULL
+RETURN keys(p.tags.d.dots) AS tags
 ```
 
-### Updating CRDT Properties
+### CRDT Kinds and Plugins
 
 !!! warning "No `crdt.*` Cypher functions exist"
     Earlier revisions of this page documented a `crdt.increment()` /
@@ -2702,9 +2955,7 @@ r.crdt_kind(CrdtKind::new("g-counter"), Arc::new(GCounterProvider))?;
 ```
 
 Declare a CRDT-typed property through the schema (`DataType::Crdt(..)`) and write
-it with ordinary `SET`; the registered provider merges concurrent updates. Cypher DDL
-accepts the CRDT types `GCOUNTER` and `LWWREGISTER` (`CREATE LABEL Page (views GCOUNTER)`);
-declare the others through the schema builder.
+its payload with `SET` as above; the registered provider merges concurrent updates.
 
 ### Distributed Sync
 
@@ -2785,4 +3036,5 @@ For detailed CRDT semantics and merge behavior, see [CRDT Types](../concepts/crd
 - [Vector Search](vector-search.md) — Semantic similarity queries
 - [Data Ingestion](data-ingestion.md) — Bulk import and streaming writes
 - [Performance Tuning](performance-tuning.md) — Query optimization strategies
+- [Operations](operations.md) — Backup, restore and running a store
 - [Troubleshooting](../reference/troubleshooting.md) — Common issues and solutions

@@ -27,7 +27,8 @@ use crate::storage::index::UidIndex;
 #[cfg(feature = "lance-backend")]
 use crate::storage::inverted_index::InvertedIndex;
 use crate::storage::main_edge::MainEdgeDataset;
-use crate::storage::main_vertex::MainVertexDataset;
+use crate::storage::main_vertex::{MainVertexDataset, MainVertexRow};
+use crate::storage::row_standing::{ReplacedValue, RowColumns, Standing, key_of, standings_of};
 use crate::storage::vertex::VertexDataset;
 use crate::store_utils::explained;
 use anyhow::{Context, Result, anyhow};
@@ -976,6 +977,16 @@ fn clamp_refine_to(refine_factor: u32, fetch_k: usize, cap: usize) -> u32 {
         metrics::counter!("uni_vector_refine_factor_clamped_total").increment(1);
     }
     clamped
+}
+
+/// Rows of a label backfill, each vertex at most once.
+#[derive(Debug, Default)]
+struct BackfillRows {
+    vertices: Vec<(Vid, Vec<String>, uni_common::Properties)>,
+    deleted: Vec<bool>,
+    versions: Vec<u64>,
+    created_at: HashMap<Vid, i64>,
+    updated_at: HashMap<Vid, i64>,
 }
 
 /// Vids per `_vid IN (...)` probe of a label table during a label backfill.
@@ -2441,6 +2452,14 @@ impl StorageManager {
         if nullable {
             return Ok(true);
         }
+        // The column a dropped label or edge type of the name left, which the
+        // new declaration goes on with (`Schema::left_by_dropped`).
+        let schema = self.schema_manager.schema();
+        if schema.is_only_dropped(entity)
+            && let Some(column) = schema.properties.get(entity).and_then(|p| p.get(property))
+        {
+            return Ok(column.nullable);
+        }
         let rows = self.existing_row_count(entity, l0).await?;
         if rows == 0 {
             return Ok(false);
@@ -2474,7 +2493,9 @@ impl StorageManager {
     ///   table's latest row for it is live and older, a tombstone is written
     ///   at the main row's version, as a flush writes for a delete or a
     ///   relabel away. This retires rows a backfill interrupted earlier, or a
-    ///   label dropped and re-declared, left behind.
+    ///   label dropped and re-declared, left behind;
+    /// - for each version a transaction or pinned session in flight reads at,
+    ///   the row it sees in place of a newer one, which it cannot see.
     ///
     /// That makes it idempotent and safe to re-run, and safe to race with a
     /// flush that already sees the declaration: reads keep the highest
@@ -2506,10 +2527,42 @@ impl StorageManager {
         Ok(copied)
     }
 
+    /// The main-table rows of `label` that readers in flight see in place of
+    /// the ones in `latest`, by the version a reader is pinned at.
+    ///
+    /// Read `latest` first: a reader pinned after that sees those rows or ones
+    /// a later flush wrote.
+    async fn rows_for_pinned_readers(
+        &self,
+        label: &str,
+        latest: &HashMap<Vid, MainVertexRow>,
+    ) -> Result<Vec<(u64, HashMap<Vid, MainVertexRow>)>> {
+        let mut found = Vec::new();
+        for pin in self.adjacency_manager.pinned_versions().pinned() {
+            if !latest.values().any(|row| row.version > pin) {
+                continue;
+            }
+            let mut rows = MainVertexDataset::find_label_latest_rows(
+                self.head_backend(),
+                label,
+                crate::storage::bulk_gate::RowVisibility::at_most(Some(pin)),
+                None,
+            )
+            .await?;
+            rows.retain(|vid, row| {
+                latest
+                    .get(vid)
+                    .is_some_and(|newest| newest.version > row.version)
+            });
+            found.push((pin, rows));
+        }
+        Ok(found)
+    }
+
     /// [`Self::backfill_declared_label`] without the publish: what it wrote is
     /// loose. `None` if there was nothing to write.
     pub(super) async fn copy_declared_label(&self, label: &str) -> Result<Option<usize>> {
-        let schema = self.schema_manager.schema();
+        let mut schema = self.schema_manager.schema();
         if schema.resolve_label(label).is_none() {
             return Ok(None);
         }
@@ -2528,13 +2581,59 @@ impl StorageManager {
         if latest.is_empty() {
             return Ok(None);
         }
+        // The parent could not ask a fork whether its values fit. What does not
+        // stays undeclared in the fork's view, as in `Self::promote_on_fork`; as
+        // an error it kept the fork from opening for good.
+        if self.fork_scope().is_some() {
+            let unfit: Vec<&String> = schema
+                .properties
+                .get(label)
+                .into_iter()
+                .flatten()
+                .filter(|(name, meta)| {
+                    latest.values().any(|row| {
+                        row.props.get(*name).is_some_and(|value| {
+                            let value = meta.r#type.recorded_form(value.clone());
+                            !crate::storage::declared_values::check_value(
+                                name,
+                                &meta.r#type,
+                                &value,
+                            )
+                        })
+                    })
+                })
+                .map(|(name, _)| name)
+                .collect();
+            if !unfit.is_empty() {
+                tracing::info!(
+                    label,
+                    properties = ?unfit,
+                    "this fork reads properties that primary declared after the fork as undeclared"
+                );
+                let mut view = (*schema).clone();
+                for property in &unfit {
+                    view.undeclare_in_view(label, property);
+                }
+                self.schema_manager.replace_schema(view);
+                schema = self.schema_manager.schema();
+            }
+        }
 
-        // The label table's latest (version, deleted) per candidate vertex.
+        // Per vertex, the rows to have in the label table: the newest, and what
+        // a transaction or pinned session in flight reads instead of it. With
+        // the newest alone, a transaction lost the nodes that others had
+        // updated since it began.
+        let earlier = self.rows_for_pinned_readers(label, &latest).await?;
+        let mut history: BTreeMap<Vid, BTreeMap<u64, MainVertexRow>> = BTreeMap::new();
+        for (vid, row) in earlier.into_iter().flat_map(|(_, rows)| rows).chain(latest) {
+            history.entry(vid).or_default().insert(row.version, row);
+        }
+
+        // The label table's rows per candidate vertex: version -> deleted.
         let table = table_names::vertex_table_name(label);
-        let mut present: HashMap<Vid, (u64, bool)> = HashMap::new();
+        let mut present: HashMap<Vid, BTreeMap<u64, bool>> = HashMap::new();
         if backend.table_exists(&table).await? {
-            let mut vids: Vec<u64> = latest.keys().map(|v| v.as_u64()).collect();
-            vids.sort_unstable();
+            let vids: Vec<u64> = history.keys().map(|v| v.as_u64()).collect();
             for chunk in vids.chunks(LABEL_BACKFILL_VID_CHUNK) {
                 let batches = backend
                     .scan(
@@ -2575,37 +2674,66 @@ impl StorageManager {
                             ver_arr.value(i)
                         };
                         let deleted = del_arr.is_some_and(|d| d.is_valid(i) && d.value(i));
-                        if present.get(&vid).is_some_and(|(v, _)| version < *v) {
-                            continue;
-                        }
-                        present.insert(vid, (version, deleted));
+                        present.entry(vid).or_default().insert(version, deleted);
                     }
                 }
             }
         }
 
-        let mut vertices: Vec<(Vid, Vec<String>, uni_common::Properties)> = Vec::new();
-        let mut deleted: Vec<bool> = Vec::new();
-        let mut versions: Vec<u64> = Vec::new();
-        let mut created_at: HashMap<Vid, i64> = HashMap::new();
-        let mut updated_at: HashMap<Vid, i64> = HashMap::new();
-        let mut live_rows: Vec<(Vid, u64)> = Vec::new();
-        let mut ordered: Vec<_> = latest.into_iter().collect();
-        ordered.sort_unstable_by_key(|(vid, _)| *vid);
-        for (vid, row) in ordered {
-            let existing = present.get(&vid).copied();
-            if row.is_live_with(label) {
-                if existing.is_some_and(|(v, _)| v >= row.version) {
+        // A batch holds a vertex once, since times are given to it by vertex.
+        let mut batches: Vec<BackfillRows> = Vec::new();
+        // (content UID, vertex, version) of the newest rows that are live.
+        let mut mappings = Vec::new();
+        let mut retired = 0;
+        for (vid, rows) in history {
+            let shown = present.entry(vid).or_default();
+            let newest = rows.keys().next_back().copied();
+            let mut written = 0;
+            for (version, mut row) in rows {
+                let is_newest = Some(version) == newest;
+                let live = row.is_live_with(label);
+                let before = shown
+                    .range(..=version)
+                    .next_back()
+                    .map(|(v, gone)| (*v, *gone));
+                let wanted = if live {
+                    before.is_none_or(|(v, _)| v < version)
+                        && !(is_newest && shown.range(version..).next().is_some())
+                } else {
+                    before.is_some_and(|(v, gone)| !gone && v < version)
+                };
+                if !wanted {
+                    continue;
+                }
+                if batches.len() == written {
+                    batches.push(BackfillRows::default());
+                }
+                let batch = &mut batches[written];
+                written += 1;
+                shown.insert(version, !live);
+                if let Some(ts) = row.updated_at {
+                    batch.updated_at.insert(vid, ts);
+                }
+                batch.deleted.push(!live);
+                batch.versions.push(version);
+                if !live {
+                    retired += usize::from(is_newest);
+                    batch.vertices.push((
+                        vid,
+                        vec![label.to_string()],
+                        uni_common::Properties::new(),
+                    ));
                     continue;
                 }
                 // Declared properties in the form a write of them stores.
                 // `check_declared_values` refused the declaration if any value
                 // could not be; a failure here is a value that arrived since,
                 // refused rather than stored as NULL.
-                let mut row = row;
                 if let Some(declared) = schema.properties.get(label) {
                     for (name, meta) in declared {
                         if let Some(value) = row.props.remove(name) {
+                            // An earlier release may have stored it otherwise.
+                            let value = meta.r#type.recorded_form(value);
                             let value =
                                 crate::storage::declared_values::coerce(name, &meta.r#type, value)
                                     .map_err(|e| {
@@ -2619,72 +2747,55 @@ impl StorageManager {
                     }
                 }
                 if let Some(ts) = row.created_at {
-                    created_at.insert(vid, ts);
+                    batch.created_at.insert(vid, ts);
                 }
-                if let Some(ts) = row.updated_at {
-                    updated_at.insert(vid, ts);
+                if is_newest {
+                    // Stamped with the row's own version, as the flush that
+                    // would have written it stamps its own.
+                    let ext_id = row.props.get("ext_id").and_then(|v| v.as_str());
+                    let uid = VertexDataset::compute_vertex_uid(label, ext_id, &row.props);
+                    mappings.push((uid, vid, version));
                 }
-                live_rows.push((vid, row.version));
-                vertices.push((vid, row.labels, row.props));
-                deleted.push(false);
-                versions.push(row.version);
-            } else if existing.is_some_and(|(v, gone)| !gone && v < row.version) {
-                if let Some(ts) = row.updated_at {
-                    updated_at.insert(vid, ts);
-                }
-                vertices.push((vid, vec![label.to_string()], uni_common::Properties::new()));
-                deleted.push(true);
-                versions.push(row.version);
+                batch.vertices.push((vid, row.labels, row.props));
             }
         }
-        if vertices.is_empty() {
+        if batches.is_empty() {
             return Ok(None);
         }
 
         let ds = self.vertex_dataset(label)?;
-        let batch = ds.build_record_batch_with_timestamps(
-            &vertices,
-            &deleted,
-            &versions,
-            &schema,
-            Some(&created_at),
-            Some(&updated_at),
-        )?;
+        let built = batches
+            .iter()
+            .map(|rows| {
+                ds.build_record_batch_with_timestamps(
+                    &rows.vertices,
+                    &rows.deleted,
+                    &rows.versions,
+                    &schema,
+                    Some(&rows.created_at),
+                    Some(&rows.updated_at),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // One write: an older row must not be there without its tombstone.
+        let batch = arrow::compute::concat_batches(&built[0].schema(), &built)?;
         ds.write_batch(backend, batch, &schema).await?;
         ds.ensure_default_indexes(backend).await?;
-        let copied = live_rows.len();
+        let copied = mappings.len();
 
-        // UID mappings for the live rows, stamped with each row's own
-        // version, as the flush that would have written them stamps its own.
         #[cfg(feature = "lance-backend")]
-        if !live_rows.is_empty() {
-            let uid_index = self.uid_index(label)?;
-            let props_by_vid: HashMap<Vid, &uni_common::Properties> = vertices
-                .iter()
-                .zip(&deleted)
-                .filter(|(_, gone)| !**gone)
-                .map(|((vid, _, props), _)| (*vid, props))
-                .collect();
-            let mappings: Vec<(UniId, Vid, u64)> = live_rows
-                .iter()
-                .filter_map(|(vid, version)| {
-                    let props = props_by_vid.get(vid)?;
-                    let ext_id = props.get("ext_id").and_then(|v| v.as_str());
-                    let uid = VertexDataset::compute_vertex_uid(label, ext_id, props);
-                    Some((uid, *vid, *version))
-                })
-                .collect();
-            uid_index.write_mappings_at_versions(&mappings).await?;
+        if !mappings.is_empty() {
+            self.uid_index(label)?
+                .write_mappings_at_versions(&mappings)
+                .await?;
         }
-        #[cfg(not(feature = "lance-backend"))]
-        let _ = live_rows;
 
         self.invalidate_table_cache(label);
         self.cardinality().invalidate_all();
         tracing::info!(
             label,
             copied,
-            retired = vertices.len() - copied,
+            retired,
             "backfilled a declared label from the main vertex table"
         );
         Ok(Some(copied))
@@ -2856,11 +2967,15 @@ impl StorageManager {
     /// builder stores a value it cannot hold as NULL, so without this check
     /// the declaration itself would silently lose data. The values examined
     /// are the ones the declaration moves:
-    /// - for a declared label or edge type (#249's promotion): every row's
-    ///   `overflow_json` entry for the property in the entity's tables, all
-    ///   versions, as the promotion rewrites all of them;
+    /// - for a declared label or edge type (#249's promotion): the property's
+    ///   `overflow_json` entry in the newest version of every row of the
+    ///   entity's tables that is not deleted. The value of a deleted row, or of
+    ///   a version that a newer one replaced, does not count: the promotion
+    ///   leaves it where it is. Only a reader that is still pinned to such a
+    ///   version stands in the way, as it would read null;
     /// - for a label not yet declared (#304's backfill): the property on the
-    ///   latest live main-table row of every vertex carrying the label.
+    ///   latest live main-table row of every vertex carrying the label, and as
+    ///   above on the rows a pinned reader still sees in place of it.
     ///
     /// Each value is judged by the write path's rule (see
     /// [`crate::storage::declared_values`]). Unflushed values are not read
@@ -2874,8 +2989,10 @@ impl StorageManager {
     /// # Errors
     ///
     /// [`uni_common::UniError::DeclaredTypeConflict`] (wrapped in
-    /// `anyhow::Error`) for the first conflicting property; scan and decode
-    /// failures otherwise.
+    /// `anyhow::Error`) for the first conflicting property;
+    /// [`uni_common::UniError::PropertyChangeBlocked`] while a transaction, or
+    /// a session pinned to an earlier version, reads a value that does not fit;
+    /// scan and decode failures otherwise.
     pub async fn check_declared_values(
         &self,
         entity: &str,
@@ -2909,7 +3026,8 @@ impl StorageManager {
 
     /// Refuses `properties` when a value held for one of them does not fit: in
     /// the overflow of `tables`, which are `entity`'s own, and with
-    /// `main_nodes` in the main table's nodes that carry the label.
+    /// `main_nodes` in the main table's nodes that carry the label. The newest
+    /// version of a row counts, unless the row is deleted.
     async fn check_values(
         &self,
         entity: &str,
@@ -2930,22 +3048,21 @@ impl StorageManager {
             }
         };
 
+        // Per property, what a declaration would take from a pinned reader.
+        let mut replaced: Vec<Vec<ReplacedValue>> = vec![Vec::new(); properties.len()];
         for table in tables {
             if !backend.table_exists(table).await? {
                 continue;
             }
-            let is_vertex_table = table == &table_names::vertex_table_name(entity);
-            let id_column = if is_vertex_table { "_vid" } else { "eid" };
+            let row_columns = RowColumns::of_table(table);
+            let mut read = row_columns.names().to_vec();
+            read.push("overflow_json".to_string());
             let batches = backend
-                .scan(
-                    ScanRequest::all(table)
-                        .with_columns(vec![id_column.to_string(), "overflow_json".to_string()]),
-                )
+                .scan(ScanRequest::all(table).with_columns(read))
                 .await?;
-            for batch in &batches {
-                let ids = batch
-                    .column_by_name(id_column)
-                    .and_then(|c| c.as_any().downcast_ref::<UInt64Array>());
+            // Values that do not fit: (property, batch, row, value).
+            let mut unfit: Vec<(usize, usize, usize, uni_common::Value)> = Vec::new();
+            for (b, batch) in batches.iter().enumerate() {
                 let overflow = batch
                     .column_by_name("overflow_json")
                     .and_then(|c| c.as_any().downcast_ref::<arrow_array::LargeBinaryArray>());
@@ -2964,11 +3081,26 @@ impl StorageManager {
                         let value = uni_common::cypher_value_codec::decode(&bytes)
                             .map_err(|e| anyhow!("corrupt overflow value: {e}"))?;
                         if !check_value(name, declared, &value) {
-                            let id = ids.map_or(0, |a| a.value(row));
-                            let kind = if is_vertex_table { "vid" } else { "eid" };
-                            note(i, format!("{kind} {id}"), &value);
+                            unfit.push((i, b, row, value));
                         }
                     }
+                }
+            }
+            if unfit.is_empty() {
+                continue;
+            }
+            let standings = standings_of(&batches, row_columns)?;
+            for (i, b, row, value) in unfit {
+                let (id, version) = key_of(&batches[b], row_columns, row)?;
+                let named = format!("{} {id}", row_columns.kind);
+                match standings[b][row] {
+                    Standing::Current => note(i, named, &value),
+                    Standing::Removed => {}
+                    Standing::Replaced { by } => replaced[i].push(ReplacedValue {
+                        row: named,
+                        read_at: version..by,
+                        value,
+                    }),
                 }
             }
         }
@@ -2980,6 +3112,22 @@ impl StorageManager {
                 None,
             )
             .await?;
+            // What the backfill copies for open readers has to fit as well.
+            for (pin, rows) in self.rows_for_pinned_readers(entity, &latest).await? {
+                for (vid, row) in rows {
+                    for (i, (name, declared)) in properties.iter().enumerate() {
+                        if let Some(value) = row.props.get(name)
+                            && !check_value(name, declared, value)
+                        {
+                            replaced[i].push(ReplacedValue {
+                                row: format!("vid {}", vid.as_u64()),
+                                read_at: pin..pin.saturating_add(1),
+                                value: value.clone(),
+                            });
+                        }
+                    }
+                }
+            }
             let mut ordered: Vec<_> = latest.iter().collect();
             ordered.sort_unstable_by_key(|(vid, _)| **vid);
             for (vid, row) in ordered {
@@ -3014,7 +3162,80 @@ impl StorageManager {
             }
             .into());
         }
+        for ((name, _), values) in properties.iter().zip(&replaced) {
+            self.refuse_while_read(entity, name, values)?;
+        }
         Ok(())
+    }
+
+    /// Refuses to declare `property` of `entity` while a reader is pinned to a
+    /// version that has one of `values`, which the declared type cannot hold.
+    ///
+    /// The rows stay, but the typed column is null for them, so the reader
+    /// would lose a value it could read before.
+    fn refuse_while_read(
+        &self,
+        entity: &str,
+        property: &str,
+        values: &[ReplacedValue],
+    ) -> Result<()> {
+        let pins = self.adjacency_manager.pinned_versions();
+        let read = values
+            .iter()
+            .find(|v| pins.is_pinned_within(v.read_at.clone()));
+        let Some(ReplacedValue { row, value, .. }) = read else {
+            return Ok(());
+        };
+        Err(uni_common::UniError::PropertyChangeBlocked {
+            entity: entity.to_string(),
+            property: property.to_string(),
+            change: "declare",
+            blockers: vec![format!(
+                "a transaction or pinned session that is still open reads {row} as it was \
+                 before its value {value} was replaced, and the declared type cannot hold \
+                 that value; end it and declare the property again"
+            )],
+        }
+        .into())
+    }
+
+    /// Gives up reading `values`, which newer rows replaced, before a rewrite
+    /// makes the typed column of `property` null for them.
+    ///
+    /// A manifest that a flush wrote is read from the live tables, so a session
+    /// pinned to one that still showed such a value is refused from now on, as
+    /// after a compaction ([`Self::history_is_whole`]). A snapshot taken by name
+    /// reads its own versions of the tables and keeps the values.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::refuse_while_read`], and when the record cannot be stored;
+    /// the rewrite must not happen then.
+    pub(crate) async fn give_up_replaced_values(
+        &self,
+        entity: &str,
+        property: &str,
+        values: &[ReplacedValue],
+    ) -> Result<()> {
+        let through = values
+            .iter()
+            .filter(|v| !v.read_at.is_empty())
+            .map(|v| v.read_at.end)
+            .max();
+        let Some(through) = through else {
+            return Ok(());
+        };
+        self.refuse_while_read(entity, property, values)?;
+        if through > self.snapshot_manager.load_compaction_horizon().await? {
+            self.snapshot_manager
+                .save_compaction_horizon(through)
+                .await?;
+        }
+        self.adjacency_manager
+            .pinned_versions()
+            .raise_horizon(through);
+        // A reader that came before the horizon rose was not told.
+        self.refuse_while_read(entity, property, values)
     }
 
     /// Widen storage so newly declared properties on `entity` have a column
@@ -3340,7 +3561,7 @@ impl StorageManager {
             for (name, declared) in properties {
                 for table in &tables {
                     crate::storage::schema_evolution::backfill_property_from_overflow(
-                        backend, table, name, declared,
+                        self, entity, table, name, declared,
                     )
                     .await?;
                 }
@@ -3351,6 +3572,276 @@ impl StorageManager {
 
         Self::widen_fork_branches(self.fork_registry(), backend, &tables, fields).await;
         Ok(())
+    }
+
+    /// Moves the values this fork has of `properties`, which its parent declared
+    /// after the fork was made, into their typed columns; returns the properties
+    /// the fork's view must not declare.
+    ///
+    /// The parent's declaration only widened the fork's branches
+    /// ([`Self::widen_fork_branches`]), so the fork's own rows, and those it took
+    /// over, still have the values in the overflow, where a typed read finds
+    /// null. Unlike the parent's promotion this writes only the rows that have
+    /// such a value, by `(id, _version)`, so the branch keeps sharing the rest.
+    ///
+    /// The parent could not ask the fork whether its values fit. A property that
+    /// the type cannot hold a current value of stays undeclared here, as it is
+    /// for a session that was open before the declaration, unless the fork has
+    /// typed values too. The same goes for every property with such values
+    /// when `write` is false. `l0` has the rows that the fork's log brought back.
+    ///
+    /// # Errors
+    ///
+    /// Propagates scan, decode and write failures.
+    pub async fn promote_on_fork(
+        &self,
+        entity: &str,
+        properties: &[(String, uni_common::DataType)],
+        l0: &crate::runtime::l0_visibility::L0Context,
+        write: bool,
+    ) -> Result<Vec<String>> {
+        use crate::storage::declared_values::{check_value, coerce};
+        use uni_common::Value;
+
+        /// What the fork has of one property.
+        #[derive(Clone, Copy, Default)]
+        struct Found {
+            typed: bool,
+            undeclared: bool,
+            unfit: bool,
+        }
+
+        let backend = self.head_backend();
+        let mut found = vec![Found::default(); properties.len()];
+        for buffer in l0.iter_l0_buffers() {
+            let buffer = buffer.read();
+            let nodes = buffer.vertex_properties.iter().filter(|(vid, _)| {
+                let labels = buffer.vertex_labels.get(vid);
+                labels.is_some_and(|labels| labels.iter().any(|label| label == entity))
+            });
+            let edges = buffer.edge_properties.iter().filter(|(eid, _)| {
+                let edge_type = buffer.edge_types.get(eid);
+                edge_type.is_some_and(|name| name == entity)
+            });
+            for props in nodes.map(|(_, p)| p).chain(edges.map(|(_, p)| p)) {
+                for ((name, declared), found) in properties.iter().zip(&mut found) {
+                    found.unfit |= props.get(name).is_some_and(|value| {
+                        !value.is_null() && !check_value(name, declared, value)
+                    });
+                }
+            }
+        }
+
+        // One row with values to move: all that its overflow has, and what each
+        // property would get from it.
+        struct Row {
+            batch: usize,
+            row: usize,
+            overflow: uni_common::Properties,
+            values: Vec<Option<Value>>,
+        }
+        struct Table {
+            name: String,
+            columns: RowColumns,
+            batches: Vec<arrow_array::RecordBatch>,
+            rows: Vec<Row>,
+        }
+        let mut tables: Vec<Table> = Vec::new();
+        let mut replaced: Vec<Vec<ReplacedValue>> = vec![Vec::new(); properties.len()];
+        for name in self.property_tables_for(entity) {
+            if !backend.table_exists(&name).await? {
+                continue;
+            }
+            if write {
+                // The declaration only warns when it cannot widen a branch.
+                let fields: Vec<arrow_schema::Field> = properties
+                    .iter()
+                    .map(|(property, ty)| arrow_schema::Field::new(property, ty.to_arrow(), true))
+                    .collect();
+                backend.evolve_table_schema(&name, &fields, &[]).await?;
+            }
+            let columns = RowColumns::of_table(&name);
+            let mut read = columns.names().to_vec();
+            read.push("overflow_json".to_string());
+            read.extend(properties.iter().map(|(property, _)| property.clone()));
+            let batches = backend
+                .scan(ScanRequest::all(&name).with_columns(read))
+                .await?;
+            let standings = standings_of(&batches, columns)?;
+            let mut rows = Vec::new();
+            for (b, batch) in batches.iter().enumerate() {
+                for ((property, _), found) in properties.iter().zip(&mut found) {
+                    found.typed |= batch
+                        .column_by_name(property)
+                        .is_some_and(|column| column.null_count() < column.len());
+                }
+                let Some(overflow) = batch
+                    .column_by_name("overflow_json")
+                    .and_then(|c| c.as_any().downcast_ref::<arrow_array::LargeBinaryArray>())
+                else {
+                    continue;
+                };
+                for (row, &standing) in standings[b].iter().enumerate() {
+                    if overflow.is_null(row) || standing == Standing::Removed {
+                        continue;
+                    }
+                    let blob = uni_common::cypher_value_codec::decode(overflow.value(row))
+                        .map_err(|e| anyhow!("corrupt overflow value in {name}: {e}"))?;
+                    let Value::Map(props) = blob else {
+                        continue;
+                    };
+                    let mut values = vec![None; properties.len()];
+                    for (i, (property, declared)) in properties.iter().enumerate() {
+                        let Some(value) = props.get(property).cloned() else {
+                            continue;
+                        };
+                        found[i].undeclared = true;
+                        match (coerce(property, declared, value.clone()), standing) {
+                            (Ok(typed), _) => values[i] = Some(typed),
+                            (Err(_), Standing::Replaced { by }) => {
+                                let (id, version) = key_of(batch, columns, row)?;
+                                replaced[i].push(ReplacedValue {
+                                    row: format!("{} {id}", columns.kind),
+                                    read_at: version..by,
+                                    value,
+                                });
+                            }
+                            (Err(_), _) => found[i].unfit = true,
+                        }
+                    }
+                    if values.iter().any(Option::is_some) {
+                        rows.push(Row {
+                            batch: b,
+                            row,
+                            overflow: props,
+                            values,
+                        });
+                    }
+                }
+            }
+            tables.push(Table {
+                name,
+                columns,
+                batches,
+                rows,
+            });
+        }
+
+        let hidden: Vec<bool> = found
+            .iter()
+            .map(|f| !f.typed && (f.unfit || (!write && f.undeclared)))
+            .collect();
+        for ((property, _), found) in properties.iter().zip(&found) {
+            if found.typed && found.unfit {
+                tracing::warn!(
+                    entity,
+                    property,
+                    "the fork has values of this property that its declared type cannot hold; \
+                     they are read only with all properties of the row"
+                );
+            }
+        }
+        if write {
+            let moved: Vec<usize> = (0..properties.len())
+                .filter(|&i| !hidden[i] && found[i].undeclared)
+                .collect();
+            for &i in &moved {
+                self.give_up_replaced_values(entity, &properties[i].0, &replaced[i])
+                    .await?;
+            }
+            let mut wrote = false;
+            for table in tables {
+                let mut parts: BTreeMap<usize, Vec<Row>> = BTreeMap::new();
+                for mut row in table.rows {
+                    for (i, value) in row.values.iter_mut().enumerate() {
+                        if hidden[i] {
+                            *value = None;
+                        } else if value.is_some() {
+                            row.overflow.remove(&properties[i].0);
+                        }
+                    }
+                    if row.values.iter().any(Option::is_some) {
+                        parts.entry(row.batch).or_default().push(row);
+                    }
+                }
+                for (b, rows) in parts {
+                    let batch = &table.batches[b];
+                    let at = UInt64Array::from_iter_values(rows.iter().map(|r| r.row as u64));
+                    let mut fields = Vec::new();
+                    let mut arrays: Vec<arrow_array::ArrayRef> = Vec::new();
+                    for name in [table.columns.id, "_version"] {
+                        let field = batch.schema().field_with_name(name)?.clone();
+                        let column = batch
+                            .column_by_name(name)
+                            .ok_or_else(|| anyhow!("{} lacks '{name}'", table.name))?;
+                        fields.push(field);
+                        arrays.push(arrow::compute::take(column.as_ref(), &at, None)?);
+                    }
+                    let mut overflow = arrow_array::builder::LargeBinaryBuilder::new();
+                    for row in &rows {
+                        if row.overflow.is_empty() {
+                            overflow.append_null();
+                        } else {
+                            overflow.append_value(uni_common::cypher_value_codec::encode(
+                                &Value::Map(row.overflow.clone()),
+                            ));
+                        }
+                    }
+                    fields.push(arrow_schema::Field::new(
+                        "overflow_json",
+                        arrow_schema::DataType::LargeBinary,
+                        true,
+                    ));
+                    arrays.push(Arc::new(overflow.finish()));
+                    for &i in &moved {
+                        let (property, declared) = &properties[i];
+                        let from_overflow = crate::storage::arrow_convert::PropertyExtractor::new(
+                            property, declared,
+                        )
+                        .build_column(
+                            rows.len(),
+                            &vec![false; rows.len()],
+                            |r| rows[r].values[i].as_ref(),
+                        )?;
+                        // A typed value wins, as in the parent's promotion.
+                        let column = match batch.column_by_name(property) {
+                            Some(typed) => {
+                                let typed = arrow::compute::take(typed.as_ref(), &at, None)?;
+                                let keep = arrow::compute::is_not_null(typed.as_ref())?;
+                                arrow::compute::kernels::zip::zip(&keep, &typed, &from_overflow)?
+                            }
+                            None => from_overflow,
+                        };
+                        let stored = batch.schema().field_with_name(property).ok().cloned();
+                        fields.push(stored.unwrap_or_else(|| {
+                            arrow_schema::Field::new(property, declared.to_arrow(), true)
+                        }));
+                        arrays.push(column);
+                    }
+                    let source = arrow_array::RecordBatch::try_new(
+                        Arc::new(arrow_schema::Schema::new(fields)),
+                        arrays,
+                    )?;
+                    merge_insert_batch_with_lance_conflict_retry(
+                        backend,
+                        &table.name,
+                        source,
+                        &[table.columns.id, "_version"],
+                    )
+                    .await?;
+                    wrote = true;
+                }
+            }
+            if wrote {
+                self.publish_cut().await?;
+            }
+        }
+        Ok(properties
+            .iter()
+            .zip(hidden)
+            .filter(|(_, hidden)| *hidden)
+            .map(|((property, _), _)| property.clone())
+            .collect())
     }
 
     /// Add `fields` (nullable, all NULL) to every live fork's branch of
@@ -3579,6 +4070,8 @@ impl StorageManager {
             return neighbors;
         };
         let from_storage = neighbors.len();
+        // A buffer may be older than the declaration of the type.
+        let schema = self.schema_manager.schema();
         for (age, layer) in chain.newest_first().enumerate() {
             let first = neighbors.len();
             let l0 = layer.read();
@@ -3588,7 +4081,9 @@ impl StorageManager {
                     _ => SimpleDirection::Outgoing,
                 };
                 for edge in l0.graph.neighbors(vid, simple) {
-                    if edge.edge_type == edge_type && !l0.is_tombstoned(edge.eid) {
+                    let same_type = edge.edge_type == edge_type
+                        || schema.current_edge_type_id(edge.edge_type) == edge_type;
+                    if same_type && !l0.is_tombstoned(edge.eid) {
                         let neighbor = match simple {
                             SimpleDirection::Outgoing => edge.dst_vid,
                             SimpleDirection::Incoming => edge.src_vid,
@@ -3630,10 +4125,18 @@ impl StorageManager {
         let Some(chain) = &self.pinned_l0 else {
             return;
         };
+        // A buffer may be older than the declaration of a type.
+        let schema = self.schema_manager.schema();
+        let mut held = edge_types.to_vec();
+        held.extend(
+            edge_types
+                .iter()
+                .filter_map(|id| schema.schemaless_id_before(*id)),
+        );
         for layer in chain.newest_first() {
             crate::runtime::l0_visibility::collect_l0_edge_sources(
                 &layer.read(),
-                edge_types,
+                &held,
                 direction,
                 out,
             );
@@ -3778,7 +4281,7 @@ impl StorageManager {
     /// itself is done. On a fork nothing is recorded: the table optimized is
     /// primary's, whose catalog a fork never saves.
     async fn record_unoptimized_indexes(&self, table: &str, failed: &[String]) {
-        use uni_common::core::schema::{IndexDefinition, IndexStatus};
+        use uni_common::core::schema::IndexStatus;
         if failed.is_empty() || self.fork_scope.is_some() {
             return;
         }
@@ -3790,14 +4293,11 @@ impl StorageManager {
             {
                 continue;
             }
-            let hit = match idx {
-                // A keyed index is one storage index for each key column.
-                IndexDefinition::Scalar(config) => config
-                    .physical_index_names()
-                    .iter()
-                    .any(|name| failed.contains(name)),
-                other => failed.iter().any(|name| name == other.name()),
-            };
+            // One declared index may be several of storage.
+            let hit = idx
+                .physical_index_names()
+                .iter()
+                .any(|name| failed.contains(name));
             if !hit {
                 continue;
             }

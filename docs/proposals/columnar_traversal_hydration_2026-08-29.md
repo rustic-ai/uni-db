@@ -1,6 +1,8 @@
 # Columnar traversal hydration
 
-Status: proposed, 2026-08-29. Issue: #209.
+> **State on 2026-12-29:** Shipped in 4.0.0; issue #209 is closed.
+
+Proposed 2026-08-29. Issue: #209.
 
 ## The defect, as measured
 

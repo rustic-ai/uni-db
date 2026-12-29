@@ -1,5 +1,27 @@
 # BGE-M3 Hybrid Retrieval (One Pass → Dense + Sparse + Multi-Vector)
 
+<!-- doc-run: cypher -->
+<!-- doc-run: setup
+# The schema of Step 2 without its model, and vectors as a model would give them.
+import uni_db
+db = uni_db.Uni.temporary()
+dense_query = [0.1] * 1024
+query_tokens = [[0.1] * 1024, [0.1, -0.1] * 512]
+with db.session().tx() as tx:
+    tx.execute(
+        "CREATE LABEL Doc (content STRING NOT NULL, embedding VECTOR(1024), "
+        "emb SPARSE_VECTOR(250002), tokens LIST<VECTOR(1024)>)"
+    )
+    tx.execute("CREATE FULLTEXT INDEX doc_text FOR (d:Doc) ON EACH [d.content]")
+    tx.execute("CREATE VECTOR INDEX doc_dense FOR (d:Doc) ON d.embedding OPTIONS {type: 'flat'}")
+    tx.execute("CREATE VECTOR INDEX doc_sparse FOR (d:Doc) ON d.emb OPTIONS {type: 'sparse'}")
+    tx.execute(
+        "CREATE (:Doc {content: 'semantic graphs', embedding: $e, tokens: $t, "
+        "emb: {indices: [42], values: [0.5]}})",
+        {"e": dense_query, "t": query_tokens},
+    )
+    tx.commit()
+-->
 [BGE-M3](https://huggingface.co/BAAI/bge-m3) is a single embedding model that emits **three** representations of the same text in one forward pass:
 
 - a **dense** vector (semantic similarity),
@@ -33,7 +55,7 @@ So you declare the *shape* of each column, attach the *same* hybrid alias to eac
 Add a single catalog alias whose task is `EmbedHybrid`, provided by `local/onnx` and backed by `aapot/bge-m3-onnx`:
 
 ```rust
-use uni_db::{ModelAliasSpec, ModelTask, WarmupPolicy};
+use uni_db::{ModelAliasSpec, ModelTask, Uni, WarmupPolicy};
 
 let bge_m3 = ModelAliasSpec {
     alias: "hybrid/bge-m3".to_string(),
@@ -50,7 +72,7 @@ let bge_m3 = ModelAliasSpec {
 };
 
 let db = Uni::temporary()
-    .xervo_catalog(vec![bge_m3])
+    .xervo_catalog(vec![bge_m3.clone()])
     .build()
     .await?;
 ```
@@ -89,6 +111,7 @@ let dense_index = || IndexType::Vector(VectorIndexCfg {
 
 db.schema()
     .label("Doc")
+        // `property` declares a required value, `property_nullable` an optional one
         .property("content", DataType::String)
         // dense column  → Vector       → routed the dense head
         .property_nullable("embedding", DataType::Vector { dimensions: DENSE_DIM })
@@ -99,6 +122,8 @@ db.schema()
             "tokens",
             DataType::List(Box::new(DataType::Vector { dimensions: TOKEN_DIM })),
         )
+        // keyword arm of uni.search → full-text index on the source text
+        .index("content", IndexType::FullText)
         .index("embedding", dense_index())
         .index("emb", IndexType::sparse_with_embedding(VOCAB, hybrid_emb()))
         .index("tokens", dense_index())
@@ -119,7 +144,9 @@ Insert documents with just the `content` text. On insert (or at flush), Uni runs
 
 ```cypher
 CREATE (:Doc {content: 'graph databases for semantic retrieval'})
+
 CREATE (:Doc {content: 'late interaction reranking with ColBERT'})
+
 CREATE (:Doc {content: 'learned sparse retrieval with SPLADE'})
 ```
 
@@ -128,6 +155,7 @@ For at-scale ingest, defer embedding to flush time (materialized in batches via 
 ```rust
 use uni_db::UniConfig;
 
+// The same alias and schema as above; only the configuration differs
 let cfg = UniConfig { defer_embeddings: true, ..UniConfig::default() };
 let db = Uni::temporary().config(cfg).xervo_catalog(vec![bge_m3]).build().await?;
 // ... CREATE many docs, then:
@@ -138,8 +166,9 @@ db.flush().await?;
 
 ## Step 4: 3-Way Hybrid Search with `uni.search`
 
-`uni.search` fuses **dense + full-text + sparse** in one call. The sparse arm is **opt-in**: it activates only when you provide *both* a `sparse:` key in the `properties` map *and* an `options.sparse_query`. Supplying just one of the two is a silent no-op.
+`uni.search` fuses **dense + full-text + sparse** in one call. The sparse arm is **opt-in**: it runs when you provide *both* a `sparse:` key in the `properties` map *and* an `options.sparse_query`. Giving only one of the two is refused with an `InvalidArgument` error (Python `UniInvalidArgumentError`).
 
+<!-- doc-run: skip reason="needs an embedding model" -->
 ```cypher
 CALL uni.search(
     'Doc',
@@ -178,23 +207,26 @@ ORDER BY score DESC
 | `distance` | Raw dense distance |
 
 !!! warning "Sparse is opt-in — both pieces required"
-    `sparse: 'emb'` in the map **and** `options.sparse_query` must both be present. Either alone silently disables the sparse arm. ANN-tuning knobs (`nprobes`/`refine_factor`/`ef_search`) are **not** plumbed through `uni.search`.
+    `sparse: 'emb'` in the map **and** `options.sparse_query` must both be present; either alone is an error.
+
+The dense arm takes the ANN tuning options `nprobes`, `refine_factor` and `ef_search` (or `ef`) in the same options map.
 
 ---
 
 ## Step 5: Add MaxSim Re-Ranking (ColBERT Late Interaction)
 
-The multi-vector `tokens` column lets you finish with an exact MaxSim re-rank over a small over-fetched candidate set. Set `reranker: 'maxsim'`, point `reranker_property` at the multi-vector column, and pass per-token query embeddings via `maxsim_query`:
+The multi-vector `tokens` column lets you finish with an exact MaxSim re-rank over a small over-fetched candidate set. Set `reranker: 'maxsim'`, point `reranker_property` at the multi-vector column, and pass per-token query embeddings via `maxsim_query`. Here the query's dense vector is passed too, instead of being embedded from the text:
 
 ```cypher
 CALL uni.search(
     'Doc',
     {vector: 'embedding', fts: 'content', sparse: 'emb'},
     'semantic retrieval over graphs',
-    null,
+    $dense_query,                  // or null, to embed the text
     10,
     null,
     {
+        method: 'weighted',
         weights: [0.4, 0.2, 0.4],
         sparse_query: {indices: [42, 9001], values: [1.0, 0.5]},
         reranker: 'maxsim',

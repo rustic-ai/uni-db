@@ -1,5 +1,7 @@
 # Uni codebase correctness review
 
+> **State on 2026-12-29:** The findings were fixed in 5.0.0; see `review_fixes_2026_10_26.md`.
+
 Review date: October 26, 2026. The seven findings below describe the original
 failures. Local corrections and validation are recorded in the
 [implementation report](review_fixes_2026_10_26.md).

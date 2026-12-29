@@ -7,7 +7,12 @@ Uni combines a property graph with vectors and JSON documents. You can model ent
 - Labeled vertices and typed, directed edges.
 - Typed properties plus flexible JSON overflow for ad-hoc fields.
 - Vector properties for similarity search — including multi-vector (`List<Vector>`) for ColBERT / late-interaction MaxSim retrieval.
-- Rich complex types: typed `List<T>`, string-keyed `Map<K, V>`, `Bytes`, `Point`, and CRDTs.
+- Sparse vectors for learned-sparse retrieval, see [Sparse Vectors](../guides/sparse-vectors.md).
+- Dates and times (`DATE`, `TIME`, `DATETIME`, with or without a time zone) and `DURATION`, with the usual arithmetic.
+- Time intervals (`BTIC`) for facts that hold for a while, see [Temporal Intervals](../guides/temporal-intervals.md).
+- Rich complex types: typed `List<T>`, string-keyed `Map<K, V>`, `Bytes`, `Point`, and [CRDTs](../concepts/crdt-types.md).
+
+[Schema Design](../guides/schema-design.md) lists every type with its name in Rust, Python and Cypher.
 
 ## Example
 
@@ -56,6 +61,8 @@ Uni combines a property graph with vectors and JSON documents. You can model ent
     tx.execute("CREATE (:Person {name: 'Ada', age: 31, city: 'London'})")
     tx.commit()
     ```
+
+`.property()` and `.vector()` declare a value that every node must have: creating a `Person` without `name` or `age` fails. `.property_nullable()` declares one that may be missing, as `embedding` here. `city` is not declared at all and is stored as given.
 
 ## Use Cases
 

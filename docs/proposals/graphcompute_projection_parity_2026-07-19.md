@@ -1,6 +1,8 @@
 # GraphCompute — guest projection & property parity (2026-07-19)
 
-**Status:** Design proposal — implementation-ready. · **Date:** 2026-07-19 · **Trigger:** GitHub issue #151 (guest GraphCompute algorithm can't scope its projection or use edge-property weights). · **Baseline:** HEAD `564b8bbaa` (v3.0.2). · **Lineage:** follows `docs/proposals/graphcompute_plugin_api_2026-07-10.md` (the guest-authorable kernel ABI) and `docs/proposals/python_plugin_abi_gaps_2026-07-16.md` (issue #150, the single-`parse_grant` anti-drift fix this reuses).
+> **State on 2026-12-29:** Shipped in 3.2.0.
+
+**Date:** 2026-07-19 · **Trigger:** GitHub issue #151 (guest GraphCompute algorithm can't scope its projection or use edge-property weights). · **Baseline:** HEAD `564b8bbaa` (v3.0.2). · **Lineage:** follows `docs/proposals/graphcompute_plugin_api_2026-07-10.md` (the guest-authorable kernel ABI) and `docs/proposals/python_plugin_abi_gaps_2026-07-16.md` (issue #150, the single-`parse_grant` anti-drift fix this reuses).
 
 ---
 

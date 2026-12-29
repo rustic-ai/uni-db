@@ -30,6 +30,7 @@ nav:
       - NLP Extraction: features/nlp-extraction.md
       - Transactions & Consistency: features/transactions-consistency.md
       - Triggers & CDC: features/triggers-cdc.md
+      - Programmability: features/programmability.md
       - Snapshots & Time Travel: features/snapshots-time-travel.md
       - Forks & Branches: features/forks.md
       - Bulk Ingest: features/bulk-ingest.md
@@ -55,6 +56,9 @@ nav:
       - Schema Design: guides/schema-design.md
       - Pydantic OGM: guides/pydantic-ogm.md
       - Performance Tuning: guides/performance-tuning.md
+      - Operations: guides/operations.md
+      - Upgrading: guides/upgrading.md
+      - Security: guides/security.md
       - AI Agent Skill: guides/ai-skill.md
   - Locy:
       - Overview: locy/index.md
@@ -93,6 +97,7 @@ nav:
           - PyO3: plugins/loaders/pyo3.md
       - Authoring: plugins/authoring.md
       - Authoring (Rust): plugins/authoring-rust.md
+      - Catalog Providers: plugins/catalog-providers.md
       - Guest Graph Algorithms: plugins/graph-algorithms.md
       - Trust & Capabilities: plugins/trust-and-capabilities.md
       - Reference: plugins/reference.md
@@ -199,12 +204,23 @@ nav:
       - Python API: reference/python-api.md
       - Python API — Symbols (generated): reference/python-api-symbols.md
       - Pydantic OGM: reference/pydantic-ogm.md
+      - Procedures: reference/procedures.md
+      - Functions: reference/functions.md
+      - Errors: reference/errors.md
       - Configuration: reference/configuration.md
       - Troubleshooting: reference/troubleshooting.md
       - Glossary: reference/glossary.md
+  - Release Notes: release-notes.md
   - API Docs:
       - Rust API (Generated): api/rust/index.md
       - Python API (Generated): api/python/index.md
+
+# Descriptions of notebook data that no page links to. The other READMEs below
+# examples/data are linked from locy/use-cases.md.
+exclude_docs: |
+  examples/data/locy_adverse_drug_reaction/README.md
+  examples/data/locy_drug_drug_interaction/README.md
+  examples/data/locy_predictive_maintenance/README.md
 
 theme:
   icon:

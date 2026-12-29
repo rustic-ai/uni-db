@@ -1,15 +1,23 @@
 # Query Rewriting Framework
 
-Uni includes a powerful query rewriting framework that transforms function calls into equivalent predicate expressions at compile time. This enables full predicate pushdown to storage, index utilization, and eliminates runtime function evaluation overhead.
+Uni includes a powerful query rewriting framework that transforms function calls into equivalent predicate expressions at compile time, so that they run as ordinary comparisons.
 
 ## Overview
 
-The query rewriting framework is a general-purpose transformation system that operates on the Cypher AST before logical planning. It applies registered rewrite rules to function calls, converting them into simpler expressions that the storage layer can optimize.
-
-**Key Insight**: Many functions can be expressed as simple predicate expressions. By rewriting at compile time, we eliminate function evaluation overhead and enable the storage layer (Lance/DataFusion) to filter data directly.
+The query rewriting framework is a general-purpose transformation system that operates on the Cypher AST before logical planning. It applies registered rewrite rules to function calls, converting them into simpler expressions.
 
 ### Example
 
+<!-- doc-run: setup
+import uni_db
+
+db = uni_db.Uni.in_memory()
+session = db.session()
+with session.tx() as tx:
+    tx.execute("CREATE (:Person {name: 'Ann'})-[:EMPLOYED_BY {start: datetime('2020-01-01')}]->(:Company {name: 'Acme'})")
+    tx.commit()
+-->
+<!-- doc-run: cypher -->
 ```cypher
 // Original query with temporal function
 MATCH (p:Person)-[e:EMPLOYED_BY]->(c:Company)
@@ -23,10 +31,14 @@ WHERE e.start <= datetime('2021-06-15')
 RETURN c.name
 ```
 
-The rewritten form enables:
-- **Predicate pushdown** to Lance/DataFusion
-- **Index utilization** on `start` and `end` columns
-- **Native storage filtering** instead of row-by-row evaluation
+The gain is columnar evaluation: the comparisons run over whole Arrow columns, not once per row. What
+can happen beyond that depends on the entity:
+
+- **Node properties.** The comparisons are ordinary predicates on the node, so they can be pushed into
+  the Lance scan, and a scalar index on the property can serve them.
+- **Relationship properties.** The traversal returns every relationship of the pattern, and a filter
+  above it applies the comparisons. They are not pushed to storage, and a relationship property cannot
+  have an index.
 
 ## Architecture
 
@@ -88,7 +100,7 @@ fn plan_with_scope_unresolved(&self, query: Query, vars: Vec<VariableInfo>) -> R
 }
 ```
 
-This ensures rewrites happen **before** logical planning, enabling all downstream optimizations.
+So the planner sees only the comparisons.
 
 ## Built-in Rewrites
 
@@ -246,15 +258,12 @@ let constraints = ArgConstraints {
 constraints.validate(args)?;
 ```
 
-### 3. Graceful Fallback
+### 3. Refusal
 
-When rewriting cannot be applied, the framework falls back to scalar execution:
-
-- Dynamic property names (e.g., parameterized: `$propName`)
-- Complex expressions that can't be analyzed statically
-- Missing context information
-
-The framework automatically handles fallback without manual intervention.
+A property is named by a literal, because the planner decides which properties to load before any row or
+parameter is read. A call the rule does not take, such as `validAt(e, $p, 'end', ts)`, is refused when
+the query is planned, with an error that names the argument. There is no evaluation at run time to fall
+back to.
 
 ### 4. Observability
 
@@ -275,36 +284,6 @@ Enable verbose logging to see rewrite operations:
 ```bash
 RUST_LOG=uni_query_functions::rewrite=debug cargo nextest run
 ```
-
-## Performance Impact
-
-Rewriting provides significant performance benefits:
-
-### Before Rewriting
-
-```cypher
-MATCH (p)-[e:EMPLOYED_BY]->()
-WHERE uni.temporal.validAt(e, 'start', 'end', datetime('2021-06-15'))
-RETURN count(*)
-```
-
-- Function evaluated for **every edge** in the result set
-- No predicate pushdown to storage
-- Full table scan required
-
-### After Rewriting
-
-```cypher
-MATCH (p)-[e:EMPLOYED_BY]->()
-WHERE e.start <= datetime('2021-06-15')
-  AND (e.end IS NULL OR e.end > datetime('2021-06-15'))
-RETURN count(*)
-```
-
-- Predicates pushed down to Lance/DataFusion
-- Storage-level filtering before materialization
-- Can use indexes on `start` and `end` columns
-- Significantly reduced data transfer
 
 ## Testing Strategy
 
@@ -451,7 +430,7 @@ e.start <= ts AND (e.end IS NULL OR e.end > ts)
 
 ### 3. Keep Rewrites Simple
 
-Rewritten expressions should be simple enough for storage layer optimization:
+Rewritten expressions should be simple comparisons, which a scan can take:
 
 ```text
 // Good: Simple comparisons
@@ -468,7 +447,7 @@ Test all edge cases:
 - Null values
 - Boundary conditions
 - Type mismatches
-- Dynamic arguments (should fallback gracefully)
+- Arguments that are not literals (must be refused)
 
 ### 5. Document Transformations
 
@@ -484,46 +463,8 @@ Clearly document what each rule does:
 pub struct ValidAtRule;
 ```
 
-## Future Extensions
-
-The framework is designed to be extensible. Future rewrite rules could include:
-
-### Spatial Rewrites
-
-```rust
-// POINT.WITHINBBOX(p, ll, ur)
-// → p.x >= ll.x AND p.x <= ur.x AND p.y >= ll.y AND p.y <= ur.y
-```
-
-### Datetime Range Rewrites
-
-```rust
-// YEAR(e.created_at) = 2021
-// → e.created_at >= datetime('2021-01-01')
-//   AND e.created_at < datetime('2022-01-01')
-```
-
-### Property Pattern Rewrites
-
-```rust
-// hasProperty(e, 'x')
-// → e.x IS NOT NULL
-```
-
 ## References
 
 - Source code: `crates/uni-query-functions/src/rewrite/`
 - Developer guide: `crates/uni-query-functions/src/rewrite/rules/README.md`
 - Temporal rules: `crates/uni-query-functions/src/rewrite/rules/temporal.rs`
-
-## Summary
-
-The query rewriting framework is a powerful optimization tool that:
-
-- ✅ Transforms function calls into predicate expressions at compile time
-- ✅ Enables full predicate pushdown to storage layer
-- ✅ Provides extensible plugin architecture for new rules
-- ✅ Preserves semantic correctness with graceful fallback
-- ✅ Includes comprehensive temporal function rewrites
-
-The framework significantly improves query performance while maintaining a clean separation from the core query engine.

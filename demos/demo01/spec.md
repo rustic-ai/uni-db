@@ -1,4 +1,13 @@
-# Demo #2: Semantic + Structural Search in One Query
+# Demo 01: early design
+
+> **This is a design document from before the product had its present interface, not a
+> guide.** Several commands, procedures and Python calls below do not exist
+> (`uni info`, `uni demo`, `CALL vector.knn`, `uni.vector.knn`, `import uni`,
+> `graph.stats()`), the figures are estimates, and `[:CITES*]` means one or more hops,
+> not zero or more. To run the demo, follow [DEMO_WALKTHROUGH.md](DEMO_WALKTHROUGH.md);
+> for the syntax, see the [documentation](../../website/docs/index.md).
+
+## Original title: Semantic + Structural Search in One Query
 
 ## Executive Summary
 
@@ -598,7 +607,7 @@ node._doc.metadata.review.scores[0]
 // 1 to 3 hops
 (a)-[:CITES*1..3]->(b)
 
-// 0 or more hops (includes self)
+// 1 or more hops
 (a)-[:CITES*]->(b)
 
 // Collect path information

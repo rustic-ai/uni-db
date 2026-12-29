@@ -294,10 +294,10 @@ impl Transaction {
                 builder = builder.param(&k, val);
             }
             py.detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(builder.run()))
-                .map_err(crate::exceptions::uni_error_to_pyerr)?
+                .map_err(crate::exceptions::locy_error_to_pyerr)?
         } else {
             py.detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(tx.locy(program)))
-                .map_err(crate::exceptions::uni_error_to_pyerr)?
+                .map_err(crate::exceptions::locy_error_to_pyerr)?
         };
         convert::locy_result_to_py_class(py, result)
     }
@@ -350,7 +350,7 @@ impl Transaction {
         let tx = self.active()?;
         let prepared = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(tx.prepare_locy(program)))
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
         Ok(PyPreparedLocy {
             inner: std::sync::Arc::new(prepared),
         })

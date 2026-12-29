@@ -5,12 +5,31 @@ Some queries return different results than before, and some statements that did 
 
 ## Before you upgrade
 
+- **From 6.x or older**, do the [7.0.0 checklist](RELEASE_NOTES_7.0.0.md#upgrading-what-to-check-first) first
+  (back up, `uni fork check`, apply your schema once), then go straight to 7.0.2. After the first writable open,
+  6.0.0 and older cannot open the store.
+- **A scheduled `uni.system.ttl_sweep` starts to delete.** Every run failed so far. It deletes the nodes whose
+  `__ttl`, in milliseconds since 1970, has passed. Look for it with `CALL uni.periodic.list()` and cancel it if you
+  do not want that.
+- **Some statements that ran are syntax errors or type errors now.** Rewrite them first:
+
+  | Before | Now |
+  |---|---|
+  | `MATCH (a) RETURN a.x MATCH (b) RETURN b.x` answered the last `RETURN` only | two statements, or `WITH` in place of the first `RETURN` |
+  | `UNWIND [1] AS x MATCH (n)` returned nothing | end with `RETURN`, a writing clause or `CALL` |
+  | `CALL uni.schema.labels() RETURN 1` | `CALL uni.schema.labels() YIELD label RETURN 1` |
+  | `CREATE (:P {born: 2020})` with `born` a `DATE` stored 1975-07-14 | `date({year: 2020})` |
+
+  Stored text is held to the same rules. A procedure fails when it is called and a trigger when it fires (see the
+  log). **A store with a Locy rule that has a clause after `RETURN` inside `EXISTS {}`, `COUNT {}` or `COLLECT {}`
+  does not open**: correct the rule with the release before, or open with `skip_invalid_locy_rules(true)` and
+  register it again.
 - **The first writable open mends the store**, before it serves, and logs one line per repair. It takes longer
   than later opens: 0.4 s instead of 0.1 s for 200,000 nodes with 20,000 stale rows and a fork, in a local run. A
   read-only open mends nothing. See [Data written by earlier
   releases](#data-written-by-earlier-releases) for what it cannot mend.
 - If an older release writes to the store afterwards, the next open with 7.0.2 does the work again.
-- **Scores to compute again:** those stored from `uni.algo.pagerank`, `closeness`, the modularity of `louvain`,
+- **Scores to compute again:** those stored from `uni.algo.pagerank`, `closeness`, `louvain`,
   and, on graphs with parallel relationships or self-loops, `nodeSimilarity`, `triangleCount`, `kCore`,
   `maximalCliques` and `bridges`.
 - **Statements that skipped a write are errors now.** They reported success and wrote nothing.
@@ -24,6 +43,23 @@ Some queries return different results than before, and some statements that did 
   and so did a compaction of the label without the ending.
 - **A commit after a crash no longer makes the store unopenable.** The half-written last segment of the log is
   set aside at the next writable open, on forks too.
+- **A label or relationship type that was dropped can be declared again**, as a new one. It failed with "already
+  exists", or, with `IF NOT EXISTS` and the schema builder, reported success and did nothing. It is refused while a
+  fork exists that still has the old columns, and where rows written since the drop would lose a value.
+- **A named snapshot can be read after a label, a type or a property was declared later.** It found no nodes of such a
+  label, and failed on such a property.
+- **A fork reads its own values of a property that primary declared later.** They were null once the fork was opened
+  again.
+- **A fork opens after primary declares a label with a type that a value the fork wrote does not fit.** It could not
+  be opened again.
+- The value of a deleted node, or one replaced since, no longer refuses the declaration of a property.
+- **A relationship type declared over existing relationships no longer doubles them.** A match without a type
+  returned each of them twice, also after the store was opened again.
+- **A transaction that is open while a label or a relationship type is declared keeps what it saw and wrote.** It
+  lost the nodes and relationships that others had changed since it began, and its own relationships for good.
+- **An index that cannot be built is an error of the statement that asked for it**, full-text and scalar too.
+  `uni.schema.dropIndex` removes the stored index, not only its entry in the catalog. `load_schema` builds the
+  indexes it adds.
 - **A write on a fork no longer takes entries out of primary's inverted and sparse indexes.** Searches on
   primary missed nodes that a fork had changed. These searches on a fork now scan the fork's nodes, and leave out
   the IDF factor.
@@ -35,6 +71,9 @@ Some queries return different results than before, and some statements that did 
 - A stored function or trigger that no longer parses is listed as inactive, and the open goes on.
 - `list_snapshots()` leaves out a damaged manifest, with a warning.
 - A fork's queue of index rebuilds is its own; it was written over primary's.
+- **Promoting a fork with `upsert` keeps the new relationships of the nodes it updates.** They were counted in
+  `edges_skipped_no_endpoint` and left out. An inherited relationship of an edited node is not doubled, and a
+  repeated promote without `upsert` does not copy a node again.
 - An index name that starts with `__lance` is refused; such an index made every flush of its label fail. A
   refused index name no longer builds or replaces an index first.
 - Nodes that an old release loaded in bulk are registered for fork promote even if the open had something else to
@@ -84,10 +123,27 @@ Some queries return different results than before, and some statements that did 
   conditions built every pair of nodes first, so its time and memory grew with the product of the labels (#384).
 - `labels()` and `type()` take an element that a `WITH` took out of a list, a map or a path, as in
   `WITH relationships(p)[0] AS r RETURN type(r)`. They were refused with `InvalidArgumentType`.
+- **Properties named like a part of a date** (`year`, `day`, `hours`) are read from nodes, relationships and maps.
+  `CREATE (p {year: 1}) RETURN p.year` failed.
+- A statement reads what it has just written: label checks, subqueries, and the first relationship of a new type.
+- `shortestPath` and `allShortestPaths` take an end without a label or a name. They hold every end to the labels in
+  the pattern: `(b:A|B)` asked for all of them, and the labels of a bound end were ignored.
+- **`$session.<key>` can be read in every statement of a session**, in transactions, prepared statements and Locy
+  programs too. A parameter `session` of the caller that is no map is refused beside session parameters.
+- A comment in a query is no part of a column name, a function named in one pair of backticks is found, and an
+  unknown snapshot id is `SnapshotNotFound`.
 - `(a)-[*0..1]->(b)` in a store without relationship types binds `b`, and checks its label.
 - A pattern comprehension can name its path where none of its nodes is bound outside.
 - A later clause of a `FOREACH` body can read what a `CREATE` or `MERGE` before it made.
 - `*4294967296` in a pattern is a syntax error; the number wrapped.
+- **A long chain of `AND` or `OR` after a `WITH` is planned quickly.** 1,000 terms took more than ten seconds.
+- **A Python program that ends right after an async call no longer crashes.** It could end with a segmentation fault,
+  after its work was done.
+- A very deep statement no longer ends the process when it is prepared, compiled or registered as a Locy rule, or is
+  the body of a stored procedure.
+- **A node or relationship keeps its properties under another name.** After `WITH coalesce(a, b) AS n`,
+  `CASE .. THEN n END AS n` or `COUNT { WITH a AS n .. }`, a property that is not declared, or that nothing else in
+  the query read, was null.
 
 ## Fixed: Locy
 
@@ -102,6 +158,19 @@ Some queries return different results than before, and some statements that did 
 - **A subquery, a list comprehension and `reduce()` in a rule read the plain values that `IS .. TO v` and `ALONG`
   bind.** The rule failed with `UndefinedVariable`.
 - `EXPLAIN RULE` returns the error of a yielded expression that fails.
+- **`BEST BY`, `ALONG` and `FOLD` no longer take another column of the same name.** These gave wrong rows without an
+  error:
+  - a rule of several clauses, or a recursive one, with `BEST BY e.c` that yields another value as `c`;
+  - a name of `ALONG` or `FOLD` that is also a column of the rule or a property in its `KEY`;
+  - a recursive `COUNT` with `BEST BY`;
+  - a rule read by another whose `YIELD` has the outputs of its `FOLD` in another order.
+- `BEST BY` takes any expression, yielded or not. A rule with a `FOLD` has the columns it yields, in that order.
+- **`semiring = bdd_exact` computes exact probabilities** without `exact_probability`. It gave 0.5 for a proof whose
+  probability is 0.75.
+- `WHERE` after `FOLD`, `REQUIRE` and `YIELD` read the properties of a node `KEY`.
+- A probabilistic fact without `FOLD` that is derived several times is reported, by default too.
+- `returned_rules` also holds for rules derived on the first read of `derived`.
+- `EXPLAIN RULE` shows the folded value and the right clause.
 
 ## Fixed: algorithms, search, jobs and plugins
 
@@ -110,6 +179,13 @@ Some queries return different results than before, and some statements that did 
   modularity of `louvain` depended on how the graph was projected.
 - **`uni.algo.pagerank` gives the scores of `uni.algo.pageRank`.** It lost the rank of nodes without outgoing
   relationships.
+- **`uni.algo.louvain` runs the whole algorithm**, not its first step only: fewer and larger communities. A path of
+  200 nodes gave 100 communities. **Stored community ids change.**
+- `uni.algo.diameter` returns `path`, a list of node ids. It was null.
+- **A full-text index over several properties is built.** It stayed `STALE` and no search used it. An existing one is
+  built at the next flush of its label, or by a rebuild.
+- A search no longer fails where another label declares a property of the same name with another type.
+- `similar_to` takes two literal vectors.
 - `uni.algo.sssp` finds nodes more than 10,000 hops away. `bidirectionalDijkstra` and `reachability` answer on a
   graph without relationships. `elementaryCircuits` finds the circuits and self-loops it missed.
 - **An answer that a bound cut says so** in `result.warnings`, with the name of the option: `allSimplePaths`,
@@ -121,6 +197,13 @@ Some queries return different results than before, and some statements that did 
   - `OPTIONAL MATCH`, `<-[]-`, `-[]-`, an end that is bound already, and "no relationship twice" hold.
   - Its ends are whole nodes with labels and properties, in a path and a pattern comprehension too.
   - A row whose `src_id` or `dst_id` is null or negative is an error. A null was read as the node with the id 0.
+- **`(n:A|B)` and `WHERE n:A OR n:B` return the nodes of a label that a plugin serves**; they left them out. A pattern
+  without a label reads stored nodes only, and a test for a plugin's label on it gives a warning.
+- `OPTIONAL MATCH` on a plugin's label answers `labels(n)` and the whole node, and a join on ids a plugin gives
+  compares all 64 bits of them.
+- Conditions on names that a plugin serves no longer change ids or join wrong nodes. The engine evaluates every
+  filter itself; a `CatalogTable` is not handed filters or a limit.
+- `CALL uni.bitwise.*` answers as the functions do: null for null, and shifts outside 0 to 63 are refused.
 - **Built-in jobs run.** `uni.system.ttl_sweep` and others with a dot in the local name were scheduled and never ran.
 - **`dropDeclared` drops what was declared**, whatever dots the name has. It reported success and left it callable.
 - A declared procedure whose name has upper-case letters can be called in that spelling.
@@ -138,15 +221,41 @@ Some queries return different results than before, and some statements that did 
 - **Threads may share a session, a transaction, a cursor and a commit stream.** Some calls panicked, and a second
   reader was told the cursor had ended. `Session.cancel()` works while another thread runs a statement.
 - A deep copy of a stored entity works.
+- OGM: relationship properties given as a dict are validated by the model and get its defaults.
+- `LocyConfig.allow_partial` can be read, and an unset `timeout_secs` is `None`.
 - A `commit()` or `rollback()` of an async transaction from a callback of its own statement raises `RuntimeError`.
 
 ## Changed
 
 - `SET`, `REMOVE` and `DELETE` of a variable that no clause binds, `SET n.a.b = 1`, and `CREATE (a)-[:R $p]->(b)`
   with a `$p` that is no map are errors.
+- **A query ends with `RETURN`, a writing clause or `CALL`, and nothing follows `RETURN`**; a `CALL` of a procedure
+  with results needs `YIELD` inside a longer query. In a Locy program each complete Cypher statement is a command
+  with a result of its own.
+- **`DATE` properties refuse a number**, in a list too. It was stored as days since 1970. Rows that hold such a date
+  are still read. A `TIMESTAMP` property takes an integer as nanoseconds since 1970, as before.
+- These are refused and were accepted:
+  - `YIELD` of a score that a search does not compute, and `n._uid`; both were null;
+  - an index on a property that is not declared or that it cannot index, and a second vector index on a property.
+    Stores that have one still open;
+  - two indexes that would be stored under one name, the index names `_vid_idx`, `_uid_idx` and `ext_id_idx`, and
+    `indexes` in the options of `uni.schema.createEdgeType`, which ignored it;
+  - a `maxsim` rerank on a property that is no multi-vector; it scored 0.0;
+  - `ALTER LABEL`, `ALTER EDGE TYPE`, `uni.schema.dropLabel`, `dropEdgeType` and `dropConstraint` of a name that does
+    not exist.
+- `uni.temporal.validAt` and its relatives say that a property name must be a literal text.
+- `uni.periodic.list()` has a fourth column, `last_error`.
+- Declaring a label or type that exists, dropping an index that does not, and `compact` of an unknown name raise
+  `LabelAlreadyExists`, `EdgeTypeAlreadyExists`, `IndexNotFound`, `LabelNotFound` and `EdgeTypeNotFound`.
+- `SHOW CONFIG` lists the options in effect; it returned nothing. `SHOW STATISTICS` answers before the first flush,
+  and has a column `live`.
+- `uni plugin install` says that it only checks that a plugin loads. The history of the prompt is kept in the state
+  directory of the user, not in the current one.
 - **`DERIVE` refuses a rule it cannot honor, and writes nothing**: a `DERIVE` clause with `FOLD`, `REQUIRE`, a
   `WHERE` after `FOLD` or `BEST BY`; clauses of different `PRIORITY`; an endpoint the body does not bind. Such rules
   still register. Write the `FOLD` in a rule with `YIELD KEY` and derive from it.
+- In Locy, a `PRIORITY` in a recursive rule, and clauses that compute different values after a `FOLD`, are compile
+  errors. The first failed with an internal error, the second used one clause's expression for all.
 - A quantified group refuses an undeclared relationship type beside a declared one. It and a variable-length
   relationship refuse a type that a plugin serves, and so do `shortestPath` and `allShortestPaths`; they answered
   without its rows.
@@ -163,6 +272,9 @@ Some queries return different results than before, and some statements that did 
   another, returned as a path, was four times faster. Other queries measured were within 7% of 7.0.1.
 - OGM: adding a stored entity, or updating a node deleted elsewhere, raises `SessionError`. What `after_load` sets is
   no longer written back. `after_*` hooks see `is_dirty == False`. `refresh()` and `rollback()` run the load hooks.
+- OGM: `session.get(Model, uid=...)` raises `QueryError`; it never found anything.
+- Python: Locy errors raise `UniLocyCompileError` or `UniLocyRuntimeError`; both extend `UniQueryError`. A plugin with a
+  write procedure and without `ProcedureWrites` raises `UniInvalidArgumentError`.
 - Python: the sync builders of an ended transaction raise `UniTransactionAlreadyCompletedError`, as the async ones
   do. It was `RuntimeError`, which that class does not extend.
 
@@ -170,6 +282,8 @@ Some queries return different results than before, and some statements that did 
 
 - `elementaryCircuits` takes `minLength` (1) and `maxLength` (10), and `allSimplePaths` takes `limit` (1000). The
   bounds are those of earlier releases.
+- Documentation: pages for upgrading, operations, security, plugin catalogs, and every procedure, function and error.
+  Its examples are run by the tests.
 - `LocyResult::notices()`, in Python `LocyResult.notices`: texts beside the coded warnings, such as a cut `ABDUCE`.
 
 ## Deprecated, removed in 8.0.0

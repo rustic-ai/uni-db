@@ -1,5 +1,9 @@
 # Uni-DB Public API Revision Plan
 
+**Status:** closed, kept as a record. Most phases were carried out before 1.0; phase 1 (awaiting `Uni::open(..)` without `build()`) and 6B (deprecating `done()`) were not. The API as it is today is described in
+[docs/complete_rust_api.md](docs/complete_rust_api.md) and the
+[Rust API reference](website/docs/reference/rust-api.md).
+
 ## Context
 
 The `uni-db` Rust crate is the sole public facade over 5 internal crates. An API review against industry standards (rusqlite, server graph-database drivers, DuckDB, SurrealDB) identified 14 issues across ergonomics, naming consistency, encapsulation, and missing features. Since all consumers are in-workspace (158 Rust test files, 46 Python test files, no external crates), breaking changes are acceptable — but should be incremental and independently shippable.

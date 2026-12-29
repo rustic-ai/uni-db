@@ -52,7 +52,14 @@ pub struct LocyRulePlan {
     /// substituted exactly as for [`Self::having`].
     pub require: Vec<Expr>,
     pub having: Vec<Expr>,
-    /// BEST BY criteria for post-fixpoint selection (expr, ascending).
+    /// What decides which row of a KEY is kept: the columns that hold the
+    /// `BEST BY` criteria, each an [`Expr::Variable`], and whether they ascend.
+    ///
+    /// A column of the facts, never the criterion as written: that one may
+    /// name a value the rule yields under another name, or not at all (see
+    /// [`DERIV_RANK_COL_PREFIX`]). In a rule with a FOLD, whose facts have one
+    /// row per KEY, it is the fold's input where the fixpoint may drop rows
+    /// early, and empty otherwise.
     pub best_by_criteria: Vec<(Expr, bool)>,
     /// Post-fold YIELD projection specs `(output_name, expr)`.
     ///
@@ -63,6 +70,9 @@ pub struct LocyRulePlan {
     /// output. Empty for the common case (FoldExec output already matches the
     /// yield schema).
     pub yield_projection: Vec<(String, Expr)>,
+    /// The KEY columns that hold nodes, when an expression after the FOLD
+    /// (`require`, `having`, `yield_projection`) may read their properties.
+    pub node_keys: Vec<String>,
     /// Hidden derivation-discriminator columns `(name, type)`, in the order the
     /// planner projects them onto every clause (issue #159).
     ///
@@ -157,7 +167,8 @@ pub struct LocyIsRef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupportRef {
     /// The hidden body column (`__lin_sup_{clause}_{occurrence}`) holding the
-    /// hash of the referenced fact's KEY columns.
+    /// hash of the referenced fact's KEY columns, or, for a rule without a
+    /// FOLD, whose facts can share a KEY, of every column but the PROB one.
     pub key_column: String,
     /// The hidden body column holding the referenced fact's PROB value, when
     /// the referenced rule has one. Without it, the referenced fact is
@@ -282,7 +293,7 @@ pub const LIN_NOT_COL_PREFIX: &str = "__lin_not_";
 /// [`DERIV_EVENT_COL`]'s transient counterpart (see [`LIN_COL_PREFIX`]).
 pub const LIN_EVENT_COL: &str = "__lin_event";
 
-/// Prefix of the transient column holding the KEY hash of a fact a positive
+/// Prefix of the transient column holding the hash that names a fact a positive
 /// reference read, for provenance only (see [`SupportRef`]).
 pub const LIN_SUP_COL_PREFIX: &str = "__lin_sup_";
 
@@ -362,6 +373,15 @@ pub const ISNOT_VID_COL_PREFIX: &str = "__isnot_vid_";
 /// one test's 1350-fact closure into 58 050 and does not terminate on cyclic
 /// fixtures.
 pub const FOLD_DISCRIMINATOR_COL_PREFIX: &str = "__deriv_";
+
+/// Prefix of the hidden columns that hold a `BEST BY` criterion no YIELD
+/// column holds, `__deriv_rank_{i}` for the `i`-th.
+///
+/// A rule ranks the rows of all its clauses, so every clause projects them, as
+/// encoded Cypher values: the clauses may compute different types. They are
+/// dropped with the other `__deriv_*` columns before a fact is stored, but
+/// unlike those they hold values and say nothing of how a row was derived.
+pub const DERIV_RANK_COL_PREFIX: &str = "__deriv_rank_";
 
 /// A column in a rule's yield schema.
 #[derive(Debug, Clone)]

@@ -4,7 +4,8 @@
 //! A Locy rule's facts are rows, its `QUERY` filter is three-valued, and a sum
 //! of nothing is 0.
 //!
-//! * A derived fact is a row (reference §6.2): two derivations of the same row
+//! * A derived fact is a row ("Which Rows Are One Fact" in
+//!   `website/docs/locy/rule-semantics.md`): two derivations of the same row
 //!   are one fact. The recursive fixpoint deduplicated through its delta
 //!   computation; a non-recursive rule, evaluated in one pass, did not, so three
 //!   parallel edges derived `(a, b)` three times.

@@ -22,7 +22,7 @@ use arrow_schema::SchemaRef;
 use datafusion::common::Result as DFResult;
 use uni_common::Value;
 use uni_common::core::id::Vid;
-use uni_common::core::schema::DistanceMetric;
+use uni_common::core::schema::{DataType, DistanceMetric};
 use uni_common::options::{OptionError, OptionErrorKind, OptionMap};
 
 use crate::query::df_graph::common::{arrow_err, calculate_score, exec_err};
@@ -207,6 +207,28 @@ fn is_multivector_property(
     )
 }
 
+/// Whether a property declared as `declared` can hold a list of token vectors:
+/// a multi-vector, a list of lists of numbers, or a type that holds any value.
+fn can_hold_token_vectors(declared: &DataType) -> bool {
+    let is_vector = |item: &DataType| match item {
+        DataType::Vector { .. } | DataType::CypherValue => true,
+        DataType::List(number) => matches!(
+            **number,
+            DataType::Int32
+                | DataType::Int64
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::CypherValue
+        ),
+        _ => false,
+    };
+    match declared {
+        DataType::CypherValue => true,
+        DataType::List(item) => is_vector(item),
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Reranker configuration + per-call reranker context
 // ---------------------------------------------------------------------------
@@ -313,6 +335,39 @@ fn check_rerank_inputs(context: &str, rcfg: &RerankerConfig, has_query_text: boo
         )));
     }
     Ok(())
+}
+
+/// Refuses a MaxSim rerank of a property that can never hold token vectors.
+///
+/// Such a one is undeclared (a list of lists is refused there) or declared with
+/// another type ([`can_hold_token_vectors`]). It has no token vectors, so every row scored 0 and a misspelled name
+/// gave the rows in no useful order.
+fn check_maxsim_property(
+    host: &QueryProcedureHost,
+    context: &str,
+    label: &str,
+    rcfg: &RerankerConfig,
+) -> DFResult<()> {
+    if rcfg.alias != MAXSIM_RERANKER {
+        return Ok(());
+    }
+    let schema = host.storage().schema_manager().schema();
+    let declared = schema.label_properties(label);
+    let is = match declared.and_then(|properties| properties.get(&rcfg.property)) {
+        Some(meta) if can_hold_token_vectors(&meta.r#type) => return Ok(()),
+        Some(meta) => format!("is {}", meta.r#type.repr_name()),
+        None => "is not declared".to_owned(),
+    };
+    Err(option_err(OptionError::new(
+        context,
+        Some("reranker_property"),
+        OptionErrorKind::Invalid,
+        format!(
+            "'reranker_property' must name a multi-vector (LIST<VECTOR(N)>) property for \
+             reranker 'maxsim', and {label}.{} {is}",
+            rcfg.property
+        ),
+    )))
 }
 
 fn sigmoid(x: f32) -> f32 {
@@ -874,6 +929,7 @@ pub(crate) async fn run_sparse_query(
     // otherwise it's an explicit sparse vector / {indices,values} map.
     let query_text = query_val.as_str().map(String::from);
     if let Some(rcfg) = reranker_config.as_ref() {
+        check_maxsim_property(host, CONTEXT, &label, rcfg)?;
         check_rerank_inputs(CONTEXT, rcfg, query_text.is_some())?;
     }
     let query = match query_text.as_deref() {
@@ -1587,6 +1643,7 @@ pub(crate) async fn run_vector_query(
     let reranker_config = parse_reranker_options(&mut options, k, None).map_err(option_err)?;
     options.finish().map_err(option_err)?;
     if let Some(rcfg) = reranker_config.as_ref() {
+        check_maxsim_property(host, CONTEXT, &label, rcfg)?;
         check_rerank_inputs(CONTEXT, rcfg, query_text.is_some())?;
     }
     // With a reranker, the first stage keeps `reranker_k` candidates for it.
@@ -1783,6 +1840,9 @@ pub(crate) async fn run_fts_query(
         .map_err(option_err)?
         .unwrap_or(1.0);
     options.finish().map_err(option_err)?;
+    if let Some(rcfg) = reranker_config.as_ref() {
+        check_maxsim_property(host, "uni.fts.query", &label, rcfg)?;
+    }
 
     let retrieval_k = reranker_config.as_ref().map_or(k, |rc| rc.k);
     let storage = host.storage();
@@ -2202,6 +2262,9 @@ pub(crate) async fn run_hybrid_search(
         sparse_query,
         reranker: reranker_config,
     } = parse_search_options(args.get(6), &arms, k).map_err(option_err)?;
+    if let Some(rcfg) = reranker_config.as_ref() {
+        check_maxsim_property(host, "uni.search", &label, rcfg)?;
+    }
     let query_text = check_search_query_text(
         query_text,
         &arms,

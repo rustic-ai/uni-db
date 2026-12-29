@@ -1,5 +1,7 @@
 # Open issues plan (2026-10-17)
 
+> **State on 2026-12-29:** Shipped in 5.0.0. "Uncommitted" below describes the day of writing.
+
 Plan for the items left open after #300 (`3c1ce405a`..`0a12624a8`), #301
 (`2c87ba7d1`) and the CDC checkpoint fix (`011d55e49`). All of those are on
 `md/main` (`3f6a7e414`).

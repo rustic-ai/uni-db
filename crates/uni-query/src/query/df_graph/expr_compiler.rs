@@ -27,7 +27,7 @@ use arrow_array::builder::BooleanBuilder;
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use datafusion::execution::context::SessionState;
-use datafusion::physical_expr::expressions::{Literal, binary};
+use datafusion::physical_expr::expressions::{BinaryExpr, Literal, binary};
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_planner::PhysicalPlanner;
 use datafusion::prelude::SessionContext;
@@ -871,6 +871,14 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         // dispatches to Cypher comparison UDFs.
         let left_phy = self.compile(left, input_schema)?;
         let right_phy = self.compile(right, input_schema)?;
+        // `AND` and `OR` over conditions take them as they are. Compiled again as
+        // a whole, a chain of 1,000 terms was compiled 1,000 times over.
+        if let Some(op) = logical_operator(op)
+            && is_condition(&left_phy, input_schema)
+            && is_condition(&right_phy, input_schema)
+        {
+            return Ok(Arc::new(BinaryExpr::new(left_phy, op, right_phy)));
+        }
         let left_dt = left_phy.data_type(input_schema).ok();
         let right_dt = right_phy.data_type(input_schema).ok();
         let has_cv =
@@ -900,8 +908,8 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
     ///
     /// Entity structs (`node_struct_fields` / `edge_struct_fields`) expose only
     /// their internal fields — `_vid`/`_eid`, `_labels`/`_type_name`, endpoints —
-    /// as real struct fields; user properties live inside the `properties`
-    /// CypherValue blob. A name that is not a struct field is therefore looked up
+    /// and the properties the plan asked for as real struct fields; the others
+    /// live inside the `_all_props` or `properties` CypherValue blob. A name that is not a struct field is therefore looked up
     /// in that blob before falling back to Cypher's missing-key null, so
     /// `[e IN r | e.tag]` over a native `List<Struct(edge)>` agrees with
     /// `[e IN relationships(p) | e.tag]` over the CypherValue-encoded list.
@@ -921,7 +929,10 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             datafusion::physical_expr::expressions::Column::new(var_name, col_idx),
         );
 
-        if let Some(field_idx) = struct_fields.iter().position(|f| f.name() == field_name) {
+        let container = super::common::property_container(struct_fields);
+        if let Some(field_idx) = struct_fields.iter().position(|f| f.name() == field_name)
+            && container != Some(field_idx)
+        {
             let output_type = struct_fields[field_idx].data_type().clone();
             return Ok(Some(Arc::new(StructFieldAccessExpr::new(
                 col_expr,
@@ -930,10 +941,10 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             ))));
         }
 
-        if let Some(expr) =
-            self.try_compile_struct_property(&col_expr, struct_fields, field_name)?
-        {
-            return Ok(Some(expr));
+        if let Some(container) = container {
+            return self
+                .compile_struct_property(&col_expr, container, field_name)
+                .map(Some);
         }
 
         // Cypher semantics: accessing a missing key returns null. Type it as
@@ -947,28 +958,20 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         )))
     }
 
-    /// Look a name up inside an entity struct's `properties` CypherValue blob.
+    /// Look a name up inside the property container of an entity struct, the
+    /// field at `container` (see [`super::common::property_container`]).
     ///
-    /// Returns `None` when the struct has no such blob (an ordinary struct, where
-    /// a missing field really is a missing key). Failing to plan the lookup is
-    /// an error: it used to read as "no blob", so the property compiled to a
-    /// NULL literal.
-    fn try_compile_struct_property(
+    /// Failing to plan the lookup is an error: it used to read as "no
+    /// container", so the property compiled to a NULL literal.
+    fn compile_struct_property(
         &self,
         col_expr: &Arc<dyn PhysicalExpr>,
-        struct_fields: &arrow_schema::Fields,
+        container: usize,
         field_name: &str,
-    ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
-        let Some(props_idx) = struct_fields
-            .iter()
-            .position(|f| f.name() == "properties" && *f.data_type() == DataType::LargeBinary)
-        else {
-            return Ok(None);
-        };
-
+    ) -> Result<Arc<dyn PhysicalExpr>> {
         let props_expr: Arc<dyn PhysicalExpr> = Arc::new(StructFieldAccessExpr::new(
             col_expr.clone(),
-            props_idx,
+            container,
             DataType::LargeBinary,
         ));
         let key_expr: Arc<dyn PhysicalExpr> =
@@ -983,7 +986,6 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             DataType::LargeBinary,
             DataType::Utf8,
         )?
-        .map(Some)
         .ok_or_else(|| anyhow!("UDF `index` is not registered"))
     }
 
@@ -1484,6 +1486,9 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         expr: &Expr,
         input_schema: &Schema,
     ) -> Result<Arc<dyn PhysicalExpr>> {
+        #[cfg(test)]
+        logical_chain_tests::record_standard(expr);
+
         // Pre-resolve Property(Variable(v), p) → Variable("v.p") when the flat
         // column "v.p" exists in the input schema.  This prevents DataFusion's
         // standard path from compiling it as ArrayIndex(column(v), "p"), which
@@ -1511,11 +1516,17 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
     /// Whether `var` is one column holding a whole node or edge value — an
     /// `UNWIND` element, say — rather than a scanned entity, whose identity
     /// and labels live in flat `{var}._vid` / `{var}._labels` columns.
+    ///
+    /// So is an entity `CREATE` or `MERGE` bound. It has such columns, but its
+    /// labels or type are an encoded value there, which `array_has` and a
+    /// comparison with text do not read.
     fn is_whole_entity_column(var: &str, schema: &Schema) -> bool {
+        let column = |name: &str| schema.field_with_name(&format!("{var}.{name}")).ok();
         schema.index_of(var).is_ok()
-            && ["_labels", "_type", "_vid", "_eid"]
-                .iter()
-                .all(|c| schema.index_of(&format!("{var}.{c}")).is_err())
+            && match column("_labels").or_else(|| column("_type")) {
+                Some(field) => field.data_type() == &DataType::LargeBinary,
+                None => column("_vid").is_none() && column("_eid").is_none(),
+            }
     }
 
     /// `_cypher_has_labels(var, 'L1', …)`: a label check that reads the labels
@@ -2877,15 +2888,43 @@ fn is_plan_constant(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `expr` is a list with a number written in it.
+///
+/// Such a list is a vector: a number is neither a source nor a query, so the
+/// list cannot be one of several of them.
+fn is_vector_literal(expr: &Expr) -> bool {
+    let is_number = |item: &Expr| {
+        let item = match item {
+            Expr::UnaryOp {
+                op: UnaryOp::Neg,
+                expr,
+            } => expr.as_ref(),
+            item => item,
+        };
+        matches!(
+            item,
+            Expr::Literal(CypherLiteral::Integer(_) | CypherLiteral::Float(_))
+        )
+    };
+    matches!(expr, Expr::List(items) if items.iter().any(is_number))
+}
+
 /// Normalize similar_to arguments for multi-source scoring.
 ///
 /// If source arg is a `List`, returns the individual items as separate source/query pairs.
-/// Otherwise returns the args as-is (single pair).
+/// Otherwise returns the args as-is (single pair). A list written with numbers
+/// is one vector ([`is_vector_literal`]), on either side.
 fn normalize_similar_to_args<'e>(
     sources: &'e Expr,
     queries: &'e Expr,
 ) -> (Vec<&'e Expr>, Vec<&'e Expr>) {
     match (sources, queries) {
+        // A vector on its own: [1.0, 0.0] against another vector.
+        _ if is_vector_literal(sources) => (vec![sources], vec![queries]),
+        // One query vector for every source: [d.title_vec, d.body_vec] with [1.0, 0.0]
+        (Expr::List(src_items), _) if is_vector_literal(queries) => {
+            (src_items.iter().collect(), vec![queries; src_items.len()])
+        }
         // Multi-source: [d.embedding, d.content] paired with [query_vec, query_text]
         (Expr::List(src_items), Expr::List(qry_items)) if src_items.len() == qry_items.len() => {
             (src_items.iter().collect(), qry_items.iter().collect())
@@ -3030,6 +3069,26 @@ impl PartialEq<dyn PhysicalExpr> for CypherStringMatchExpr {
             false
         }
     }
+}
+
+/// The operator of `AND` or `OR`.
+fn logical_operator(op: &BinaryOp) -> Option<datafusion::logical_expr::Operator> {
+    match op {
+        BinaryOp::And => Some(datafusion::logical_expr::Operator::And),
+        BinaryOp::Or => Some(datafusion::logical_expr::Operator::Or),
+        _ => None,
+    }
+}
+
+/// Whether `expr` is a boolean for every row, or null.
+///
+/// An `AND` or `OR` always is. Asking for its type walks the chain below it.
+fn is_condition(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
+    use datafusion::logical_expr::Operator;
+
+    expr.downcast_ref::<BinaryExpr>()
+        .is_some_and(|b| matches!(b.op(), Operator::And | Operator::Or))
+        || matches!(expr.data_type(schema), Ok(DataType::Boolean))
 }
 
 /// Physical expression for extracting a field from a struct column.
@@ -4488,5 +4547,52 @@ mod flat_column_resolution_tests {
             resolved(&Expr::IsNull(Box::new(other.clone()))),
             Expr::IsNull(Box::new(other))
         );
+    }
+}
+
+#[cfg(test)]
+mod logical_chain_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// How many `AND`s and `OR`s this thread compiled as a whole.
+        static WHOLE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record_standard(expr: &Expr) {
+        if let Expr::BinaryOp { op, .. } = expr
+            && logical_operator(op).is_some()
+        {
+            WHOLE.set(WHOLE.get() + 1);
+        }
+    }
+
+    /// Each level of the chain was compiled again with everything below it: 1,000
+    /// terms took eleven seconds.
+    #[test]
+    fn a_chain_of_conditions_is_compiled_once() -> Result<()> {
+        let state = SessionContext::new().state();
+        let compiler = CypherPhysicalExprCompiler::new(&state, None);
+        let schema = Schema::new(vec![Field::new("n.v", DataType::Int64, true)]);
+        let term = |i: i64| Expr::BinaryOp {
+            left: Box::new(Expr::Property(
+                Box::new(Expr::Variable("n".to_string())),
+                "v".to_string(),
+            )),
+            op: BinaryOp::Eq,
+            right: Box::new(Expr::Literal(CypherLiteral::Integer(i))),
+        };
+        for op in [BinaryOp::Or, BinaryOp::And] {
+            let chain = (1..20).fold(term(0), |left, i| Expr::BinaryOp {
+                left: Box::new(left),
+                op,
+                right: Box::new(term(i)),
+            });
+            let compiled = compiler.compile(&chain, &schema)?;
+            assert_eq!(compiled.data_type(&schema)?, DataType::Boolean);
+        }
+        assert_eq!(WHOLE.get(), 0);
+        Ok(())
     }
 }

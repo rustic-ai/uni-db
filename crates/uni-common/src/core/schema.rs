@@ -37,6 +37,13 @@ pub enum SchemaElementState {
     },
 }
 
+impl SchemaElementState {
+    /// Whether the element was dropped, and only its record is left.
+    fn is_dropped(&self) -> bool {
+        matches!(self, Self::Tombstone { .. })
+    }
+}
+
 use arrow_schema::{DataType as ArrowDataType, Field, Fields, TimeUnit};
 
 /// Returns the canonical struct field definitions for DateTime encoding in Arrow.
@@ -446,11 +453,13 @@ impl DataType {
     /// column admits nulls is a separate question; so is every value of a
     /// `CypherValue` or `Crdt` column, of which the latter has its own check.
     ///
-    /// The widenings are an `Int` into a float, a number of days into a
-    /// `Date` and one of nanoseconds into a `Timestamp`, text into a
-    /// `Timestamp` or `Btic`, and a list of numbers into a vector. A number
-    /// outside the range of the type is refused. So is text for the other
-    /// temporal types: the write path parses it first.
+    /// The widenings are an `Int` into a float, a number of nanoseconds since
+    /// 1970 into a `Timestamp`, text into a `Timestamp` or `Btic`, and a list
+    /// of numbers into a vector. A number outside the range of the type is
+    /// refused, and so is any number for the other temporal types: `2020` for a
+    /// `Date` is meant as a year, and was stored as a number of days
+    /// ([`Self::recorded_form`]). Text for them is refused as well: the write
+    /// path parses it first.
     ///
     /// # Examples
     /// ```
@@ -488,8 +497,9 @@ impl DataType {
             DataType::Float64 => matches!(value, Value::Int(_) | Value::Float(_)),
             DataType::Bool => matches!(value, Value::Bool(_)),
 
-            // Non-struct timestamp column: storage parses strings and accepts ints,
-            // so both are lossless here (unlike the DateTime struct column below).
+            // Non-struct timestamp column: storage parses strings and takes an
+            // int as nanoseconds since 1970, its own storage form, on purpose.
+            // Both are lossless (unlike the DateTime struct column below).
             DataType::Timestamp => crate::arrow_value::instant_nanos(value).is_some(),
             DataType::DateTime => matches!(
                 value,
@@ -497,10 +507,7 @@ impl DataType {
                     TemporalValue::DateTime { .. } | TemporalValue::LocalDateTime { .. }
                 )
             ),
-            DataType::Date => {
-                matches!(value, Value::Temporal(TemporalValue::Date { .. }))
-                    || matches!(value, Value::Int(days) if i32::try_from(*days).is_ok())
-            }
+            DataType::Date => matches!(value, Value::Temporal(TemporalValue::Date { .. })),
             DataType::Time => matches!(
                 value,
                 Value::Temporal(TemporalValue::Time { .. } | TemporalValue::LocalTime { .. })
@@ -643,8 +650,8 @@ impl DataType {
     /// reads back as.
     ///
     /// [`DataType::accepts`] admits more spellings of a value than a column
-    /// has: an `Int` into a float column or as the days of a `Date`, a number
-    /// a `Float32` rounds, a list of numbers as a vector, a date and time
+    /// has: an `Int` into a float column, a number a `Float32` rounds, a list
+    /// of numbers as a vector, a date and time
     /// whose offset a `Timestamp` has no place for, a point with a null `z`.
     /// Every write path stores the one form, so the content UID, which hashes
     /// a `Vector` and a `List` differently, and what a row reads as do not
@@ -664,9 +671,6 @@ impl DataType {
                 .as_f64()
                 .and_then(narrowed)
                 .map(|f| Value::Float(f.into())),
-            (DataType::Date, Value::Int(days)) => i32::try_from(*days)
-                .ok()
-                .map(|days_since_epoch| Value::Temporal(TemporalValue::Date { days_since_epoch })),
             (DataType::Timestamp, _) => instant_nanos(&value).map(|nanos_since_epoch| {
                 Value::Temporal(TemporalValue::DateTime {
                     nanos_since_epoch,
@@ -714,6 +718,38 @@ impl DataType {
                         .map(|(k, v)| (k, inner.declared_form(v)))
                         .collect(),
                 )
+            }
+            (_, value) => value,
+        }
+    }
+
+    /// Reads a `value` that an earlier release took for a property of this type.
+    ///
+    /// Up to 7.0.1 a `Date`, also in a list, took a number as days since 1970.
+    /// A write of one is refused now ([`DataType::accepts`]), but one that was
+    /// committed must not be lost: what recovers recorded writes (the replay of
+    /// a log, the move of a fork's rows into a label table) calls this first.
+    /// Every other value is returned unchanged.
+    ///
+    /// # Examples
+    /// ```
+    /// use uni_common::core::schema::DataType;
+    /// use uni_common::{TemporalValue, Value};
+    ///
+    /// let date = Value::Temporal(TemporalValue::Date { days_since_epoch: 1 });
+    /// assert_eq!(DataType::Date.recorded_form(Value::Int(1)), date);
+    /// assert!(!DataType::Date.accepts(&Value::Int(1)));
+    /// ```
+    #[must_use]
+    pub fn recorded_form(&self, value: crate::value::Value) -> crate::value::Value {
+        use crate::value::{TemporalValue, Value};
+        match (self, value) {
+            (DataType::Date, Value::Int(days)) => i32::try_from(days)
+                .map_or(Value::Int(days), |days_since_epoch| {
+                    Value::Temporal(TemporalValue::Date { days_since_epoch })
+                }),
+            (DataType::List(inner), Value::List(items)) => {
+                Value::List(items.into_iter().map(|v| inner.recorded_form(v)).collect())
             }
             (_, value) => value,
         }
@@ -1374,6 +1410,48 @@ pub enum ConstraintTarget {
     EdgeType(String),
 }
 
+/// A property as a new declaration of a dropped label or edge type has it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RedeclaredProperty {
+    /// The property's name.
+    pub name: String,
+    /// Its declared type.
+    pub data_type: DataType,
+    /// Whether it is declared without `NOT NULL`.
+    pub nullable: bool,
+}
+
+/// What a dropped label or edge type left in the catalog
+/// ([`Schema::left_by_dropped`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeftByDropped {
+    /// Names of constraints.
+    pub constraints: Vec<String>,
+    /// Names of indexes.
+    pub indexes: Vec<String>,
+    /// Properties, in the order they can be dropped in.
+    pub properties: Vec<String>,
+}
+
+impl LeftByDropped {
+    /// Whether nothing is left.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.constraints.is_empty() && self.indexes.is_empty() && self.properties.is_empty()
+    }
+
+    /// Takes the constraints and the indexes, not the properties, out of
+    /// `schema`.
+    fn take_rules_out_of(&self, schema: &mut Schema) {
+        schema
+            .constraints
+            .retain(|c| !self.constraints.contains(&c.name));
+        schema
+            .indexes
+            .retain(|index| !self.indexes.iter().any(|name| name == index.name()));
+    }
+}
+
 impl ConstraintTarget {
     /// The label or edge-type name the constraint applies to.
     #[must_use]
@@ -1948,6 +2026,99 @@ impl Schema {
         }
     }
 
+    /// Whether the label `name` is declared. One that was dropped is not, though
+    /// the catalog keeps its record, which [`Self::resolve_label`] finds.
+    #[must_use]
+    pub fn declares_label(&self, name: &str) -> bool {
+        self.labels.get(name).is_some_and(|m| !m.state.is_dropped())
+    }
+
+    /// Whether the edge type `name` is declared; see [`Self::declares_label`].
+    #[must_use]
+    pub fn declares_edge_type(&self, name: &str) -> bool {
+        let meta = self.edge_types.get(name);
+        meta.is_some_and(|m| !m.state.is_dropped())
+    }
+
+    /// Whether the properties under `name` are only what a dropped label or edge
+    /// type left: a new declaration of the name says itself which it has.
+    #[must_use]
+    pub fn is_only_dropped(&self, name: &str) -> bool {
+        (self.labels.contains_key(name) || self.edge_types.contains_key(name))
+            && !self.declares_label(name)
+            && !self.declares_edge_type(name)
+    }
+
+    /// What the dropped label or edge type `target` left behind that a new
+    /// declaration of it with `properties` must not find.
+    ///
+    /// Empty if `target` was not dropped. A property is not named if
+    /// `properties` declares it with the type its column has, and the column
+    /// can hold what the declaration allows: the column goes on. The properties
+    /// of a name that is also declared as the other kind belong to that one.
+    #[must_use]
+    pub fn left_by_dropped(
+        &self,
+        target: &ConstraintTarget,
+        properties: &[RedeclaredProperty],
+    ) -> LeftByDropped {
+        let name = target.name();
+        let (recorded, declared) = match target {
+            ConstraintTarget::Label(_) => {
+                (self.labels.contains_key(name), self.declares_label(name))
+            }
+            ConstraintTarget::EdgeType(_) => (
+                self.edge_types.contains_key(name),
+                self.declares_edge_type(name),
+            ),
+        };
+        if !recorded || declared {
+            return LeftByDropped::default();
+        }
+        let whole_name = self.is_only_dropped(name);
+        let of_target = |t: &ConstraintTarget| t == target || (whole_name && t.name() == name);
+        let constraints = self.constraints.iter().filter(|c| of_target(&c.target));
+        let of_label = whole_name || matches!(target, ConstraintTarget::Label(_));
+        let indexes = self
+            .indexes
+            .iter()
+            .filter(|index| of_label && index.label() == name);
+        let mut left: Vec<String> = self
+            .properties
+            .get(name)
+            .filter(|_| whole_name)
+            .into_iter()
+            .flatten()
+            .filter(|(property, meta)| {
+                !properties.iter().any(|new| {
+                    new.name == **property
+                        && new.data_type == meta.r#type
+                        && (meta.nullable || !new.nullable)
+                        && meta.generation_expression.is_none()
+                })
+            })
+            .map(|(property, _)| property.clone())
+            .collect();
+        // Those the engine derives first: they are in the way of their source.
+        left.sort_by_key(|property| (!property.starts_with('_'), property.clone()));
+        LeftByDropped {
+            constraints: constraints.map(|c| c.name.clone()).collect(),
+            indexes: indexes.map(|index| index.name().to_string()).collect(),
+            properties: left,
+        }
+    }
+
+    /// Takes out of the catalog what `target`, dropped and about to be declared
+    /// again, left: its constraints and indexes, and the properties too unless
+    /// the name is declared as the other kind.
+    fn forget_dropped(&mut self, target: &ConstraintTarget) {
+        let left = self.left_by_dropped(target, &[]);
+        left.take_rules_out_of(self);
+        if self.is_only_dropped(target.name()) {
+            self.properties.remove(target.name());
+        }
+    }
+
     /// Bumps `schema_version` to invalidate cached query plans.
     ///
     /// Called at the end of every DDL mutation that changes the schema's
@@ -2470,11 +2641,45 @@ impl Schema {
 
     /// Returns all edge type IDs, including both schema-defined and schemaless types.
     /// Used when MATCH queries don't specify an edge type and need to scan all edges.
+    ///
+    /// Each type once: a type declared over schemaless edges has two ids, and
+    /// both read the same stored edges, so only the declared one is listed.
     pub fn all_edge_type_ids(&self) -> Vec<u32> {
         let mut ids: Vec<u32> = self.edge_types.values().map(|m| m.id).collect();
-        ids.extend(self.schemaless_registry.all_type_ids());
+        ids.extend(
+            self.schemaless_registry
+                .all_type_ids()
+                .into_iter()
+                .filter(|id| self.current_edge_type_id(*id) == *id),
+        );
         ids.sort_unstable();
         ids
+    }
+
+    /// Returns the id that edges written under `type_id` have now.
+    ///
+    /// Differs only for the schemaless id of a type that was declared since:
+    /// a buffer filled before the declaration still holds that id.
+    #[must_use]
+    pub fn current_edge_type_id(&self, type_id: u32) -> u32 {
+        if !is_schemaless_edge_type(type_id) {
+            return type_id;
+        }
+        self.schemaless_registry
+            .type_name_by_id(type_id)
+            .and_then(|name| self.edge_type_id_by_name(name))
+            .unwrap_or(type_id)
+    }
+
+    /// Returns the schemaless id that edges of the declared `type_id` had
+    /// before its declaration, if any were written then.
+    #[must_use]
+    pub fn schemaless_id_before(&self, type_id: u32) -> Option<u32> {
+        if is_schemaless_edge_type(type_id) {
+            return None;
+        }
+        let name = self.edge_type_name_by_id(type_id)?;
+        self.schemaless_registry.id_by_name(name)
     }
 }
 
@@ -3156,6 +3361,10 @@ impl SchemaManager {
             labels.sort_by(|a, b| a.0.cmp(&b.0));
             for (name, label) in labels {
                 let mut label = label.clone();
+                // Dropped on primary, declared by the fork: without what the
+                // dropped one was held to.
+                let left = merged.left_by_dropped(&ConstraintTarget::Label(name.clone()), &[]);
+                left.take_rules_out_of(&mut merged);
                 if let Some(primary_meta) = merged.labels.get(name) {
                     label.id = primary_meta.id;
                 } else if merged.labels.values().any(|l| l.id == label.id) {
@@ -3167,6 +3376,8 @@ impl SchemaManager {
             types.sort_by(|a, b| a.0.cmp(&b.0));
             for (name, edge_type) in types {
                 let mut edge_type = edge_type.clone();
+                let left = merged.left_by_dropped(&ConstraintTarget::EdgeType(name.clone()), &[]);
+                left.take_rules_out_of(&mut merged);
                 if let Some(primary_meta) = merged.edge_types.get(name) {
                     edge_type.id = primary_meta.id;
                 } else if merged.edge_types.values().any(|t| t.id == edge_type.id) {
@@ -3887,14 +4098,20 @@ impl SchemaChangeSet {
         let mut added_labels: Vec<String> = next
             .labels
             .keys()
-            .filter(|name| !base.labels.contains_key(*name))
+            .filter(|name| {
+                !base.labels.contains_key(*name)
+                    || (!base.declares_label(name) && next.declares_label(name))
+            })
             .cloned()
             .collect();
         added_labels.sort();
         let mut added_edge_types: Vec<String> = next
             .edge_types
             .keys()
-            .filter(|name| !base.edge_types.contains_key(*name))
+            .filter(|name| {
+                !base.edge_types.contains_key(*name)
+                    || (!base.declares_edge_type(name) && next.declares_edge_type(name))
+            })
             .cloned()
             .collect();
         added_edge_types.sort();
@@ -3997,13 +4214,17 @@ impl Schema {
     /// was `then`; `None` when this one, the live catalog, will do.
     ///
     /// The live one will do unless a property has been renamed, dropped or
-    /// retyped since: the snapshot's tables have the column it had then. What
-    /// was declared since is no reason, since a property the tables lack reads
-    /// as null.
+    /// retyped since: the snapshot's tables have the column it had then. Nor
+    /// will it when a name has been declared since. The snapshot may have rows
+    /// of a label, and values of a property, from before the declaration, and
+    /// they are stored where undeclared ones are: read as declared, the rows
+    /// were not found, and the values were refused as of the wrong type.
     ///
     /// An index of the snapshot is kept only where the live catalog has it
     /// with the same configuration, and under the live build status, since
-    /// what is stored beside the tables is the live index.
+    /// what is stored beside the tables is the live index. An index made since
+    /// is kept where the snapshot declares its properties as the live catalog
+    /// does.
     #[must_use]
     pub fn as_of(&self, then: &Self) -> Option<Self> {
         let is_live = |entity: &str, name: &str, meta: &PropertyMeta| {
@@ -4016,20 +4237,60 @@ impl Schema {
             .properties
             .iter()
             .all(|(entity, props)| props.iter().all(|(name, meta)| is_live(entity, name, meta)));
-        if all_live {
+        let declared_then = |entity: &str, name: &str| {
+            let props = then.properties.get(entity);
+            props.and_then(|props| props.get(name))
+        };
+        // Not the engine's own columns, which nobody can have written before.
+        let none_since = self
+            .labels
+            .keys()
+            .all(|name| !self.declares_label(name) || then.declares_label(name))
+            && self
+                .edge_types
+                .keys()
+                .all(|name| !self.declares_edge_type(name) || then.declares_edge_type(name))
+            && self.properties.iter().all(|(entity, props)| {
+                props.keys().all(|name| {
+                    is_derived_property_name(name) || declared_then(entity, name).is_some()
+                })
+            });
+        if all_live && none_since {
             return None;
         }
+        let declared_alike = |index: &IndexDefinition| {
+            let entity = index.label();
+            then.declares_label(entity) == self.declares_label(entity)
+                && index.properties().iter().all(|name| {
+                    let live = self.properties.get(entity).and_then(|p| p.get(*name));
+                    live.map(|meta| &meta.r#type)
+                        == declared_then(entity, name).map(|meta| &meta.r#type)
+                })
+        };
         let mut read = then.clone();
-        read.indexes = then
+        read.indexes = self
             .indexes
             .iter()
-            .filter_map(|index| self.indexes.iter().find(|live| live.same_config_as(index)))
+            .filter(|live| {
+                then.indexes.iter().any(|index| live.same_config_as(index)) || declared_alike(live)
+            })
             .cloned()
             .collect();
         read.writer_features.clone_from(&self.writer_features);
         read.trusted_unmarked_manifest
             .clone_from(&self.trusted_unmarked_manifest);
         Some(read)
+    }
+
+    /// Takes the declaration of `property` of `entity`, and the indexes on it,
+    /// out of a view of the catalog that is never saved. The property is read
+    /// and written there as an undeclared one.
+    pub fn undeclare_in_view(&mut self, entity: &str, property: &str) {
+        if let Some(props) = self.properties.get_mut(entity) {
+            props.remove(property);
+        }
+        self.indexes
+            .retain(|index| index.label() != entity || !index.properties().contains(&property));
     }
 
     /// What in the catalog uses `property` of the label or edge type `entity`,
@@ -4197,8 +4458,25 @@ impl<'a> SchemaDraft<'a> {
     pub fn add_label_with_desc(&mut self, name: &str, description: Option<String>) -> Result<u16> {
         SchemaManager::validate_schema_element_name("Label", name)?;
         let schema = &mut *self.schema;
+        if schema.declares_label(name) {
+            return Err(crate::UniError::LabelAlreadyExists {
+                label: name.to_owned(),
+            }
+            .into());
+        }
         if schema.labels.contains_key(name) {
-            return Err(anyhow!("Label '{}' already exists", name));
+            // Dropped before. The id and the time of the first declaration stay:
+            // the tables, and the forks that hold them, are the same.
+            schema.forget_dropped(&ConstraintTarget::Label(name.to_owned()));
+            let meta = schema
+                .labels
+                .get_mut(name)
+                .ok_or_else(|| anyhow!("Label '{name}' has no record"))?;
+            meta.state = SchemaElementState::Active;
+            meta.description = description;
+            let id = meta.id;
+            schema.bump_version();
+            return Ok(id);
         }
 
         let id = schema.labels.values().map(|l| l.id).max().unwrap_or(0) + 1;
@@ -4249,8 +4527,30 @@ impl<'a> SchemaDraft<'a> {
     ) -> Result<u32> {
         SchemaManager::validate_schema_element_name("Edge type", name)?;
         let schema = &mut *self.schema;
+        if schema.declares_edge_type(name) {
+            return Err(crate::UniError::EdgeTypeAlreadyExists {
+                edge_type: name.to_owned(),
+            }
+            .into());
+        }
         if schema.edge_types.contains_key(name) {
-            return Err(anyhow!("Edge type '{}' already exists", name));
+            // Dropped before; as for a label.
+            schema.forget_dropped(&ConstraintTarget::EdgeType(name.to_owned()));
+            let meta = schema
+                .edge_types
+                .get_mut(name)
+                .ok_or_else(|| anyhow!("Edge type '{name}' has no record"))?;
+            if meta.src_labels != src_labels || meta.dst_labels != dst_labels {
+                // Relationships written since the drop had the earlier endpoints.
+                meta.endpoint_conformance = EndpointConformance::Unverified;
+            }
+            meta.src_labels = src_labels;
+            meta.dst_labels = dst_labels;
+            meta.state = SchemaElementState::Active;
+            meta.description = description;
+            let id = meta.id;
+            schema.bump_version();
+            return Ok(id);
         }
 
         let id = schema.edge_types.values().map(|t| t.id).max().unwrap_or(0) + 1;
@@ -4703,7 +5003,10 @@ impl<'a> SchemaDraft<'a> {
             schema.bump_version();
             Ok(())
         } else {
-            Err(anyhow!("Index '{}' not found", name))
+            Err(crate::UniError::IndexNotFound {
+                index: name.to_owned(),
+            }
+            .into())
         }
     }
 
@@ -4784,9 +5087,14 @@ impl<'a> SchemaDraft<'a> {
         Ok(())
     }
 
+    /// Drops the label `name`. One that was dropped before does not exist.
+    ///
+    /// # Errors
+    /// The label does not exist, unless `if_exists`.
     pub fn drop_label(&mut self, name: &str, if_exists: bool) -> Result<()> {
         let schema = &mut *self.schema;
-        if let Some(label_meta) = schema.labels.get_mut(name) {
+        let label = schema.labels.get_mut(name);
+        if let Some(label_meta) = label.filter(|meta| !meta.state.is_dropped()) {
             label_meta.state = SchemaElementState::Tombstone { since: Utc::now() };
             // Do not remove properties; they are implicitly tombstoned by the label
             schema.bump_version();
@@ -4801,9 +5109,14 @@ impl<'a> SchemaDraft<'a> {
         }
     }
 
+    /// Drops the edge type `name`. One that was dropped before does not exist.
+    ///
+    /// # Errors
+    /// The edge type does not exist, unless `if_exists`.
     pub fn drop_edge_type(&mut self, name: &str, if_exists: bool) -> Result<()> {
         let schema = &mut *self.schema;
-        if let Some(edge_meta) = schema.edge_types.get_mut(name) {
+        let edge_type = schema.edge_types.get_mut(name);
+        if let Some(edge_meta) = edge_type.filter(|meta| !meta.state.is_dropped()) {
             edge_meta.state = SchemaElementState::Tombstone { since: Utc::now() };
             // Do not remove properties; they are implicitly tombstoned by the edge type
             schema.bump_version();
@@ -5224,6 +5537,47 @@ mod tests {
     /// A property default round-trips through the catalog JSON exactly,
     /// typed values included, and a catalog written before defaults existed
     /// still loads (with none).
+    /// A dropped label is declared as a new one, under its first id, and a
+    /// column goes on only with its type.
+    #[test]
+    fn a_dropped_label_is_declared_as_a_new_one() -> Result<()> {
+        let mut schema = Schema::default();
+        let mut draft = SchemaDraft::new(&mut schema);
+        let id = draft.add_label("A")?;
+        draft.add_label("B")?;
+        draft.add_property("A", "wide", DataType::String, true)?;
+        draft.add_property("A", "strict", DataType::Int64, false)?;
+        let target = ConstraintTarget::Label("A".to_string());
+        assert!(draft.schema().left_by_dropped(&target, &[]).is_empty());
+
+        draft.drop_label("A", false)?;
+        assert!(!draft.schema().declares_label("A"));
+        assert!(draft.schema().is_only_dropped("A"));
+        let declared = |name: &str, data_type: DataType, nullable: bool| RedeclaredProperty {
+            name: name.to_string(),
+            data_type,
+            nullable,
+        };
+        let left = |properties: &[RedeclaredProperty]| {
+            let left = draft.schema().left_by_dropped(&target, properties);
+            left.properties
+        };
+        assert_eq!(left(&[]), ["strict", "wide"]);
+        let same = declared("wide", DataType::String, false);
+        assert_eq!(left(std::slice::from_ref(&same)), ["strict"]);
+        // The column takes no null.
+        let looser = declared("strict", DataType::Int64, true);
+        assert_eq!(left(&[same.clone(), looser]), ["strict"]);
+        let other = declared("wide", DataType::Int64, true);
+        assert_eq!(left(&[other]), ["strict", "wide"]);
+
+        assert_eq!(draft.add_label("A")?, id);
+        assert!(draft.schema().declares_label("A"));
+        assert!(!draft.schema().properties.contains_key("A"));
+        assert!(draft.add_label("A").is_err());
+        Ok(())
+    }
+
     #[test]
     fn property_default_round_trips_and_is_optional() {
         use crate::value::{TemporalValue, Value};
@@ -5540,6 +5894,13 @@ mod tests {
             "no implicit stringification"
         );
         assert!(!DataType::Duration.accepts(&Value::String("P1D".into())));
+        for temporal in [DataType::Date, DataType::Time, DataType::DateTime] {
+            assert!(!temporal.accepts(&Value::Int(2020)), "{temporal:?}");
+        }
+        assert!(
+            DataType::Timestamp.accepts(&Value::Int(2020)),
+            "nanoseconds since 1970 are the storage form of a Timestamp"
+        );
 
         // Opaque columns accept anything.
         assert!(DataType::CypherValue.accepts(&Value::Map(Default::default())));
@@ -6220,7 +6581,8 @@ mod tests {
     }
 
     /// A snapshot is read with its own catalog once a property it has is not
-    /// declared like that any more, and with the live one otherwise.
+    /// declared like that any more, or a name is declared that it may have
+    /// undeclared rows or values of, and with the live one otherwise.
     #[test]
     fn an_earlier_snapshot_is_read_with_the_names_it_has() {
         let mut then = Schema::default();
@@ -6233,7 +6595,15 @@ mod tests {
             dry_run_draft(&then, change).unwrap()
         };
         let added = after(&|draft| draft.add_property("Doc", "b", DataType::Int64, true));
-        assert!(added.as_of(&then).is_none());
+        let read = added.as_of(&then).expect("without what is declared since");
+        assert!(!read.properties["Doc"].contains_key("b"));
+        assert_eq!(read.properties["Doc"]["a"].r#type, DataType::String);
+        let labeled = after(&|draft| draft.add_label("Later").map(|_| ()));
+        let read = labeled
+            .as_of(&then)
+            .expect("without what is declared since");
+        assert!(!read.declares_label("Later"));
+        assert!(then.as_of(&then).is_none());
         for changed in [
             after(&|draft| draft.rename_property("Doc", "a", "c")),
             after(&|draft| draft.drop_property("Doc", "a")),

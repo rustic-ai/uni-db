@@ -1,5 +1,7 @@
 # Pattern-comprehension decorrelation: what landed, and why the rest is blocked
 
+> **State on 2026-12-29:** The part described as landed shipped in 4.0.0. 7.0.0 plans correlated subqueries as joins where it can.
+
 Written 2026-09-07, against #206. Records the two increments that shipped, the
 design that was assessed and rejected, and the reason the remaining half is a
 scoping problem rather than an implementation one.

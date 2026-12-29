@@ -1,5 +1,7 @@
 # Design Proposal: OGM `hybrid_search()` builder (dense + text + sparse)
 
+> **State on 2026-12-29:** Shipped in 2.5.0.
+
 - **Issue:** rustic-ai/uni-db#114 (`enhancement`, `python`); relates to #95 (M4 sparse), #122 (auto-embed parity).
 - **Status:** **Implemented** (2026-07-01). `hybrid_search()` + the `.search_scores` sidecar landed in
   `uni-pydantic`; the sidecar was retrofitted onto `vector_search`/`sparse_search` too. Implementing it

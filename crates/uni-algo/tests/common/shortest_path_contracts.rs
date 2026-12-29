@@ -8,7 +8,7 @@
 
 use uni_algo::algo::algorithms::{
     AStar, AStarConfig, Algorithm, AllPairsShortestPath, AllPairsShortestPathConfig, BellmanFord,
-    BellmanFordConfig, BidirectionalDijkstra, BidirectionalDijkstraConfig, Dijkstra,
+    BellmanFordConfig, BidirectionalDijkstra, BidirectionalDijkstraConfig, Diameter, Dijkstra,
     DijkstraConfig, Dinic, DinicConfig, FordFulkerson, FordFulkersonConfig, GraphMetrics,
     GraphMetricsConfig, HarmonicCentrality, HarmonicCentralityConfig, KShortestPaths,
     KShortestPathsConfig, NegativeWeightError, RandomWalk, RandomWalkConfig,
@@ -160,6 +160,27 @@ fn negative_weights_without_a_negative_cycle_are_computed() {
             }
         }
         assert!((metrics.diameter - diameter).abs() < 1e-9, "seed {seed}");
+
+        // The path has the length of the diameter, over the lightest edges.
+        let longest = Diameter::run(&graph, GraphMetricsConfig::default())
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert!(!longest.path.is_empty(), "seed {seed}");
+        let length: f64 = longest
+            .path
+            .windows(2)
+            .map(|step| {
+                edges
+                    .iter()
+                    .filter(|(s, t, _)| [Vid::from(*s), Vid::from(*t)] == step)
+                    .map(|(_, _, w)| *w)
+                    .min_by(f64::total_cmp)
+                    .unwrap_or_else(|| panic!("seed {seed}: no edge {step:?}"))
+            })
+            .sum();
+        assert!(
+            (longest.diameter - diameter).abs() < 1e-9 && (length - diameter).abs() < 1e-9,
+            "seed {seed}: {longest:?} has the length {length}, want {diameter}"
+        );
     }
     assert!(negative > 100, "only {negative} negative weights generated");
 }
@@ -175,6 +196,7 @@ fn a_negative_cycle_is_refused() {
     );
     assert!(AllPairsShortestPath::run(&graph, AllPairsShortestPathConfig).is_err());
     assert!(GraphMetrics::run(&graph, GraphMetricsConfig::default()).is_err());
+    assert!(Diameter::run(&graph, GraphMetricsConfig::default()).is_err());
 }
 
 /// With a target the search stops early, so no other distance is final: only

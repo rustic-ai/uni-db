@@ -265,6 +265,11 @@ allowlist entry carrying its reason. The rules:
                       writer or appender froze it at 16 sites); `Shared<T>`
                       hands out no guard, so it cannot be.
 
+  binding-future      no `tokio::future_into_py(` of pyo3_async_runtimes in
+                      bindings/uni-db/src: `crate::completion::future_into_py`
+                      counts the threads inside Python, and the exit waits for
+                      them. One it did not wait for crashed the process.
+
   pyclass-borrow      in bindings/uni-db/src, no `.borrow(..)` / `.borrow_mut(..)`
                       of a Python object, and no method with `&mut self` or
                       `mut slf` that releases the interpreter lock, except the
@@ -629,9 +634,12 @@ BINDING_SRC = "bindings/uni-db/src"
 BINDING_LOCK = re.compile(
     r"\b(\w+)\s*:\s*(?!:)[^,;={}()]*?(?<!tokio::sync::)\b(?:Fair|Reentrant)?Mutex\s*<"
 )
+# An async call whose threads the exit of the interpreter does not wait for.
+BINDING_FUTURE = re.compile(r"\btokio::(?:local_)?future_into_py(?:_with_locals)?\b")
 # file -> reason; every field in it is allowed.
 BINDING_LOCK_FILES: dict[str, str] = {
     f"{BINDING_SRC}/shared.rs": "Shared<T>, the wrapper itself",
+    f"{BINDING_SRC}/completion.rs": "guards a count, and is never held while Python is waited for",
 }
 # (path, field) -> reason.
 BINDING_LOCK_ALLOWLIST: dict[tuple[str, str], str] = {
@@ -1593,6 +1601,15 @@ def check_binding_locks(root: Path) -> list[str]:
     return problems
 
 
+def check_binding_futures(root: Path) -> list[str]:
+    return [
+        f"binding-future: `{m.group(0)}` at {rel}:{code.count(chr(10), 0, m.start()) + 1} is a "
+        "call the exit does not wait for; use crate::completion::future_into_py"
+        for rel, code in binding_files(root)
+        for m in BINDING_FUTURE.finditer(code)
+    ]
+
+
 def check_pyclass_borrows(root: Path) -> list[str]:
     problems = []
     seen: set[tuple[str, str]] = set()
@@ -2524,9 +2541,8 @@ SWALLOW_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         "a provider whose checkpoint cannot be read is not started; logged",
     ),
     ("crates/uni-plugin-host/src/scheduler.rs", "run_job"): (
-        2,
-        "a job that panicked counts as failed; the second waits for a cancelled body "
-        "to end",
+        1,
+        "waits for a cancelled body to end; the outcome is recorded",
     ),
     ("crates/uni-plugin-host/src/triggers.rs", "dispatch_after"): (
         1,
@@ -3144,6 +3160,7 @@ def main() -> int:
         + value_decode_problems
         + expression_text_problems
         + binding_lock_problems
+        + check_binding_futures(root)
         + pyclass_borrow_problems
         + cancel_lock_problems
         + notify_problems

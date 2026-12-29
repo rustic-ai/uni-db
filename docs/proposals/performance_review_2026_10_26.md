@@ -1,5 +1,7 @@
 # Uni performance review
 
+> **State on 2026-12-29:** The findings were fixed in 5.0.0; see `review_fixes_2026_10_26.md`.
+
 Review date: October 26, 2026. The three findings and measurements below are the
 original baseline. Local corrections and after-fix measurements are recorded in
 the [implementation report](review_fixes_2026_10_26.md).

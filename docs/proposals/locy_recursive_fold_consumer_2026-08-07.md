@@ -1,5 +1,7 @@
 # Issue #162 — recursive FOLD loses child multiplicity: analysis and fix scoping
 
+> **State on 2026-12-29:** Shipped in 3.3.0.
+
 Status: **complete** (§12). Nesting is the decided semantics; implementation,
 tests, TCK and documentation all landed. Green on every gate.
 Repro: `crates/uni/tests/common/locy/locy_issue_162_prob_fold_consumer.rs`,

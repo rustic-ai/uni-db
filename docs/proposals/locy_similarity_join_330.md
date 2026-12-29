@@ -1,5 +1,7 @@
 # Proposal: scoring a similarity pairing without per-pair overhead (#330)
 
+> **State on 2026-12-29:** Step 1 shipped in 5.2.0; the measurement closed the rest. Reading a vector index from a rule is issue #335, which is open.
+
 Status: **closed**. Step 1 is implemented and the gate measured (§10); the
 pattern predicate the measurement found is fixed (§10.6); the costs around the
 pairing are removed (`locy_resolution_cost_2026_11_14.md`). Step 2 is not

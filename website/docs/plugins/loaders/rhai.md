@@ -22,7 +22,16 @@ Choose Rhai when you want to:
 
 - add a small custom scalar or aggregate without a WASM build step;
 - ship logic as source the host can review and load at runtime;
-- run untrusted or semi-trusted snippets under a sandbox.
+- run untrusted or semi-trusted snippets under a sandbox, **with no host grants**.
+
+!!! danger "For Rhai the grant alone is the access"
+
+    A script cannot declare that it wants files or the network, so nothing shows that it
+    uses them. With `grants=["ScalarFn", "Filesystem"]` a script can read and overwrite
+    **every file** the process can: from Python and the CLI the grant is a bare name, and
+    [a bare name is unlimited](../trust-and-capabilities.md#bare-names). Do not give
+    `Filesystem`, `Network`, `Kms` or `Secret` to a script you have not read. To allow
+    one directory or host, load it from Rust with an `AllowList`.
 
 The sandbox is a property of the language: Rhai has **no built-in I/O**. Every
 effectful operation comes from a host-registered function, and registering one
@@ -32,8 +41,8 @@ capability. Host-function registration follows the host's grant set, not the
 manifest: a Rhai manifest derives its declared capabilities from its entry
 kinds alone (scalar, aggregate, procedure, algorithm), and that intersection
 gates only which surfaces may register. A plugin without `Capability::Filesystem`
-cannot call the filesystem host fn — Rhai raises a "function not found" error at
-parse-resolution time. This *import-absence* posture makes Rhai the
+cannot call the filesystem host fn: the script loads, and the call fails with
+`Function not found`. This *import-absence* posture makes Rhai the
 untrusted-script counterpart to the trusted, in-process [PyO3 loader](pyo3.md).
 
 This contrasts with [WASM components](wasm-components.md): Rhai trades the strong
@@ -85,19 +94,109 @@ How the script declares its surface:
   every registered name (the scalar above registers as
   `ai.dragonscale.geo.haversine`).
 - **`determinism`** (for example `"pure"`) flags whether the function is
-  side-effect-free, which the host carries onto the registered signature. It is
+  repeatable, which the host carries onto the registered signature. It is
   `"pure"`, `"session"` or `"nondeterministic"`; anything else is refused.
 - **`scalar_fns`** lists scalar entries. Each entry gives the function `name`
   (matching a `fn` in the script), the argument type names, and the `returns`
   type. The loader maps these type names to the registered Arrow signature.
 
-Aggregates and procedures are declared the same way through `aggregate_fns` and
-`procedures` arrays. Aggregate entries add a `state` field; procedure entries
-declare `yields` columns and a `mode` (`read` / `write` / `schema` / `dbms`).
-A row that leaves a yield out returns `NULL` for it; a row that leaves one out and
-carries a key no yield declares is an error, since that is a misspelled yield.
-Each entry's function name must resolve to a `fn` defined in the same script.
 A manifest key the loader does not know is refused, not ignored.
+
+### Types
+
+| Write | Also accepted | In Rhai |
+| --- | --- | --- |
+| `"float"` | `"float64"`, `"double"`, `"f64"` | `f64` |
+| `"float32"` | `"f32"` | `f64` |
+| `"int"` | `"int64"`, `"long"`, `"i64"` | `i64` |
+| `"int32"` | `"i32"` | `i64` |
+| `"string"` | `"utf8"`, `"str"` | string |
+| `"bool"` | `"boolean"` | bool |
+| `"null"` | `"void"`, `"()"` | `()` |
+
+There are no dates, durations, lists or maps, and no type for "any value". Convert in
+Cypher, `toString(n.born)` for example. The arguments of an algorithm may also be
+`"value"` or `"list"`.
+
+### Aggregates and procedures
+
+An aggregate named `spread` is four functions, `spread_init`, `spread_accumulate`,
+`spread_merge` and `spread_finalize`, and none called `spread`:
+
+| Function | Returns |
+| --- | --- |
+| `${name}_init()` | the state of an empty group, any Rhai value |
+| `${name}_accumulate(state, x, …)` | the state with one row added |
+| `${name}_merge(a, b)` | one state for two parts of a group; it runs when a query works on a group in parts |
+| `${name}_finalize(state)` | the result |
+
+A procedure returns an array of maps, one for each row. `yields` lists its columns as
+`"name:type"`; a bare type makes a column `col0`, `col1` and so on. `mode` is `"read"`
+(the default), `"write"`, `"schema"` or `"dbms"`. A row that leaves a yield out returns
+`NULL` for it; a row that leaves one out and carries a key no yield declares is an error,
+since that is a misspelled yield.
+
+```python
+from uni_db import Uni
+
+script = '''
+fn uni_manifest() {
+    #{
+        id: "ai.example.stats",
+        version: "0.1.0",
+        determinism: "pure",
+        aggregate_fns: [
+            #{ name: "spread", args: ["float"], returns: "float" },
+        ],
+        procedures: [
+            #{ name: "countdown", args: ["int"], yields: ["step:int", "label:string"] },
+        ],
+    }
+}
+
+// The difference between the largest and the smallest value of a group.
+fn spread_init() { #{ low: (), high: () } }
+
+fn spread_accumulate(state, x) {
+    if state.low == () || x < state.low { state.low = x; }
+    if state.high == () || x > state.high { state.high = x; }
+    state
+}
+
+fn spread_merge(a, b) {
+    if b.low == () { return a; }
+    let merged = spread_accumulate(a, b.low);
+    spread_accumulate(merged, b.high)
+}
+
+fn spread_finalize(state) {
+    if state.low == () { () } else { state.high - state.low }
+}
+
+fn countdown(n) {
+    let rows = [];
+    for i in 0..n {
+        rows.push(#{ step: n - i, label: "T-" + (n - i) });
+    }
+    rows
+}
+'''
+
+db = Uni.temporary()
+db.load_rhai_plugin(script)
+session = db.session()
+
+rows = session.query("UNWIND [3.0, 9.5, 4.0] AS v RETURN ai.example.stats.spread(v) AS spread")
+assert rows[0]["spread"] == 6.5
+
+rows = session.query("CALL ai.example.stats.countdown(3) YIELD step, label RETURN step, label")
+assert [row["label"] for row in rows] == ["T-3", "T-2", "T-1"]
+```
+
+A function that is missing or misspelled is not found when the script is loaded: the first
+call fails. So call every entry once in a test.
+
+### Nulls
 
 `null_handling` says what a null argument does, on any entry:
 
@@ -110,24 +209,57 @@ A manifest key the loader does not know is refused, not ignored.
 An aggregate declared with `args: []` has its `${name}_accumulate(state)` called
 once per row of the group, with the state alone.
 
+### Host functions
+
+What a script can call beside the language itself follows the grants of the load:
+
+| Function | Grant | Returns |
+| --- | --- | --- |
+| `uni_fs_read(path)` | `Filesystem` | the text of the file |
+| `uni_fs_write(path, data)` | `Filesystem` | nothing; replaces the file |
+| `uni_http_get(url)` | `Network` | the body as text |
+| `uni_http_post(url, body)` | `Network` | the body as text |
+| `uni_kms_sign(key, data)` | `Kms` | the signature in hex |
+| `uni_kms_verify(key, data, signature)` | `Kms` | true or false |
+| `uni_secret_acquire(id)` | `Secret` | a handle of the secret |
+
+Only the two file functions work in a script loaded from Python or the CLI. The others need
+a service of the host: there they fail, `uni_http_get` with "no HTTP egress configured". A
+Rust host calls `uni_plugin_rhai::host_fn_impls::register_default_host_fns(&mut loader)`
+and gives the loader its services with `with_http`, `with_kms` and `with_secret_store`.
+
 ## Loading
 
 A Rhai plugin is loaded directly from its script source. The loader reads the
-manifest, intersects declared capabilities with your grants, registers each
-entry on the plugin registry, and returns a `LoadOutcome` reporting the resolved
+manifest, registers each entry whose surface you granted, and returns a `LoadOutcome` reporting the resolved
 plugin id, version, the names that were registered, and any capabilities the
-script declared but the host did not grant.
+script needs for its entries but the host did not grant. **Check
+`denied_capabilities`**: those entries were skipped. The plugin is not saved in the
+database; load it again each time the database is opened.
 
 === "Python"
 
-    The sync `Uni.load_rhai_plugin(script, grants=None)` method takes the Rhai
+    The sync `Uni.load_rhai_plugin(script, grants=None, limits=None)` method takes the Rhai
     script as a string and a list of capability grant names (defaulting to
     `ScalarFn` / `AggregateFn` / `Procedure` when omitted). It returns a dict
     with `plugin_id`, `version`, `scalars_registered`, `aggregates_registered`,
-    `procedures_registered`, `algorithms_registered`, and `denied_capabilities`.
+    `procedures_registered`, `algorithms_registered`, `denied_capabilities` and `limits`.
     Unknown, quota and internal grant names raise `ValueError`. The plugin is registered
     on the instance, so every session sees it. `AsyncUni` exposes an awaitable
     `load_rhai_plugin` with the same signature and return shape.
+
+    <!-- doc-run: setup
+    from pathlib import Path
+
+    Path("geo.rhai").write_text('''
+    fn uni_manifest() {
+        #{ id: "ai.dragonscale.geo", version: "0.3.1",
+           scalar_fns: [#{ name: "haversine", args: ["float", "float", "float", "float"],
+                           returns: "float" }] }
+    }
+    fn haversine(lat1, lon1, lat2, lon2) { 0.0 }
+    ''')
+    -->
 
     ```python
     from uni_db import Uni
@@ -176,9 +308,11 @@ On the Rust path, `registrar_caps` plays a dual role: it must contain the
 extension-surface
 capability for each declared entry (`Capability::ScalarFn`, `AggregateFn`, or
 `Procedure`), and it is the grant set that decides which host functions get
-registered on the engine. Capabilities a script declares but the host does not
-grant are skipped at registration and surfaced in
-`LoadOutcome::denied_capabilities` rather than failing the load.
+registered on the engine. Entries whose surface the host does not grant are
+skipped, and the missing capability is listed in
+`LoadOutcome::denied_capabilities` rather than failing the load. A procedure of mode
+`write`, `schema` or `dbms` without `ProcedureWrites`, `ProcedureSchema` or
+`ProcedureDbms` does fail it.
 
 Rhai-backed functions match the native implementation closely: the cross-loader
 parity test confirms the `haversine` scalar agrees with the native computation
@@ -254,7 +388,8 @@ The keys are `call_timeout_ms`, `fuel_per_call`, `max_memory_bytes`,
       are not yet supported.
     - **Sandboxed posture.** Rhai has no ambient I/O; all effects flow through
       capability-gated host functions, and ungranted host fns are simply not
-      registered on the engine. This is the untrusted-script posture, distinct
+      registered on the engine. A granted one is unlimited unless a Rust host narrows
+      it. This is the untrusted-script posture, distinct
       from the trusted, in-process PyO3 loader. See
       [Trust & capabilities](../trust-and-capabilities.md) for how grants are
       decided and enforced.

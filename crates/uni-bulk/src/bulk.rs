@@ -2246,8 +2246,8 @@ impl BulkWriter {
     /// Rebuild the `kinds` indexes of `labels` before returning, and record
     /// them built.
     ///
-    /// One index that fails stops neither the others nor the other labels. A
-    /// vector index the storage engine refuses is left `Stale`, for a rebuild
+    /// One index that fails stops neither the others nor the other labels. An
+    /// index the storage engine refuses is left `Stale`, for a rebuild
     /// to try again, and does not fail the load; any other failure is returned
     /// at the end.
     async fn rebuild_indexes_now(&mut self, labels: &[String], kinds: IndexKinds) -> Result<()> {

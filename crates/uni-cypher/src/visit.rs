@@ -107,6 +107,66 @@ pub trait Visitor {
     }
 }
 
+/// The relationship types that `query` writes, if it also reads relationships.
+///
+/// A pattern without a type is planned as one of all the types there are, so
+/// one behind the write of a new type has to know that type when it is planned.
+/// Without a pattern to read, the answer is empty. So is that for an `EXPLAIN`,
+/// which writes nothing.
+///
+/// # Examples
+///
+/// ```
+/// use uni_cypher::{parse, visit::types_written_and_read};
+///
+/// let types = |text| types_written_and_read(&parse(text).unwrap());
+/// assert_eq!(types("CREATE (a)-[:R]->(b) WITH a MATCH (a)-[r]->() RETURN r"), ["R"]);
+/// assert!(types("MATCH (a) CREATE (a)-[:R]->(b) RETURN b").is_empty());
+/// ```
+#[must_use]
+pub fn types_written_and_read(query: &Query) -> Vec<String> {
+    #[derive(Default)]
+    struct Types {
+        written: Vec<String>,
+        writing: bool,
+        reads: bool,
+    }
+    impl Visitor for Types {
+        fn visit_clause(&mut self, clause: &Clause) {
+            let outer = self.writing;
+            self.writing = matches!(clause, Clause::Create(_) | Clause::Merge(_));
+            walk_clause(self, clause);
+            self.writing = outer;
+        }
+        fn visit_relationship_pattern(&mut self, relationship: &RelationshipPattern) {
+            if self.writing {
+                self.written
+                    .extend(relationship.types.names().iter().cloned());
+            } else {
+                self.reads = true;
+            }
+            walk_relationship_pattern(self, relationship);
+        }
+        // A subquery in the properties of a written pattern reads.
+        fn visit_expr(&mut self, expr: &Expr) {
+            let outer = std::mem::replace(&mut self.writing, false);
+            walk_expr(self, expr);
+            self.writing = outer;
+        }
+    }
+
+    if matches!(query, Query::Explain(_)) {
+        return Vec::new();
+    }
+    let mut types = Types::default();
+    types.visit_query(query);
+    if types.reads {
+        types.written
+    } else {
+        Vec::new()
+    }
+}
+
 /// Visits the children of `query`.
 pub fn walk_query<V: Visitor + ?Sized>(visitor: &mut V, query: &Query) {
     match query {

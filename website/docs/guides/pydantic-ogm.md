@@ -1,6 +1,10 @@
 # Pydantic OGM Guide
 
+<!-- doc-run: cypher -->
+
 This guide shows you how to use **uni-pydantic**, a Pydantic-based Object-Graph Mapping (OGM) library that provides type-safe Python models for working with Uni graph databases.
+
+The examples build on each other: run them in one Python session, from top to bottom.
 
 ## Why Use an OGM?
 
@@ -43,6 +47,9 @@ class Person(UniNode):
     # Fulltext searchable
     bio: str | None = Field(default=None, index="fulltext")
 
+    # List property; an empty list by default
+    tags: list[str] = []
+
     # Vector for embeddings (optional, so a Person can be created without one)
     embedding: Vector[768] | None = Field(default=None, metric="cosine")
 
@@ -75,15 +82,17 @@ Declare relationships using `Relationship()`:
 class Company(UniNode):
     name: str
 
-class Person(UniNode):
-    # Outgoing: Person -[:FOLLOWS]-> Person
-    following: list["Person"] = Relationship("FOLLOWS", direction="outgoing")
+class Employee(UniNode):
+    name: str
 
-    # Incoming: Person <-[:FOLLOWS]- Person
-    followers: list["Person"] = Relationship("FOLLOWS", direction="incoming")
+    # Outgoing: Employee -[:FOLLOWS]-> Employee
+    following: list["Employee"] = Relationship("FOLLOWS", direction="outgoing")
+
+    # Incoming: Employee <-[:FOLLOWS]- Employee
+    followers: list["Employee"] = Relationship("FOLLOWS", direction="incoming")
 
     # Both directions
-    friends: list["Person"] = Relationship("FRIEND_OF", direction="both")
+    colleagues: list["Employee"] = Relationship("WORKS_WITH", direction="both")
 
     # Single optional relationship
     employer: "Company | None" = Relationship("WORKS_AT")
@@ -110,6 +119,23 @@ Deleting a node always removes its relationships. The relationship target model 
 registered with the session; loading a relationship to an unregistered model raises
 `NotRegisteredError`.
 
+### Vectors
+
+A `Vector[N]` field holds an embedding of `N` floats, a `SparseVector[N]` field
+learned-sparse term weights:
+
+```python
+from uni_pydantic import SparseVector, Vector
+
+class Document(UniNode):
+    title: str
+    content: str = Field(index="fulltext")
+    year: int | None = None
+    embedding: Vector[1536]  # OpenAI ada-002 dimensions
+    summary_vec: Vector[768] | None = None  # optional: a nullable vector column
+    splade: SparseVector[30522] | None = None  # learned-sparse term weights
+```
+
 ## Setting Up a Session
 
 Connect to the database and register your models:
@@ -125,7 +151,7 @@ db = uni_db.Uni.open("./my_graph")
 session = UniSession(db)
 
 # Register all models
-session.register(Person, Company, FriendshipEdge)
+session.register(Person, Company, Employee, Document, FriendshipEdge)
 
 # Create schema in database (labels, properties, indexes, constraints)
 session.sync_schema()
@@ -159,8 +185,8 @@ session.commit()
 ### Read
 
 ```python
-# By vertex ID
-person = session.get(Person, vid=12345)
+# By vertex ID (None if there is no such vertex)
+person = session.get(Person, vid=alice.vid)
 
 # By unique property
 person = session.get(Person, email="alice@example.com")
@@ -196,7 +222,7 @@ RETURN key, ids
 ### Delete
 
 ```python
-session.delete(alice)
+session.delete(users[0])
 session.commit()
 ```
 
@@ -300,8 +326,30 @@ run the query with `all()` and act on the returned instances instead.
 ### Vector, Sparse & Hybrid Search
 
 The query builder wraps uni's retrieval procedures, so you stay in typed, model-bound code instead
-of hand-writing Cypher. These examples use the `Document` model defined under
-[Working with Vectors](#working-with-vectors).
+of hand-writing Cypher. These examples use the `Document` model defined under [Vectors](#vectors).
+
+```python
+# Your embedding model produces these; constant vectors stand in for it here
+query_vec = [0.1] * 1536
+sparse_vec = {1: 1.4, 7: 0.9}  # {term_id: weight}
+
+session.add_all([
+    Document(
+        title="Q3 report",
+        content="Quarterly revenue grew by a tenth",
+        year=2024,
+        embedding=query_vec,
+        splade=sparse_vec,  # saved as uni_db.SparseVector
+    ),
+    Document(
+        title="Travel policy",
+        content="Book trains rather than flights",
+        year=2019,
+        embedding=[0.1, -0.1] * 768,
+    ),
+])
+session.commit()
+```
 
 ```python
 # Dense vector search
@@ -339,7 +387,7 @@ are ranked. It is a predicate over the model's stored columns by bare name. `.fi
 different: it trims the `k` rows the search already returned, so it can leave fewer than `k`.
 
 ```python
-adults = (
+recent = (
     session.query(Document)
     .vector_search("embedding", query_vec, k=5, pre_filter="year >= 2020")
     .all()
@@ -369,13 +417,23 @@ for doc in hits:
 ## Creating Edges
 
 ```python
+bob = Person(name="Bob", email="bob@example.com")
+charlie = Person(name="Charlie", email="charlie@example.com")
+session.add_all([bob, charlie])
+session.commit()
+
 # Create edge with properties dict
-session.create_edge(alice, "FRIEND_OF", bob, {"since": 2020, "strength": 0.9})
+session.create_edge(alice, "FRIEND_OF", bob, {"since": date(2020, 1, 1), "strength": 0.9})
 
 # Create edge with edge model
 friendship = FriendshipEdge(since=date.today(), strength=0.8)
 session.create_edge(alice, "FRIEND_OF", charlie, friendship)
 ```
+
+Once the edge model is registered, a dict is checked and completed as an instance is: its
+values are converted, and a field you leave out gets its default (`strength` would be 1.0).
+An edge without `since`, or with a number for that date, is refused with pydantic's
+`ValidationError`. Of an edge type without a registered model, the dict is stored as it is.
 
 `session.create_edge` commits at once, in a transaction of its own; it does not wait for
 `session.commit()`. Both endpoints must already be saved (have a `vid`). To create several
@@ -408,17 +466,18 @@ people = session.cypher(
 ```python
 # Context manager (recommended)
 with session.transaction() as tx:
-    alice = Person(name="Alice", email="alice@example.com")
-    bob = Person(name="Bob", email="bob@example.com")
-    tx.add(alice)
-    tx.add(bob)
-    tx.create_edge(alice, "FRIEND_OF", bob)  # nodes added above are fine
+    dana = Person(name="Dana", email="dana@example.com")
+    erin = Person(name="Erin", email="erin@example.com")
+    tx.add(dana)
+    tx.add(erin)
+    # nodes added above are fine; `since` is required by FriendshipEdge
+    tx.create_edge(dana, "FRIEND_OF", erin, FriendshipEdge(since=date.today()))
     # Commits automatically, rolls back on exception
 
 # Manual transaction
 tx = session.begin()
 try:
-    tx.add(Person(name="Charlie", email="charlie@example.com"))
+    tx.add(Person(name="Frank", email="frank@example.com"))
     tx.commit()
 except Exception:
     tx.rollback()
@@ -433,7 +492,7 @@ Add custom logic at various points in the entity lifecycle:
 from uni_pydantic import before_create, after_create, before_update
 from datetime import datetime
 
-class Person(UniNode):
+class Account(UniNode):
     name: str
     created_at: datetime | None = None
     updated_at: datetime | None = None
@@ -445,43 +504,33 @@ class Person(UniNode):
 
     @after_create
     def log_creation(self):
-        print(f"Created person: {self.name}")
+        print(f"Created account: {self.name}")
 
     @before_update
     def update_timestamp(self):
         self.updated_at = datetime.now()
+
+# A model defined later is registered and synced the same way
+session.register(Account)
+session.sync_schema()
+session.add(Account(name="alice"))
+session.commit()  # prints "Created account: alice"
 ```
 
 ## Working with Vectors
 
+The `Document` model and its data come from [Vectors](#vectors) and
+[Vector, Sparse & Hybrid Search](#vector-sparse-hybrid-search). Besides the query builder,
+Cypher functions work on the same fields:
+
 ```python
-from uni_pydantic import SparseVector, Vector
-
-class Document(UniNode):
-    title: str
-    content: str
-    embedding: Vector[1536]  # OpenAI ada-002 dimensions
-    summary_vec: Vector[768] | None = None  # optional: a nullable vector column
-    splade: SparseVector[30522] | None = None  # learned-sparse term weights
-
-# Create with embedding
-doc = Document(
-    title="My Document",
-    content="...",
-    embedding=[0.1, 0.2, ...],  # 1536 floats
-    splade={1: 1.4, 7: 0.9},  # {term_id: weight}, saved as uni_db.SparseVector
-)
-session.add(doc)
-session.commit()
-
-# Vector search via Cypher
 similar_docs = session.cypher(
     """
     MATCH (d:Document)
     WHERE similar_to(d.embedding, $query_vec) > 0.8
     RETURN d.title as title
     """,
-    params={"query_vec": query_embedding}
+    params={"query_vec": query_vec}
 )
 ```
 
@@ -492,17 +541,20 @@ Use `list[Vector[N]]` for late-interaction (ColBERT) token embeddings, and `dict
 ```python
 from uni_pydantic import Vector
 
-class Document(UniNode):
+class Passage(UniNode):
     title: str
     tokens: list[Vector[96]]          # multi-vector -> list:vector:96
     section_scores: dict[str, float] = {}   # typed map -> map:string:float64
 
-doc = Document(
-    title="My Document",
+session.register(Passage)
+session.sync_schema()
+
+passage = Passage(
+    title="My Passage",
     tokens=[Vector[96]([0.1] * 96), Vector[96]([0.2] * 96)],
     section_scores={"intro": 0.9, "body": 0.7},
 )
-session.add(doc)
+session.add(passage)
 session.commit()
 ```
 
@@ -537,15 +589,16 @@ friends = Relationship("FRIEND_OF")  # No type hint
 ### 3. Batch Operations
 
 ```python
+batch = [Person(name=f"Batch{i}", email=f"batch{i}@example.com") for i in range(6)]
+
 # Good - single commit
-session.add_all([user1, user2, user3])
+session.add_all(batch[:3])
 session.commit()
 
-# Avoid - multiple commits
-session.add(user1)
-session.commit()
-session.add(user2)
-session.commit()
+# Avoid - one commit per node
+for person in batch[3:]:
+    session.add(person)
+    session.commit()
 ```
 
 ### 4. Use Transactions for Related Operations
@@ -553,11 +606,13 @@ session.commit()
 ```python
 # Commit creates the transaction's nodes before its edges, so an edge may
 # join nodes added in the same transaction (or nodes saved earlier)
+grace = Person(name="Grace", email="grace@example.com")
+heidi = Person(name="Heidi", email="heidi@example.com")
 with session.transaction() as tx:
-    for person in (alice, bob, charlie):
+    for person in (grace, heidi):
         tx.add(person)
-    tx.create_edge(alice, "FRIEND_OF", bob)
-    tx.create_edge(alice, "FRIEND_OF", charlie)
+    tx.create_edge(grace, "FRIEND_OF", heidi, FriendshipEdge(since=date.today()))
+    tx.create_edge(grace, "FRIEND_OF", bob, FriendshipEdge(since=date.today()))
     # All or nothing
 ```
 

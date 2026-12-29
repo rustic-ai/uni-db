@@ -1,6 +1,7 @@
 # RFC: 7.0.0 storage and search fixes, and 8.0.0 on Lance 16
 
-- **Status:** Part I approved 2026-12-26, in progress. Part II proposed.
+> **State on 2026-12-29:** Part I shipped in 7.0.0. Part II, Lance 16 for 8.0.0, is open.
+
 - **Date:** 2026-12-26
 - **Baseline:** main `c6e3f2aec` (Lance 14.0.2, DataFusion 54.1, Arrow 58.4, object_store 0.13 and 0.14)
 - **Target of part II:** Lance 16.0.0 (rc.3 today), DataFusion 55, Arrow 59

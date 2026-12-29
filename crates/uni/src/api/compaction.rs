@@ -6,7 +6,7 @@
 use uni_common::core::names;
 use uni_common::{Result, UniError};
 
-use super::UniInner;
+use super::{UniInner, storage_error};
 
 /// Facade for compaction operations.
 ///
@@ -20,6 +20,12 @@ impl Compaction<'_> {
     ///
     /// Automatically detects whether the name refers to a label or edge type
     /// by checking the schema.
+    ///
+    /// # Errors
+    ///
+    /// `LabelNotFound` if neither a label nor an edge type has the name
+    /// (`EdgeTypeNotFound` if an edge type has it in another case); a
+    /// compaction runs already; or storage fails.
     pub async fn compact(&self, name: &str) -> Result<uni_store::compaction::CompactionStats> {
         names::unjudged(self.compact_named(name)).await
     }
@@ -31,18 +37,19 @@ impl Compaction<'_> {
                 .storage
                 .compact_label(name)
                 .await
-                .map_err(UniError::Internal)
+                .map_err(storage_error)
         } else if schema.resolve_edge_type(name).is_some() {
             self.inner
                 .storage
                 .compact_edge_type(name)
                 .await
-                .map_err(UniError::Internal)
+                .map_err(storage_error)
+        } else if schema.label_in_other_case(name).is_none()
+            && schema.edge_type_in_other_case(name).is_some()
+        {
+            Err(schema.edge_type_not_found(name))
         } else {
-            Err(UniError::Internal(anyhow::anyhow!(
-                "No label or edge type named '{name}'{}",
-                schema.label_or_type_hint(name)
-            )))
+            Err(schema.label_not_found(name))
         }
     }
 

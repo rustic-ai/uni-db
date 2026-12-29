@@ -1,5 +1,7 @@
 # Lance 13 upgrade validation
 
+> **State on 2026-12-29:** Shipped in 5.0.0; replaced by Lance 14 in 5.2.0.
+
 Uni upgrades Lance, lance-index and lance-linalg from 11.0.0 to 13.0.0,
 and Arrow/Parquet from 58.3.0 to 58.4.1. DataFusion remains at 54.1.0.
 Lance 13 requires Arrow 58 and DataFusion 54; upgrading to newer major

@@ -1,5 +1,7 @@
 # Triage of issues #302–#317 (2026-10-23)
 
+> **State on 2026-12-29:** Worked through in 5.0.0. #317 is open.
+
 All 15 issues were filed on 2026-10-21 or 2026-10-22 against **uni-db 4.1.1**.
 At triage time it was the latest release and `main` was at 4.2.0, unreleased.
 The reports were investigated through the public API, in isolated worktrees

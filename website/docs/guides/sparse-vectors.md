@@ -1,5 +1,7 @@
 # Sparse Vector Search (SPLADE / Learned-Sparse)
 
+<!-- doc-run: cypher -->
+
 Uni supports **learned-sparse** retrieval — the family of models (SPLADE, BGE-M3's sparse head, and similar) that map text onto a high-dimensional but mostly-zero weight vector over the model's vocabulary. Each non-zero entry is a `(term_id, weight)` pair: the term id indexes into a term space (typically the tokenizer vocabulary) and the weight is the learned importance of that term for the document.
 
 This guide covers when to reach for sparse vs dense vectors, declaring a `sparse_vector(N)` property, creating a sparse index, inserting `{indices, values}` sparse vectors, auto-embedding a sparse column, and querying with `uni.sparse.query`.
@@ -23,10 +25,20 @@ Sparse retrieval sits between classic BM25 and dense vectors: it keeps the term-
 
 A sparse column has type `sparse_vector(N)`, where `N` is the **term-space cardinality** — the size of the index space the model emits, i.e. `max_term_id + 1`. For a vocabulary-based model this is the tokenizer vocabulary size (e.g. 30522 for BERT-style models, 250002 for BGE-M3's XLM-RoBERTa vocabulary).
 
+Open a database first. The Cypher statements below run with `session.run(...)`:
+
+```python
+import uni_db
+
+db = uni_db.Uni.temporary()  # or Uni.open("./my-graph")
+session = db.session()
+```
+
 === "Cypher"
     ```cypher
     CREATE LABEL Doc (
         content STRING,
+        lang    STRING,
         emb     SPARSE_VECTOR(30522)
     )
     ```
@@ -37,7 +49,8 @@ A sparse column has type `sparse_vector(N)`, where `N` is the **term-space cardi
 
     db.schema()
         .label("Doc")
-            .property("content", DataType::String)
+            .property("content", DataType::String)          // required
+            .property_nullable("lang", DataType::String)    // optional
             .property_nullable("emb", DataType::SparseVector { dimensions: 30522 })
         .apply()
         .await?;
@@ -87,30 +100,28 @@ db.schema()
 
 ## Step 3: Insert Sparse Vectors
 
-A sparse vector is two **equal-length** lists: `indices` are the term ids (each `< dimensions`) and `values` are their weights. Write it as an `{indices, values}` map literal, or pass it as a sparse vector parameter:
+A sparse vector is two **equal-length** lists: `indices` are the term ids (each `< dimensions`) and `values` are their weights. Write it as an `{indices, values}` map literal:
 
 ```cypher
 CREATE (:Doc {
     content: 'graph databases for semantic retrieval',
+    lang: 'en',
     emb: {indices: [42, 1337, 9001], values: [0.81, 0.44, 0.62]}
-})
-
-CREATE (:Doc {
-    content: 'graph databases for semantic retrieval',
-    emb: $emb
 })
 ```
 
-Either form is stored as the same sparse vector and is found by `uni.sparse.query` and `uni.search`. A map that is not exactly `{indices: [...], values: [...]}` with lists of equal length, non-negative integer ids and numeric weights is refused with a `TypeError`.
+or pass it as a sparse vector parameter:
 
 ```python
 tx = session.tx()
 tx.execute(
-    "CREATE (:Doc {content: 'graph databases for semantic retrieval', emb: $emb})",
-    {"emb": uni_db.SparseVector([42, 1337, 9001], [0.81, 0.44, 0.62])},
+    "CREATE (:Doc {content: 'learned sparse retrieval', lang: 'en', emb: $emb})",
+    {"emb": uni_db.SparseVector([42, 2048], [0.35, 0.7])},
 )
 tx.commit()
 ```
+
+Either form is stored as the same sparse vector and is found by `uni.sparse.query` and `uni.search`. A map that is not exactly `{indices: [...], values: [...]}` with lists of equal length, non-negative integer ids and numeric weights is refused with a `TypeError`.
 
 The two lists are positional: term `42` has weight `0.81`, term `1337` has weight `0.44`, and so on. Term ids do not need to be sorted (they are sorted on write, and the weights of a repeated id are summed), but they must be within `[0, dimensions)`.
 
@@ -200,8 +211,9 @@ ORDER BY score DESC
 
 Instead of supplying `{indices, values}` by hand, attach an embedding alias to the sparse index. On insert, Uni passes the source text through the aliased model's sparse head and stores the resulting sparse vector automatically.
 
-This also needs the `Doc.emb SPARSE_VECTOR(30522)` property from Step 1, and it replaces the Step 2 index rather than adding to it: create it instead of Step 2's `doc_sparse`, or drop that one first (`DROP INDEX doc_sparse`), since the two share a name.
+This also needs the `Doc.emb SPARSE_VECTOR(30522)` property from Step 1, and it replaces the Step 2 index rather than adding to it, since a property has one vector index: create it instead of Step 2's `doc_sparse`, or drop that one first (`DROP INDEX doc_sparse`).
 
+<!-- doc-run: skip reason="needs an embedding model" -->
 ```cypher
 CREATE VECTOR INDEX doc_sparse
 FOR (d:Doc) ON (d.emb)
@@ -235,6 +247,7 @@ db.schema()
 
 The `alias` must point at a model in your Uni-Xervo catalog whose task emits a sparse head. With an embedding configuration on the index you can also pass **text** as the query — Uni embeds it through the same model before scoring:
 
+<!-- doc-run: skip reason="needs an embedding model" -->
 ```cypher
 CALL uni.sparse.query('Doc', 'emb', 'semantic retrieval over graphs', 10)
 YIELD vid, score

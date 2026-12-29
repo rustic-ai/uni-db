@@ -1430,23 +1430,31 @@ mod tests {
         assert_eq!(arrow_to_value(&array, 0, None).unwrap(), value);
     }
 
-    /// An integer outside the 32 bits of an `Int32` or `Date` is refused: it
-    /// wrapped to another number once, and then became a null.
+    /// An integer outside the 32 bits of an `Int32` is refused: it wrapped to
+    /// another number once, and then became a null. A `Date` column holds the
+    /// same 32 bits of days, but takes dates only and refuses every number.
     #[test]
     fn a_number_out_of_range_is_refused() {
-        for declared in [DataType::Int32, DataType::Date] {
+        let date = |days_since_epoch| Value::Temporal(TemporalValue::Date { days_since_epoch });
+        let int32 = |number| Value::Int(i64::from(number));
+        let limits = [i32::MAX, i32::MIN, 42];
+        let beyond = [i64::from(i32::MAX) + 1, i64::from(i32::MIN) - 1, i64::MAX];
+        let numbers = limits.map(i64::from).into_iter().chain(beyond);
+        for (declared, held, refused) in [
+            (DataType::Int32, limits.map(int32), beyond.to_vec()),
+            (DataType::Date, limits.map(date), numbers.collect()),
+        ] {
             let extractor = PropertyExtractor::new("x", &declared);
-            for number in [i64::from(i32::MAX), i64::from(i32::MIN), 42] {
-                let value = Value::Int(number);
+            for value in held {
                 let column = extractor
                     .build_column(1, &[false], |_| Some(&value))
                     .unwrap();
                 assert_eq!(
                     arrow_to_value(column.as_ref(), 0, Some(&declared)).unwrap(),
-                    declared.declared_form(value)
+                    value
                 );
             }
-            for number in [i64::from(i32::MAX) + 1, i64::from(i32::MIN) - 1, i64::MAX] {
+            for number in refused {
                 let value = Value::Int(number);
                 let refused = extractor.build_column(1, &[false], |_| Some(&value));
                 assert!(refused.is_err(), "{declared:?} {number}: {refused:?}");

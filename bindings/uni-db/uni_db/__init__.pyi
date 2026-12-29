@@ -408,12 +408,12 @@ class UniTriggerRejectedError(UniError):
     trigger: str
     reason: str
 
-class UniLocyCompileError(UniError):
+class UniLocyCompileError(UniQueryError):
     """Locy program compilation error."""
 
     ...
 
-class UniLocyRuntimeError(UniError):
+class UniLocyRuntimeError(UniQueryError):
     """Locy program runtime error."""
 
     ...
@@ -2084,7 +2084,12 @@ class SessionLocyBuilder:
     def profile(self) -> tuple[LocyResult, LocyProfileOutput]: ...
 
 class Params:
-    """Session-scoped parameter store, returned by ``Session.params()``."""
+    """Session-scoped parameter store, returned by ``Session.params()``.
+
+    Every statement of the session reads a value as ``$session.<key>``, also in
+    its transactions and from its prepared statements, as it is when the
+    statement starts. A dict bound as the parameter ``session`` wins key by key.
+    """
 
     def set(self, key: str, value: Any) -> None: ...
     def get(self, key: str) -> Any | None: ...
@@ -2682,7 +2687,9 @@ class LocyConfig:
     @property
     def max_iterations(self) -> int: ...
     @property
-    def timeout_secs(self) -> float: ...
+    def timeout_secs(self) -> float | None: ...
+    @property
+    def allow_partial(self) -> bool: ...
     @property
     def max_explain_depth(self) -> int: ...
     @property
@@ -2827,11 +2834,20 @@ class CypherCommandResult:
 # =============================================================================
 
 class HookContext:
-    """Context passed to session hooks before/after query execution."""
+    """
+    What a session's query hooks are told of a statement.
+
+    Hooks receive the attributes as the keys of a dict (``ctx["query_text"]``).
+    ``before_query`` gets ``params``, the parameters of the statement;
+    ``after_query`` gets ``outcome`` instead: ``"completed"``, ``"failed"`` or
+    ``"cancelled"``.
+    """
 
     session_id: str
     query_text: str
     query_type: str
+    params: dict[str, Any]
+    outcome: str | None
 
 class CommitHookContext:
     """Context passed to session hooks before/after transaction commit."""
@@ -4235,8 +4251,10 @@ class UniPropertyChangeBlockedError(UniError):
 
     ``blockers`` names everything in the way: an index, constraint or
     generated column on the property, a fork, rows that have a value under the
-    new name already. Nothing was changed. ``change`` is ``"rename"`` or
-    ``"drop"``, and ``entity`` the label or edge type.
+    new name already. Nothing was changed. ``change`` is ``"rename"``,
+    ``"drop"`` or ``"declare"``, and ``entity`` the label or edge type. A
+    declaration is refused while an open transaction reads a value, replaced
+    since, that the declared type cannot hold.
     """
 
     entity: str

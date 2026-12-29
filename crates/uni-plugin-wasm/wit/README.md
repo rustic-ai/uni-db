@@ -1,9 +1,9 @@
 # `uni-plugin-wasm` WIT worlds
 
 Component Model contracts for the uni-db plugin framework's WASM
-loader. Per the M6 plan, one package (`uni:plugin@0.1.0`) carries
-four worlds: `scalar-plugin`, `aggregate-plugin`, `procedure-plugin`,
-`lua-host`.
+loader. One package (`uni:plugin@0.1.0`) carries four worlds:
+`scalar-plugin`, `aggregate-plugin`, `procedure-plugin` and
+`algorithm-plugin`.
 
 ## Binding generation
 

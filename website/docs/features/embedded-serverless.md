@@ -43,3 +43,5 @@ Uni runs as a library inside your application process. There is no separate serv
 ## When To Use
 
 Choose embedded mode when you want predictable latency and minimal ops. If you need multi-tenant hosted access or cross-region write scaling, use a separate managed system.
+
+For running a store in production (backups, disk space, monitoring), see [Operations](../guides/operations.md); for object stores, [Storage & Cloud Durability](storage-cloud.md); for several processes, [Concurrency](../concepts/concurrency.md).

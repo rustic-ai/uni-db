@@ -1,5 +1,7 @@
 # `REQUIRE`: a definitional threshold for recursive Locy rules (#265)
 
+> **State on 2026-12-29:** Shipped in 4.0.0.
+
 **Status:** implemented. Closes the expressiveness half of issue #265; the
 warning and documentation halves shipped in the preceding commit
 (`feat(locy): warn when a post-FOLD WHERE cannot constrain its own recursion`).

@@ -1,5 +1,67 @@
 # Locy Language Guide
 
+## Program Structure
+
+A program is an optional `MODULE` line, any `USE` lines, and then rules, models, commands and
+Cypher statements, one after another with no separator (a `;` is a parse error):
+
+```locy
+CREATE RULE knows AS
+MATCH (a:Person)-[:KNOWS]->(b:Person)
+YIELD KEY a, KEY b
+
+/* A command: it reads the facts the rule derived. */
+QUERY knows WHERE a.name = 'Alice' RETURN b.name AS friend
+
+MATCH (p:Person) RETURN count(p) AS people   // a Cypher statement is a command too
+```
+
+- Comments are `// to the end of the line` and `/* a block */`. `--` starts no comment.
+- The place of a rule does not matter: every rule of the program is known to every other rule and
+  to every command. The commands run in the order they are written.
+- A Cypher statement ends where the next Locy statement starts. Two Cypher statements in a row are
+  read as one; put a Locy command between them, or run them in two calls.
+- `UNION` combines plain Cypher queries only. To combine rules, give several `CREATE RULE` clauses
+  one name (see [Overloaded Rules](rule-semantics.md#overloaded-rules)).
+- A name nobody knows is refused before anything runs: an unknown function is a parse error, an
+  unknown rule a compile error.
+
+### Names
+
+A name is a letter or `_` followed by letters, digits and `_`; any other name goes in backticks.
+Ten words are reserved for Locy and need backticks as the name of a rule, module, `ALONG` or
+`FOLD` value, or generator output, and as the variable of an `IS` reference or a `DERIVE` pattern:
+
+`RULE`, `ALONG`, `PREV`, `FOLD`, `BEST`, `DERIVE`, `ASSUME`, `ABDUCE`, `QUERY`, `MODEL`
+
+```locy
+CREATE RULE `model` AS
+MATCH (a:Asset)
+YIELD KEY a
+
+QUERY `model` RETURN a.name AS name
+```
+
+They are free as a variable of `MATCH` and as an `AS` alias. The other keywords (`REQUIRE`,
+`PRIORITY`, `MODULE`, `USE`, `NEW`, `PROB`, ...) are not reserved.
+
+### Parameters
+
+`$name` reads a parameter of the call, in a rule and in a command alike. `$session.<key>` reads a
+value set once for the session with `session.params().set(key, value)`:
+
+```locy
+CREATE RULE mine AS
+MATCH (d:Doc)
+WHERE d.tenant = $session.tenant AND d.score >= $min_score
+YIELD KEY d
+```
+
+Every program of the session sees its values as they are when it starts, in a transaction
+(`tx.locy`) and as a prepared program too. A map given with the call,
+`{"session": {"tenant": "acme"}}`, wins over them, key by key. A parameter that was not given is an
+error (`ParameterMissing`), not a null.
+
 ## Rule Definition
 
 <!-- doc-check: skip reason="rule grammar notation, not a rule" -->
@@ -17,7 +79,46 @@ YIELD ...
 
 The first `WHERE` filters rows before aggregation. The second `WHERE` (after `FOLD`) filters aggregated groups — e.g., `WHERE count >= 3`.
 
+A rule has one `MATCH`; write several patterns with commas (`MATCH (a:Node), (b:Node)`). The
+conditions of a `WHERE` are separated by `,` or `AND`, which mean the same. `OR` and `XOR` combine
+ordinary expressions only: to say "`x IS r1` or `x IS r2`", write two clauses of one name.
+
+## YIELD
+
+`YIELD` names the columns of the rule's facts, and `KEY` marks those that identify a fact:
+
+```locy
+CREATE RULE large_transfer AS
+MATCH (a:Account)-[t:TRANSFER]->(b:Account)
+WHERE t.amount > 1000
+YIELD KEY a, KEY b, t.amount AS amount
+```
+
+- `KEY` marks one item. `YIELD KEY a, b` has one `KEY`, `a`.
+- A column takes its name from `AS`, or from the variable or property it reads (`t.amount` is
+  column `amount`). Give a computed column a name with `AS`; other rules can read it only by name.
+- A fact is a whole row, not a key. Two transfers of 2000 and 3000 between the same accounts are
+  two facts here, and two of 2000 are one: a row derived twice is one fact
+  (see [Which Rows Are One Fact](rule-semantics.md#which-rows-are-one-fact)).
+- `KEY` is what `FOLD` groups by, what `BEST BY` and `PRIORITY` choose within, and what an `IS NOT`
+  compares. A rule without these is not reduced to one row per `KEY`.
+- `FOLD` aggregates the matched rows, before equal rows become one: two transfers of 2000 sum to
+  4000.
+
 ## Rule References
+
+A condition of a rule's `WHERE` can test or read another rule:
+
+| Form | Negated | Meaning |
+|---|---|---|
+| `x IS r` | `x IS NOT r`, `NOT x IS r` | `x` is the first column of a fact of `r` |
+| `x IS r TO y` | `x IS NOT r TO y`, `NOT x IS r TO y` | `x`, `y` are the first two columns |
+| `(x, y, v) IS r` | `(x, y) IS NOT r`, `NOT (x, y) IS r` | the columns in order |
+| `(x, y) IS r TO z` | `(x, y) IS NOT r TO z`, `NOT (x, y) IS r TO z` | as `(x, y, z) IS r` |
+
+A positive reference is a join: the row goes on **once for each fact it matches**. With
+`r(KEY a, KEY b)`, `x IS r` keeps one row for each `b` of `x`, which a `FOLD` then counts. If only
+"has any" matters, fold with `COUNT(DISTINCT ...)`, or reference a rule whose only `KEY` is `x`.
 
 ### Unary
 
@@ -119,6 +220,29 @@ YIELD KEY a, s1, s2
 
 (Before this rule the first reference in the `WHERE` silently won, so swapping two conditions
 changed the answer.)
+
+### Generators
+
+A generator is a function of a plugin that returns any number of rows. In a `WHERE` it binds its
+outputs, once per returned row:
+
+```locy
+CREATE RULE slot AS
+MATCH (m:Machine)
+WHERE myplugin.range(m.capacity) -> (i)
+YIELD KEY m, KEY i
+```
+
+- The row is repeated for each tuple the generator returns, and dropped when it returns none. The
+  outputs are plain values, to be used in any later clause of the rule.
+- An argument may read what `MATCH`, a positive `IS` reference or another generator binds, in any
+  order. Generators that need each other's outputs are the compile error `GeneratorCycle`.
+- An output variable that something else binds is a test: the tuple stays when the values are equal.
+- `->` makes the difference: `myplugin.check(m.capacity)` without it is an ordinary condition.
+
+Uni has no built-in generator. A plugin written in Rust registers one with `locy_generator`; see
+[Authoring Rust plugins](../plugins/authoring-rust.md). A name that no plugin provides is an error
+when the rule runs (`generator 'x' is not registered`).
 
 ## Expression Functions in Rules
 
@@ -236,8 +360,15 @@ DERIVE flag_accounts
 ## Derivation Commands
 
 ```locy
-DERIVE reachable WHERE a.name = 'Alice'
+DERIVE infer_risk WHERE a.name = 'Alice'
 ```
+
+The command names a rule with a `DERIVE` clause. A `YIELD` rule describes no writes: `DERIVE` of
+one writes nothing and reports `affected: 0`. `affected` counts the edges written.
+
+`DERIVE` in `tx.locy(...)` writes into the transaction. `session.locy(...)` writes nothing to the
+database: it returns the writes as a `derived_fact_set` for `tx.apply(...)`; see
+[Applying derived facts](advanced/derive-assume-abduce.md#applying-the-writes-of-a-session-program).
 
 ## Hypothetical Reasoning
 

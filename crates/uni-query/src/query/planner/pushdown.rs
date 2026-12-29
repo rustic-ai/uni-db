@@ -56,7 +56,7 @@ pub(super) enum Edit {
     /// Keep only relationships of these types.
     EdgeTypes(Vec<u32>),
     /// Scan the nodes with any of these labels instead of all nodes.
-    LabelUnion(Vec<String>),
+    LabelUnion(Vec<LabelBranch>),
     /// Read the nearest neighbours of `query` instead of the whole label.
     Knn { property: String, query: Expr },
 }
@@ -326,19 +326,11 @@ impl QueryPlanner {
                 edge_type_ids.retain(|id| ids.contains(id));
                 true
             }
-            (
-                Edit::LabelUnion(labels),
-                site @ LogicalPlan::ScanAll {
-                    optional: false, ..
-                },
-            ) => {
-                self.scan_labels_instead(site, &labels);
-                true
-            }
-            // One label is one scan, which may null-extend. A union of
-            // optional scans would emit a NULL row for every empty branch.
-            (Edit::LabelUnion(labels), site @ LogicalPlan::ScanAll { .. }) if labels.len() == 1 => {
-                self.scan_labels_instead(site, &labels);
+            // Optional scans emit a NULL row for every label without a node, as
+            // those of `OPTIONAL MATCH (n:A|B)` do; `plan_where_clause` closes
+            // the clause above them.
+            (Edit::LabelUnion(branches), site @ LogicalPlan::ScanAll { .. }) => {
+                scan_labels_instead(site, &branches);
                 true
             }
             (Edit::Knn { property, query }, site @ LogicalPlan::Scan { .. }) => {
@@ -370,17 +362,34 @@ impl QueryPlanner {
     /// Narrows the scan or step a label or type disjunction names.
     ///
     /// `n:A OR n:B` and `type(r) = 'A' OR type(r) = 'B'` mean the inline
-    /// `(n:A|B)` and `[r:A|B]`, which read only those labels and types.
+    /// `(n:A|B)` and `[r:A|B]`, which read only those labels and types. A single
+    /// `n:A` is taken too where a plugin serves `A`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::label_branches`].
     pub(super) fn place_disjunction(
         &self,
         plan: &mut LogicalPlan,
         conjunct: &Expr,
         vars: &[VariableInfo],
         reader: Reader<'_>,
-    ) -> bool {
-        vars.iter().any(|var| {
+    ) -> Result<bool> {
+        for var in vars {
             if let Some(labels) = try_label_or_to_union(conjunct, &var.name) {
-                return self.place(plan, &var.name, reader, Edit::LabelUnion(labels));
+                let branches = self.label_branches(&labels)?;
+                return Ok(self.place(plan, &var.name, reader, Edit::LabelUnion(branches)));
+            }
+            // `n:A` stays a filter over all nodes, but the nodes that a plugin
+            // serves are not among those.
+            if let Expr::LabelCheck { expr, labels } = conjunct
+                && matches!(&**expr, Expr::Variable(name) if *name == var.name)
+                && let [label] = labels.as_slice()
+                && self.env.schema.resolve_label(label).is_none()
+            {
+                let branches = self.label_branches(labels)?;
+                return Ok(branches.iter().any(|branch| branch.id.is_some())
+                    && self.place(plan, &var.name, reader, Edit::LabelUnion(branches)));
             }
             let ids: Option<Vec<u32>> =
                 try_type_or_to_union(conjunct, &var.name).and_then(|types| {
@@ -389,8 +398,11 @@ impl QueryPlanner {
                         .map(|t| self.env.schema.resolve_edge_type(t).map(|meta| meta.id))
                         .collect()
                 });
-            ids.is_some_and(|ids| self.place(plan, &var.name, reader, Edit::EdgeTypes(ids)))
-        })
+            if ids.is_some_and(|ids| self.place(plan, &var.name, reader, Edit::EdgeTypes(ids))) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Moves `conjunct` below a procedure call whose results it does not read,
@@ -419,51 +431,19 @@ impl QueryPlanner {
         }
         true
     }
+}
 
-    /// Replaces a `ScanAll` with a union of one scan per label.
-    fn scan_labels_instead(&self, site: &mut LogicalPlan, labels: &[String]) {
-        let LogicalPlan::ScanAll {
-            variable,
-            filter,
-            optional,
-        } = std::mem::replace(site, LogicalPlan::Empty)
-        else {
-            unreachable!("the caller matched a ScanAll");
-        };
-        // With an undeclared label, or labels whose properties differ, every
-        // branch reads the main table, so all have one schema. Otherwise the
-        // union's branches disagree about columns (rustic-ai/uni-db#62).
-        let share_schema = self.label_branches_share_property_schema(labels);
-        let branch = |label: &String| {
-            let declared = share_schema
-                .then(|| self.env.schema.resolve_label(label))
-                .flatten();
-            match declared {
-                Some(meta) => LogicalPlan::Scan {
-                    label_id: meta.id,
-                    labels: vec![label.clone()],
-                    variable: variable.clone(),
-                    filter: filter.clone(),
-                    optional,
-                },
-                None => LogicalPlan::ScanMainByLabels {
-                    labels: vec![label.clone()],
-                    variable: variable.clone(),
-                    filter: filter.clone(),
-                    optional,
-                },
-            }
-        };
-        *site = labels
-            .iter()
-            .map(branch)
-            .reduce(|left, right| LogicalPlan::Union {
-                left: Box::new(left),
-                right: Box::new(right),
-                all: false,
-            })
-            .expect("a disjunction has labels");
-    }
+/// Replaces a `ScanAll` with a union of one scan per label.
+fn scan_labels_instead(site: &mut LogicalPlan, branches: &[LabelBranch]) {
+    let LogicalPlan::ScanAll {
+        variable,
+        filter,
+        optional,
+    } = std::mem::replace(site, LogicalPlan::Empty)
+    else {
+        unreachable!("the caller matched a ScanAll");
+    };
+    *site = scan_any_label(branches, &variable, filter, optional);
 }
 
 /// Replaces a `Scan` with a top-K `VectorKnn`, for `n.property ~= query`.

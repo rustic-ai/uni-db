@@ -1,7 +1,8 @@
 # Rust API Reference
 
 Reference for the current Uni 7.0.2 source API. Consult Rustdoc for the full
-public surface; this page explains the main types and workflows.
+public surface; this page explains the main types and workflows. [Errors](errors.md) lists every
+variant of `UniError`, [Configuration](configuration.md) every field of `UniConfig`.
 
 ## Quick Start
 
@@ -13,13 +14,14 @@ async fn main() -> uni_db::Result<()> {
     // Open or create a database
     let db = Uni::open("./my-graph").build().await?;
 
-    // Define schema
+    // Define the schema. `property` declares a value that every write must
+    // supply, `property_nullable` one that may be left out.
     db.schema()
         .label("Person")
             .property("name", uni_db::DataType::String)
-            .property("age", uni_db::DataType::Int64)
+            .property_nullable("age", uni_db::DataType::Int64)
         .edge_type("KNOWS", &["Person"], &["Person"])
-            .property("since", uni_db::DataType::Date)
+            .property_nullable("since", uni_db::DataType::Date)
         .apply()
         .await?;
 
@@ -93,6 +95,7 @@ let db = Uni::temporary().build().await?;
 |--------|---------|-------------|
 | `session()` | `Session` | Create a new session. Cheap, sync, infallible. |
 | `session_template()` | `SessionTemplateBuilder` | Create a pre-configured session factory. |
+| `session_with_credentials(creds)` | `Result<Session>` | A session for the principal that the registered `AuthProvider`s make of `Credentials`. `AuthenticationFailed` if none accepts them. Authorization policies judge its statements by that principal. |
 | `schema()` | `SchemaBuilder` | Start building schema changes. |
 | `rules()` | `RuleRegistry` | Access global Locy rule registry. |
 
@@ -117,6 +120,10 @@ let db = Uni::temporary().build().await?;
 | `compaction()` | `Compaction` | Access compaction operations. |
 | `indexes()` | `Indexes` | Access index management operations. |
 | `functions()` | `Functions` | Access custom Cypher function management. |
+| `recovery_trigger_skips()` | `Vec<RecoveryTriggerSkip>` | Triggers that did not fire for the commits this open recovered from the write-ahead log, and why. |
+| `periodic_schedule(id, schedule)` | `Result<()>` | Run a registered `BackgroundJobProvider` on a `Schedule`, as `CALL uni.periodic.schedule` does. |
+| `periodic_cancel(&id)` | `Result<bool>` | Cancel a scheduled job; whether there was one. |
+| `periodic_list()` | `Vec<SchedulerJobRecord>` | Every known job and its state. |
 
 ### Forks (admin)
 
@@ -132,7 +139,19 @@ All `async`. Forks are created and opened through `Session::fork`.
 | `list_fork_tags(fork)` | `Result<Vec<String>>` | This fork's tags; never another fork's tag of the same name. |
 | `diff_fork_primary(fork)` / `diff_forks(a, b)` | `Result<ForkDiff>` | Content diff against primary or another fork. Edited rows pair into `changed` by `(label, ext_id)`, and by inherited VID / EID when one side is the other's ancestor. |
 | `promote_from_fork(fork, &patterns)` | `Result<PromoteReport>` | Apply fork changes to primary in one transaction. `ReadOnly` on a read-only handle. |
-| `promote_from_fork_with_options(fork, &patterns, &options)` | `Result<PromoteReport>` | As above, with `PromoteOptions` (conflict policy). |
+| `promote_from_fork_with_options(fork, &patterns, &options)` | `Result<PromoteReport>` | As above, with `PromoteOptions`. |
+
+`PromotePattern::label(name)` and `PromotePattern::edge_type(name)` select rows;
+`.where_clause(expr)` narrows them by a Cypher condition over `n`, or over `r`, `a` and `b`.
+
+**`PromoteOptions`:**
+
+| Constructor or setter | Effect |
+|--------|-------------|
+| `insert_only()`, `default()` | Only add rows that primary lacks. What `promote_from_fork` does. |
+| `with_upsert()` | Update a vertex that primary has under the same label and `ext_id`. The fork's row wins. |
+| `with_merge()` | As `with_upsert()`; also delete on primary what the fork deleted, and find rows that both sides changed since the fork. |
+| `on_conflict(policy)` | For such a row: `ConflictPolicy::Skip` (default) keeps primary's, `ConflictPolicy::Overwrite` takes the fork's. |
 
 ### Plugins
 
@@ -183,6 +202,7 @@ let db = Uni::open("./my-graph")
 |--------|-------------|
 | `schema_file(path)` | Declare the schema in a JSON file (the form of `catalog/schema.json`) when the database opens, as `load_schema` does. The file is decoded strictly: a key the format lacks fails `build()`, as do an unreadable file, a refused declaration, and a `read_only()` handle. |
 | `config(config)` | Set `UniConfig` options (includes `strict_schema`, timeouts, cache, etc.). |
+| `function(name, f)` | Register a scalar function before the database opens, as `db.functions().register(name, f)` does afterwards. Needed when the predicate of a trigger calls it: recovery fires triggers during the open. |
 | `read_only()` | Open in read-only mode (no writer created). |
 | `set_aside_stale_wal()` | Hybrid mode: when the local WAL belongs to an earlier writer of the store (`UniError::StaleWal`), move it to `wal_set_aside/` and open. |
 | `write_lease(lease)` | Set write lease strategy for multi-agent access. |
@@ -261,6 +281,7 @@ let session2 = session.clone();
 | `locy(program)` | `Result<LocyResult>` | Evaluate a Locy program with default configuration. |
 | `locy_with(program)` | `LocyBuilder` | Build a parameterized Locy evaluation. |
 | `compile_locy(program)` | `Result<CompiledProgram>` | Compile without executing (uses session's rule registry). |
+| `compile_locy_with_config(program, &config)` | `Result<CompiledProgram>` | The same under a `LocyConfig`, whose compile-time settings such as `neural_predicates_preview` then apply. |
 
 ### Rule Management
 
@@ -275,14 +296,23 @@ let session2 = session.clone();
 | `tx()` | `Result<Transaction>` | Create a new transaction. Fails if session is pinned or another write context is active. |
 | `tx_with()` | `TransactionBuilder` | Build a transaction with `.timeout()` and `.isolation()` options. |
 | `scratch()` | `Result<Transaction>` | Like `tx()`, but `commit()` is refused, so its writes are always discarded. |
-| `transact_with_retry(opts, f)` | `Result<T>` | Run `f` (`\|tx\| Box::pin(async move { ... })`) in a fresh transaction and commit, retrying on a retriable conflict per `RetryOptions`. |
+| `transact_with_retry(opts, f)` | `Result<T>` | Run `f` (`\|tx\| Box::pin(async move { ... })`) in a fresh transaction and commit, retrying on a [retriable error](errors.md#retrying) per `RetryOptions`. |
 | `execute_with_retry(cypher)` | `Result<ExecuteResult>` | One mutation with the default retry policy. |
+
+**`RetryOptions`:**
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `max_attempts` | `u32` | 5 | Attempts, the first included. 1 switches retrying off. |
+| `base_backoff` | `Duration` | 200 µs | Wait before the second attempt; doubles with each one. |
+| `max_backoff` | `Duration` | 50 ms | Longest wait. |
+| `jitter` | `f64` | 0.5 | Random part of each wait, as a fraction from 0 to 1. |
 
 ### Forks and Maintenance
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `fork(name)` | `ForkBuilder` | Open or create a fork; `.ttl(..)`, then `.await`. Returns a forked `Session`. |
+| `fork(name)` | `ForkBuilder` | Open or create a fork, then `.await`. `.new_()` demands a new one (`ForkAlreadyExists` otherwise), `.ttl(duration)` limits the life of a new one. Returns a forked `Session`. |
 | `fork_schema()` | `ForkSchemaBuilder` | Fork-local schema additions on a forked session. |
 | `is_forked()` | `bool` | Whether this session is scoped to a fork. |
 | `flush()` | `Result<()>` | Flush this session's database (on a fork, the fork's) to storage. Needs the `write` verb when an `AuthzPolicy` is registered. |
@@ -294,10 +324,11 @@ let session = db.session();
 session.params().set("tenant", 42);
 session.params().set("region", "us-east");
 
-// Parameters are auto-merged into queries and Locy programs as
-// $session.tenant, $session.region
+// Every statement of the session reads them as $session.tenant, $session.region
 let rows = session.query("MATCH (n) WHERE n.tenant = $session.tenant RETURN n").await?;
 ```
+
+Statements of a transaction, prepared statements and Locy programs read them too, each as they are when it starts. A map bound as the parameter `session` wins key by key; another value under that name is refused with `InvalidArgument` while the session has parameters.
 
 | Method | Returns | Description |
 |--------|---------|-------------|
@@ -372,6 +403,9 @@ Deprecated: register hooks with `Uni::add_plugin(uni_plugin_host::hooks::Builtin
 | `cancel()` | `()` | Cancel all in-flight queries and Locy evaluations. Session remains usable after. |
 | `cancellation_token()` | `CancellationToken` | Get a clone of the session's cancellation token. |
 | `cancel_handle()` | `SessionCancelHandle` | A handle that cancels the session's queries without access to the session, for a session kept behind a lock. |
+| `with_principal(principal)` | `Self` | The session for a `Principal` that your own code has authenticated. |
+| `principal()` | `Option<&Arc<Principal>>` | Whom the session acts for; `None` is anonymous. |
+| `set_replacement_scans(enabled)` | `()` | Whether reads of this session, and of its clones, find labels that a plugin's `ReplacementScanProvider` serves. |
 
 ---
 
@@ -574,6 +608,9 @@ DERIVE commands and Cypher write commands apply to the transaction's private L0 
 | `appender(label)` | `AppenderBuilder` | Create a streaming appender for a single label. |
 | `bulk_insert_vertices(label, props)` | `Result<Vec<Vid>>` | Bulk insert vertices to the tx L0. Returns allocated VIDs. |
 | `bulk_insert_edges(type, edges)` | `Result<()>` | Bulk insert edges to the tx L0. |
+| `bulk_insert_vertices_labeled(&labels, props)` | `Result<Vec<Vid>>` | As `bulk_insert_vertices`, for vertices with several labels. |
+| `update_vertex_properties(label, vid, props)` | `Result<()>` | Replace all properties of one vertex. |
+| `delete_vertex_by_vid(label, vid)` | `Result<()>` | Delete one vertex. |
 
 ### Prepared Statements
 
@@ -649,9 +686,9 @@ Define labels, edge types, properties, and indexes with a fluent API. Changes ar
 db.schema()
     .label("Person")
         .property("name", DataType::String)
-        .property("age", DataType::Int64)
+        .property_nullable("age", DataType::Int64)
         .property_nullable("email", DataType::String)
-        .vector("embedding", 1536)
+        .property_nullable("embedding", DataType::Vector { dimensions: 1536 })
         .index("name", IndexType::Scalar(ScalarType::BTree))
     .label("Document")
         .property("title", DataType::String)
@@ -662,6 +699,10 @@ db.schema()
     .apply()
     .await?;
 ```
+
+`property` and `vector` declare a value that every write must supply: a node without it is
+refused with `UniError::Constraint`. Declare one that may be missing with
+`property_nullable`.
 
 **`SchemaBuilder` methods:**
 
@@ -679,7 +720,7 @@ db.schema()
 |--------|---------|-------------|
 | `property(name, data_type)` | `Self` | Add a required property. |
 | `property_nullable(name, data_type)` | `Self` | Add a nullable property. |
-| `vector(name, dimensions)` | `Self` | Add a vector property (shorthand for `DataType::Vector`). |
+| `vector(name, dimensions)` | `Self` | Add a required vector property (shorthand for `property` with `DataType::Vector`). |
 | `index(property, index_type)` | `Self` | Add an index on a property. |
 | `unique(&[properties])` | `Self` | Declare a UNIQUE constraint `{label}_{properties}_unique`, recorded with the rest of the batch; `apply` fails with `UniError::Constraint` and records nothing when existing vertices break it. Applying it again is a no-op. |
 | `done()` | `SchemaBuilder` | Return to the parent builder. |
@@ -848,7 +889,6 @@ let vids = writer.insert_vertices("Person", vec![
 ]).await?;
 
 writer.insert_edges("KNOWS", vec![
-    // `since` is declared with `.property(..)`, so NOT NULL: every edge needs it.
     EdgeData::new(vids[0], vids[1], HashMap::from([("since".into(), Value::from("2020-01-01"))])),
 ]).await?;
 
@@ -869,6 +909,7 @@ tx.commit().await?;
 | `validate_constraints(bool)` | Validate NOT NULL, UNIQUE, CHECK constraints (default: true). |
 | `max_buffer_size_bytes(n)` | Trigger checkpoint when buffer exceeds this (default: 1 GB). |
 | `on_progress(callback)` | Set progress callback. |
+| `skip_before_triggers(bool)` | Load even though a synchronous before-trigger watches what the load writes, without running it. By default such a load is refused with `BulkLoadBlockedByTrigger`. |
 | `build()` | Build the `BulkWriter`. Returns `Result<BulkWriter>`. |
 
 **`BulkWriter` methods:**
@@ -892,6 +933,8 @@ tx.commit().await?;
 | `index_build_duration` | `Duration` | Time spent rebuilding indexes. |
 | `index_task_ids` | `Vec<String>` | Background index task IDs (async mode). |
 | `indexes_pending` | `bool` | True if index builds are running in background. |
+| `load_id` | `String` | The load's id, for `Uni::bulk_load_applied`. |
+| `warnings` | `Vec<String>` | Steps after the commit that failed. The load is applied; the next open or the index worker completes them. |
 
 ### StreamingAppender
 
@@ -924,6 +967,7 @@ tx.commit().await?;
 | `defer_vector_indexes(bool)` | `true`: the label's vector indexes are rebuilt in the background after `finish()` (default: before `finish()` returns). |
 | `defer_scalar_indexes(bool)` | The same for every other index. |
 | `max_buffer_size_bytes(n)` | Max buffer size before checkpoint. |
+| `skip_before_triggers(bool)` | As on `BulkWriterBuilder`. |
 | `build()` | Build the `StreamingAppender`. Returns `Result<StreamingAppender>`. |
 
 **`StreamingAppender` methods:**
@@ -1029,6 +1073,7 @@ for warning in result.warnings() {
 |--------|---------|-------------|
 | `metrics()` | `&QueryMetrics` | Execution metrics (timing, row counts). |
 | `derived()` | `Option<&DerivedFactSet>` | Derived facts from DERIVE commands. |
+| `notices()` | `Vec<String>` | Texts beside `warnings()`: a bound that cut an `ABDUCE`, and the warnings of the Cypher statements. |
 | `into_inner()` | `uni_locy::LocyResult` | Unwrap, discarding metrics. |
 | `into_parts()` | `(LocyResult, QueryMetrics)` | Decompose into parts. |
 | *Deref* | `uni_locy::LocyResult` | All inner fields/methods (`rows()`, `stats`, `warnings()`, etc.). |
@@ -1134,6 +1179,12 @@ Reactive awareness of database changes. Sessions can subscribe to commit events.
 | `tx_id` | `String` | Transaction ID. |
 | `session_id` | `String` | Session ID that committed. |
 | `causal_version` | `u64` | Version when the transaction started (for causal ordering). |
+| `dropped_before` | `u64` | Commits this stream lost just before this one because the reader was too slow. |
+| `redacted` | `bool` | Whether an `AuthzPolicy` hides labels or edge types of the commit. |
+| `mutations` | `Option<Arc<RecordBatch>>` | The changed rows, for CDC outputs; `None` without one. |
+| `mutation_stream` | `Option<u64>` | For a bulk load: the CDC stream that carries its rows instead. |
+| `cdc_active` | `bool` | Whether a CDC output was registered at the commit. |
+| `mutations_failed` | `bool` | Whether the rows could not be collected; the CDC stream then halts. |
 
 ### CommitStream
 
@@ -1593,6 +1644,13 @@ println!("Empty: {}", result.is_empty());
 let metrics = result.metrics();
 println!("Duration: {:?}", metrics.total_time);
 
+// Warnings, such as a declared index that could not serve the query
+if result.has_warnings() {
+    for warning in result.warnings() {
+        println!("{warning:?}");
+    }
+}
+
 // Consume into owned rows
 let rows: Vec<Row> = result.into_rows();
 ```
@@ -1605,9 +1663,11 @@ Returned by `tx.execute()` and `ExecuteBuilder::run()`.
 let result = tx.execute("CREATE (:Person {name: 'Alice'})").await?;
 println!("Affected rows: {}", result.affected_rows());
 println!("Nodes created: {}", result.nodes_created());
-println!("Relationships created: {}", result.relationships_created());
-println!("Properties set: {}", result.properties_set());
 ```
+
+The other counters are `nodes_deleted()`, `relationships_created()`,
+`relationships_deleted()`, `properties_set()`, `properties_removed()`, `labels_added()` and
+`labels_removed()`; `metrics()` has the times.
 
 The counters are the statement's side effects in the openCypher TCK's terms:
 `properties_set` (`+properties`) counts properties added or overwritten with a
@@ -1744,6 +1804,32 @@ let retried = db.indexes().retry_failed().await?;
 | `rebuild(label, background)` | `Result<Option<String>>` | Rebuild indexes. Returns task ID if background. |
 | `rebuild_status()` | `Result<Vec<IndexRebuildTask>>` | Status of all rebuild tasks. |
 | `retry_failed()` | `Result<Vec<String>>` | Retry failed rebuild tasks. Returns retried IDs. |
+
+---
+
+## Models (UniXervo)
+
+`db.xervo()` gives access to the models of the catalog. It never fails; without a catalog
+`is_available()` is `false` and the calls return `UniError::Internal`. An `alias` is the name
+of a model in the catalog.
+
+| Method | Returns | Description |
+|--------|---------|-------------|
+| `is_available()` | `bool` | Whether a catalog or a runtime is configured. |
+| `embed(alias, &texts)` | `Result<Vec<Vec<f32>>>` | One vector per text. |
+| `embed_multivector(alias, &texts)` | `Result<Vec<Vec<Vec<f32>>>>` | One vector per token of each text, for a `List(Vector)` property. |
+| `embed_hybrid(alias, &texts)` | `Result<(Option<..>, Option<..>)>` | Both in one pass of the model; `None` for a head it lacks. |
+| `rerank(alias, query, &documents)` | `Result<Vec<ScoredDoc>>` | Documents by relevance to the query, best first. |
+| `generate(alias, &messages, options)` | `Result<GenerationResult>` | Answer a conversation of `Message`s under `GenerationOptions`. |
+| `generate_text(alias, &texts, options)` | `Result<GenerationResult>` | The same with plain strings, each a message of the user. |
+| `extract_facts(&input, &options)` | `Result<Vec<ExtractedFact>>` | The rows of `uni.nlp.extract`. |
+| `extract_entities(&input, &options)` | `Result<Vec<ExtractedEntity>>` | The rows of `uni.nlp.entities`. |
+| `analyze_words(&input, &options)` | `Result<Vec<AnalyzedWord>>` | The rows of `uni.nlp.words`. |
+| `analyze_sentences(&input, &options)` | `Result<Vec<AnalyzedSentence>>` | The rows of `uni.nlp.sentences`. |
+| `nlp(alias, requests)` | `Result<Vec<NlpResult>>` | The model's full analysis. |
+| `raw_tensor_model(alias)` | `Result<Arc<dyn RawTensorModel>>` | Tensors in, tensors out (`provider-onnx` feature). |
+| `prefetch(&aliases)`, `prefetch_all()` | `Result<()>` | Load models now instead of on first use. |
+| `raw_runtime()` | `Option<&Arc<ModelRuntime>>` | The runtime, to share it with another database through `UniBuilder::xervo_runtime`. |
 
 ---
 

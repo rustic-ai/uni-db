@@ -38,14 +38,17 @@ to match `Cargo.toml`:
 
 | # | File | Line | Enforced by CI? |
 | --- | --- | --- | --- |
-| 1 | `bindings/uni-pydantic/pyproject.toml` | `version = "X.Y.Z"` (and the `uni-db>=X.Y.Z` floor) | ✅ `release.yml` validate-versions **and** `scripts/ci/check_version_consistency.py` in `release-guards`, per-PR |
+| 1 | `bindings/uni-pydantic/pyproject.toml` | `version = "X.Y.Z"` (and the `uni-db>=X.Y.Z` floor) | ✅ `release.yml` validate-versions **and** `scripts/ci/check_version_consistency.py` in the `static-guards` job of `ci.yml`, on a push to main |
 | 2 | `bindings/uni-pydantic/uv.lock` | the `version` line under `name = "uni-pydantic"` | ⚠️ indirectly — a stale lock fails `uv lock --check` / `uv sync` checks |
 
 > **`__version__` is no longer one of them.** It used to be a hand-written literal (the known gap
 > this document warned about, which had drifted to `2.5.0` against a `3.3.0` package). It is now
 > *derived* from installed package metadata by `_package_version()`, and
 > `scripts/ci/check_version_consistency.py` actively **fails** if a literal `__version__ = "..."`
-> reappears. Do not set it by hand — doing so now breaks `release-guards`.
+> reappears. Do not set it by hand — doing so now breaks `static-guards`.
+
+No check runs `check_version_consistency.py` on a pull request. Run it yourself before you push a
+bump; it takes a second.
 
 Also bump the internal `[workspace.dependencies]` requirements in the root `Cargo.toml` (the
 `uni-* = { path = ..., version = "=X.Y.Z" }` lines), which crates.io publishing resolves against.
@@ -68,7 +71,7 @@ For a release `X.Y.Z` (e.g. `2.4.1`):
    ```
 
 2. **uni-pydantic literals** — set both to the same `X.Y.Z` (do NOT touch `__init__.py`; its
-   `__version__` is derived and a literal there fails `release-guards`):
+   `__version__` is derived and a literal there fails `static-guards`):
    - `bindings/uni-pydantic/pyproject.toml` → `version = "X.Y.Z"` and the `uni-db>=X.Y.Z` floor
    - `bindings/uni-pydantic/uv.lock` → regenerate it rather than hand-editing if you can:
      ```bash
@@ -97,9 +100,15 @@ For a release `X.Y.Z` (e.g. `2.4.1`):
    done
    ```
 
-4. **Release notes** — add `docs/release_notes/RELEASE_NOTES_X.Y.Z.md`.
+4. **Release notes** — add `docs/release_notes/RELEASE_NOTES_X.Y.Z.md`, and a row for it in
+   `website/docs/release-notes.md`.
 
-5. **Commit** the bump (workspace + the three uni-pydantic literals + release notes) together.
+5. **Versions in the text** — for a new major version, change the dependency lines `uni-db = "X"` in
+   `README.md`, `crates/uni/README.md` and `website/docs/`; `check_version_consistency.py` lists those
+   that name another major version. For every version, change the header of
+   `website/docs/reference/python-api.md`, which nothing checks.
+
+6. **Commit** the bump (workspace + the two uni-pydantic literals + release notes) together.
 
 ## Cutting the release (tag)
 
@@ -108,6 +117,8 @@ The release workflow triggers on a pushed tag `vX.Y.Z` and derives the release v
 
 - The tag name, the workspace version, and the synced literals must all be identical **before** you
   tag.
+- **Tag only a commit whose `ci.yml` run on main is green.** `release.yml` looks up the `Test` check
+  of the tagged commit and stops if it has not succeeded, also when it is still running.
 - If the validate-versions step fails (as it did for `v2.4.0`), **nothing is published** — it runs
   before any build/publish job. The tag and an empty GitHub release may exist, but no wheels reach
   PyPI.

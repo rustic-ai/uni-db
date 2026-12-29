@@ -82,26 +82,56 @@ Computed against the live graph at invocation time.
 
 ## 5. Registering a Classifier (Python)
 
-```python
+<!-- doc-run: setup
 import uni_db
+
+db = uni_db.Uni.temporary()
+session = db.session()
+with session.tx() as tx:
+    for i in range(40):
+        tx.execute("CREATE (:Asset {score: $s, failed: $f})", {"s": i / 40, "f": i % 5 > 0 if i > 20 else i % 5 == 0})
+    tx.commit()
+-->
+```python
+from typing import Any
+
+import uni_db
+
+model = """
+    CREATE MODEL model_name AS
+      INPUT (a:Asset)
+      FEATURES a.score
+      OUTPUT PROB risk
+      USING xervo('classify/risk')
+"""
+program = model + """
+    CREATE RULE risky AS
+      MATCH (a:Asset)
+      YIELD KEY a, model_name(a.score) AS risk
+"""
 
 def my_scorer(inputs: list[dict[str, Any]]) -> list[float]:
     # inputs[i] is the feature dict for row i, keyed by the INPUT binding name.
-    return [...]
+    return [min(1.0, max(0.0, row["a"])) for row in inputs]
 
 # Class form:
 config = uni_db.LocyConfig()
 config.register_classifier("model_name", my_scorer)
+result = session.locy_with(program).with_config(config).run()
 
-# Dict form (passed to with_config):
-session.locy_with(program).with_config(
-    {"classifier_registry": {"model_name": my_scorer}}
-).run()
+# Dict form:
+registry = {"classifier_registry": {"model_name": my_scorer}}
+result = session.locy_with(program).with_config(registry).run()
 
 # With a fitted calibrator (from a CALIBRATE result's "calibrator"); required when
 # the model declares CALIBRATION <method>:
+fitted = session.locy_with(
+    model + "CALIBRATE model_name ON MATCH (a:Asset) TARGET a.failed METHOD platt_scaling"
+).with_config(registry).run()
+fit = fitted.command_results[0]
 config.register_classifier("model_name", my_scorer, calibrator=fit["calibrator"])
 # Dict form: {"classifier_registry": {"model_name": (my_scorer, fit["calibrator"])}}
+calibrated = session.locy_with(program).with_config(config).run()
 ```
 
 Callable contract:
@@ -218,6 +248,7 @@ Derivation nodes that crossed a classifier carry a `NeuralProvenance` record:
 | `AddMultProb` (default) | noisy-OR `1 − ∏(1 − pᵢ)` | product `∏ pᵢ` | Probabilities; independence assumed. |
 | `MaxMinProb` (Viterbi) | `max(pᵢ)` | `min(pᵢ)` | Fuzzy truth, not probabilities. Emits `FuzzyNotProbabilistic` warning if rule also declares `PROB`. |
 | `TopKProofs(k)` | DNF inclusion-exclusion over top-k proofs | as above | Shared base facts where independence is wrong. |
+| `BddExact` | exact, over a decision diagram of the shared evidence | exact | As above, when every proof has to count; the same as `exact_probability`. |
 
 Set via `LocyConfig.semiring`.
 

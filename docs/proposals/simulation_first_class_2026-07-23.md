@@ -1,6 +1,8 @@
 # First-class simulation — unifying the ephemeral-world substrate (2026-07-23)
 
-**Status:** Design proposal — evidence-complete, implementation-ready. · **Date:** 2026-07-23 · **Trigger:** design question — "does MCTS (or some other simulation) belong as first-class in uni-db?" · **Baseline:** local `main` `254b4c26c` (v3.0.x, post graph-compute gap-closure). · **Supersedes:** nothing — additive. · **Lineage:** builds on `guest_stateful_compute_2026-07-20.md` (#152, the graph arena / batched MCTS), the Fork track (Part XVI), and the Locy hypothetical/abductive surface (`ASSUME`/`ABDUCE`).
+> **State on 2026-12-29:** Proposed. Only the scratch transaction it builds on (`Session::scratch`) shipped, in 3.2.0.
+
+**Date:** 2026-07-23 · **Trigger:** design question — "does MCTS (or some other simulation) belong as first-class in uni-db?" · **Baseline:** local `main` `254b4c26c` (v3.0.x, post graph-compute gap-closure). · **Supersedes:** nothing — additive. · **Lineage:** builds on `guest_stateful_compute_2026-07-20.md` (#152, the graph arena / batched MCTS), the Fork track (Part XVI), and the Locy hypothetical/abductive surface (`ASSUME`/`ABDUCE`).
 
 ---
 

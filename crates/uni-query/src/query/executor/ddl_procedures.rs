@@ -12,8 +12,9 @@ use uni_common::{
     UniError,
     core::schema::{
         ConstraintDeclaration, ConstraintTarget, ConstraintType, DataType, DistanceMetric,
-        EmbeddingConfig, IndexDefinition, ScalarIndexConfig, ScalarIndexType, Schema, SchemaDraft,
-        VectorIndexConfig, VectorIndexType, dry_run_draft, no_widening, validate_identifier,
+        EmbeddingConfig, IndexDefinition, IndexStatus, RedeclaredProperty, ScalarIndexConfig,
+        ScalarIndexType, Schema, SchemaDraft, VectorIndexConfig, VectorIndexType, dry_run_draft,
+        no_widening, validate_identifier,
     },
 };
 use uni_store::runtime::writer::Writer;
@@ -140,7 +141,14 @@ fn parse_index_config(value: &Value, with_property: bool, context: &str) -> Resu
 
 /// Reads the `config` map of `create_label` / `create_edge_type`; every key
 /// it does not read, at any depth, is refused.
-fn parse_label_config(config_val: &Value, context: &str) -> Result<LabelConfig> {
+///
+/// `indexes` is for a label: an index is on the properties of nodes, and there
+/// is none on those of relationships.
+fn parse_label_config(
+    config_val: &Value,
+    context: &str,
+    entity: DeclaredEntity,
+) -> Result<LabelConfig> {
     let mut opts = OptionMap::from_value(context, config_val)?;
     let mut properties = HashMap::new();
     if let Some(props) = opts.take_map("properties")? {
@@ -169,6 +177,14 @@ fn parse_label_config(config_val: &Value, context: &str) -> Result<LabelConfig> 
     }
     let mut indexes = Vec::new();
     if let Some(list) = opts.take_value("indexes") {
+        if matches!(entity, DeclaredEntity::EdgeType) {
+            return Err(opts
+                .invalid(
+                    "indexes",
+                    "is for a label: the properties of a relationship type cannot be indexed",
+                )
+                .into());
+        }
         let Value::List(items) = list.as_ref() else {
             return Err(opts
                 .invalid("indexes", "must be a list of index maps")
@@ -284,6 +300,46 @@ async fn prepare_declaration(
     Ok(held)
 }
 
+/// Before `uni.schema.createLabel` or `createEdgeType` of a `name` that was
+/// dropped: takes away what the dropped one left.
+///
+/// Call it before the schema change is announced; see
+/// `Writer::forget_dropped`.
+///
+/// # Errors
+/// The config is refused, or as `Writer::forget_dropped`.
+pub async fn forget_dropped(
+    exec: &Executor,
+    name: &str,
+    entity: DeclaredEntity,
+    config: &Value,
+) -> Result<()> {
+    let (target, procedure) = match entity {
+        DeclaredEntity::Label => (
+            ConstraintTarget::Label(name.to_string()),
+            "uni.schema.createLabel",
+        ),
+        DeclaredEntity::EdgeType => (
+            ConstraintTarget::EdgeType(name.to_string()),
+            "uni.schema.createEdgeType",
+        ),
+    };
+    let schema = exec.storage.schema_manager().schema();
+    if schema.left_by_dropped(&target, &[]).is_empty() {
+        return Ok(());
+    }
+    let config = parse_label_config(config, procedure, entity)?;
+    let mut properties = Vec::with_capacity(config.properties.len());
+    for (property, declared) in &config.properties {
+        properties.push(RedeclaredProperty {
+            name: property.clone(),
+            data_type: parse_data_type(&declared.data_type)?,
+            nullable: declared.nullable,
+        });
+    }
+    exec.forget_dropped(&target, &properties).await
+}
+
 /// `uni.schema.createLabel`.
 ///
 /// The label may already hold vertices created schemaless and flushed into the
@@ -299,19 +355,15 @@ pub async fn create_label(
     let storage = &*exec.storage;
     validate_identifier(name)?;
 
-    if storage
-        .schema_manager()
-        .schema()
-        .resolve_label(name)
-        .is_some()
-    {
+    if storage.schema_manager().schema().declares_label(name) {
         return Err(UniError::LabelAlreadyExists {
             label: name.to_string(),
         }
         .into());
     }
 
-    let mut config = parse_label_config(config_val, "uni.schema.createLabel")?;
+    let mut config =
+        parse_label_config(config_val, "uni.schema.createLabel", DeclaredEntity::Label)?;
 
     // Rows that already carry the label cannot satisfy a NOT NULL property,
     // so it is stored nullable and enforced on later writes, as
@@ -393,16 +445,24 @@ pub async fn create_label(
         None => storage.backfill_declared_label(name).await?,
     };
 
-    // Add indexes
+    // One index that cannot be built does not stop the others.
+    let mut first_error = None;
     for idx in &config.indexes {
-        create_index_internal(storage, name, idx).await?;
+        if let Err(e) = create_index_internal(storage, name, idx).await {
+            first_error.get_or_insert(e);
+        }
     }
 
     storage.schema_manager().save_if_dirty().await?;
     storage.clear_label_backfill_marker(name).await?;
-    Ok(true)
+    first_error.map_or(Ok(true), Err)
 }
 
+/// `uni.schema.createEdgeType`.
+///
+/// # Errors
+/// The type is declared already (`UniError::EdgeTypeAlreadyExists`), the config
+/// is refused, or what is stored under the type contradicts it.
 pub async fn create_edge_type(
     exec: &Executor,
     writer: Option<&Writer>,
@@ -413,28 +473,29 @@ pub async fn create_edge_type(
 ) -> Result<bool> {
     let storage = &*exec.storage;
     validate_identifier(name)?;
+    if storage.schema_manager().schema().declares_edge_type(name) {
+        return Err(UniError::EdgeTypeAlreadyExists {
+            edge_type: name.to_string(),
+        }
+        .into());
+    }
 
-    let mut config = parse_label_config(config_val, "uni.schema.createEdgeType")?;
+    let mut config = parse_label_config(
+        config_val,
+        "uni.schema.createEdgeType",
+        DeclaredEntity::EdgeType,
+    )?;
 
     // Relationships written under the type schemaless keep their values,
     // which must fit the declared types; see `prepare_declaration`.
-    let mut declaration_lock = if storage
-        .schema_manager()
-        .schema()
-        .resolve_edge_type(name)
-        .is_some()
-    {
-        None
-    } else {
-        prepare_declaration(
-            storage,
-            writer,
-            name,
-            DeclaredEntity::EdgeType,
-            &config.properties,
-        )
-        .await?
-    };
+    let mut declaration_lock = prepare_declaration(
+        storage,
+        writer,
+        name,
+        DeclaredEntity::EdgeType,
+        &config.properties,
+    )
+    .await?;
 
     // Relationships already written under the type cannot satisfy a NOT NULL
     // property, so it is stored nullable and enforced on later writes, as
@@ -557,34 +618,47 @@ pub async fn create_constraint(
     Ok(true)
 }
 
+/// `uni.schema.dropLabel`.
+///
+/// # Errors
+/// The label is not declared, or the catalog save fails.
 pub async fn drop_label(storage: &StorageManager, name: &str) -> Result<bool> {
     storage
         .schema_manager()
-        .transact(|draft| draft.drop_label(name, true), no_widening)
+        .transact(|draft| draft.drop_label(name, false), no_widening)
         .await?;
     Ok(true)
 }
 
+/// `uni.schema.dropEdgeType`.
+///
+/// # Errors
+/// The edge type is not declared, or the catalog save fails.
 pub async fn drop_edge_type(storage: &StorageManager, name: &str) -> Result<bool> {
     storage
         .schema_manager()
-        .transact(|draft| draft.drop_edge_type(name, true), no_widening)
+        .transact(|draft| draft.drop_edge_type(name, false), no_widening)
         .await?;
     Ok(true)
 }
 
+/// `uni.schema.dropIndex`: what `DROP INDEX` does.
+///
+/// # Errors
+/// As [`uni_store::storage::IndexManager::drop_index`].
 pub async fn drop_index(storage: &StorageManager, name: &str) -> Result<bool> {
-    storage
-        .schema_manager()
-        .transact(|draft| draft.remove_index(name), no_widening)
-        .await?;
+    storage.index_manager().drop_index(name).await?;
     Ok(true)
 }
 
+/// `uni.schema.dropConstraint`.
+///
+/// # Errors
+/// No constraint has the name, or the catalog save fails.
 pub async fn drop_constraint(storage: &StorageManager, name: &str) -> Result<bool> {
     storage
         .schema_manager()
-        .transact(|draft| draft.drop_constraint(name, true), no_widening)
+        .transact(|draft| draft.drop_constraint(name, false), no_widening)
         .await?;
     Ok(true)
 }
@@ -598,6 +672,14 @@ async fn create_index_internal(
     label: &str,
     config: &IndexConfig,
 ) -> Result<()> {
+    // A dropped index may have left what this one could be taken for. Asked
+    // first, so that a refused declaration changes nothing in storage.
+    {
+        let schema = storage.schema_manager().schema();
+        let def = index_definition(&schema, label, config)?;
+        uni_store::storage::index_manager::check_index_declaration(&schema, &def)?;
+        storage.index_manager().clear_leftovers(&[def]).await?;
+    }
     // As registered: a scalar index's key is resolved there. What the build
     // would refuse from the schema alone is refused before it is recorded.
     let def = storage
@@ -613,6 +695,7 @@ async fn create_index_internal(
                         cfg,
                     );
                 }
+                uni_store::storage::index_manager::mark_unbuilt(&mut def);
                 draft.add_index(def.clone())?;
                 Ok(draft.get_index(def.name()).unwrap_or(def))
             },
@@ -620,13 +703,20 @@ async fn create_index_internal(
         )
         .await?;
     // The catalog holds the index now: a failed build records it as not built,
-    // not the ONLINE of the declaration.
+    // not the ONLINE of the declaration. One the storage engine refused is
+    // recorded `STALE` by the build.
     let name = def.name().to_string();
     if let Err(e) = build_index(storage, label, def).await {
-        storage
-            .index_manager()
-            .record_failed_builds(&[name.as_str()], &e)
-            .await;
+        let is_recorded = storage
+            .schema_manager()
+            .get_index(&name)
+            .is_some_and(|index| index.metadata().status == IndexStatus::Stale);
+        if !is_recorded {
+            storage
+                .index_manager()
+                .record_failed_builds(&[name.as_str()], &e)
+                .await;
+        }
         return Err(e);
     }
     Ok(())
@@ -746,6 +836,10 @@ async fn build_index(storage: &StorageManager, label: &str, def: IndexDefinition
         IndexDefinition::Sparse(cfg) => {
             idx_mgr.create_sparse_vector_index(cfg).await?;
         }
+        // Likewise, and its build is what makes it `Online`.
+        IndexDefinition::Inverted(cfg) => {
+            idx_mgr.create_inverted_index(cfg).await?;
+        }
         // A keyed scalar index (DATETIME, TIME, BTIC, a MAP key path) also
         // always builds, as the DDL path does: before data, the create
         // registers its key columns, so every flush fills them. Recorded
@@ -771,7 +865,6 @@ async fn build_index(storage: &StorageManager, label: &str, def: IndexDefinition
             if count > 0 {
                 match other {
                     IndexDefinition::Scalar(cfg) => idx_mgr.create_scalar_index(cfg).await?,
-                    IndexDefinition::Inverted(cfg) => idx_mgr.create_inverted_index(cfg).await?,
                     IndexDefinition::FullText(cfg) => idx_mgr.create_fts_index(cfg).await?,
                     IndexDefinition::JsonFullText(cfg) => {
                         idx_mgr.create_json_fts_index(cfg).await?

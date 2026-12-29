@@ -55,11 +55,30 @@ Fix: The compiler warning is informational — values are clamped at runtime unl
 ### Incomplete Evaluation (timeout or iteration limit)
 
 An evaluation that exceeds its wall-clock `timeout` or its `max_iterations` cap is
-a **hard error by default** — it does *not* return partial facts silently. The
-error (`UniError::LocyIncomplete` in Rust; `UniLocyIncompleteError` in Python)
-distinguishes the two causes via `reason` (`timeout` vs `iteration_limit`) and
-names which rules were left incomplete or skipped, so a zero-row count is never
-mistaken for a genuinely empty result.
+a **hard error by default** — it does *not* return partial facts silently. Two
+errors can report it:
+
+- `UniError::LocyIncomplete` (Python: `UniLocyIncompleteError`), when the limit is met between two
+  strata or iterations. Its `reason` is `timeout` or `iteration_limit`, and it names the rules left
+  incomplete or skipped, so a zero-row count is never mistaken for a genuinely empty result.
+- `UniError::Timeout` (Python: `UniTimeoutError`), when the time runs out while an operator or a
+  command is at work.
+
+Where the deadline falls depends on the data, so handle both for a timeout:
+
+```python
+import uni_db
+
+db = uni_db.Uni.temporary()
+session = db.session()
+
+try:
+    result = session.locy_with("MATCH (n) RETURN count(n) AS n").timeout(30.0).run()
+except (uni_db.UniTimeoutError, uni_db.UniLocyIncompleteError) as error:
+    print("over budget:", error)
+```
+
+The two causes of `LocyIncomplete`:
 
 - **`reason = iteration_limit`**: recursion did not converge. Increase
   `max_iterations` only after verifying the rule actually converges (a
@@ -101,6 +120,31 @@ the timing. A run cut by its deadline starts this work after the deadline, so
 bounding it would return no facts, or raw IDs, exactly when partial results are
 wanted. The overrun is reported in `incomplete`.
 
+### A transaction only accepts `rollback()`
+
+Cause: a program run with `tx.locy(...)` failed after one of its commands had written
+(`TransactionRollbackOnly`, Python `UniTransactionRollbackOnlyError`).
+
+Fix: roll back and run the program again, in a transaction of its own if its failure must not
+touch other work. See
+[In a session, a transaction and a scratch transaction](rule-semantics.md#in-a-session-a-transaction-and-a-scratch-transaction).
+
+### Expected parameter(s): session
+
+Cause: a program reads `$session.<key>`, and the session it runs in has no parameters. A fork's
+session starts without those of its parent.
+
+Fix: set them with `session.params().set("tenant", "acme")`, or give them with the call,
+`{"session": {"tenant": "acme"}}`.
+
+### `derived_fact_set` cannot be applied
+
+Cause: `tx.apply(...)` raises `StaleDerivedFacts` (Python `UniStaleDerivedFactsError`) when
+anything was committed since the program ran.
+
+Fix: run the program again, or state how much may have changed; see
+[Applying the writes of a session program](advanced/derive-assume-abduce.md#applying-the-writes-of-a-session-program).
+
 ### Memory Pressure
 
 Lower result breadth and tune `max_derived_bytes`.
@@ -135,3 +179,17 @@ Fix: This is a fundamental limitation when shared evidence crosses group boundar
 2. Run with smaller datasets.
 3. Use `EXPLAIN RULE` on specific bindings.
 4. Add constraints to `QUERY`/`ABDUCE` scopes.
+
+## Writing Rules That Scale
+
+- Bound the recursion. A recursive rule over a dense graph derives every pair; pin one end in the
+  `QUERY` (`WHERE a.id = $id`), which derives only what that goal reaches, or add `REQUIRE`.
+- Put `BEST BY` on a recursive `ALONG` rule unless you need every path. Without it the rule keeps
+  one fact for each path, and their number can grow exponentially with the depth.
+- Name labels and relationship types in every pattern. They narrow the scan and keep the rule out
+  of [re-evaluation](rule-semantics.md#incremental-re-evaluation) after unrelated writes.
+- Split a rule that both chooses and sums: one rule with `BEST BY`, one with `FOLD` over it.
+- Yield entities (`KEY a`) rather than copies of their properties, and read the properties in the
+  `QUERY`.
+- Ask for the facts you read: `returned_rules` set to `"none"` or a list saves converting the rest.
+- Use `ASSUME` or a scratch transaction to try a change; never write, look and undo.

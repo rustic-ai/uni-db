@@ -1,5 +1,7 @@
 # Finding silent wrong answers by class, not by customer report
 
+> **State on 2026-12-29:** W1 to W6 shipped in 5.0.0.
+
 **Date:** 2026-09-28 · **Status:** W1 done (all confirmed defects fixed, plus four found on the way); W2 done (found the OPTIONAL MATCH clause-close class); W3 done (query-rewrite relations, topology fixture, wide tier; eleven engine defects found); W4 done (Locy↔Cypher relations and Locy through the fork, pinned and flush levers); W5 done (oracle covers ALONG, recursive FOLD, BEST BY and PROB); W6 done (fail-open evaluation sites made loud, plus a debug invariant) · **Trigger:** issues #293, #294
 
 ## Why

@@ -1,6 +1,7 @@
 # Python API Reference
 
-Complete reference for the `uni_db` Python bindings (v7.0.2). All operations go through the **Session** (reads, Locy) or **Transaction** (writes, bulk loading) obtained from a `Uni` instance.
+Reference for the `uni_db` Python bindings (v7.0.2), by task. [Python Symbols](python-api-symbols.md)
+lists every class and method with its signature, [Errors](errors.md) every exception. All operations go through the **Session** (reads, Locy) or **Transaction** (writes, bulk loading) obtained from a `Uni` instance.
 
 ## Installation
 
@@ -22,12 +23,13 @@ maturin develop --release
 import uni_db
 
 # Open or create a database
-db = uni_db.Uni.open("/path/to/db")
+db = uni_db.Uni.open("./people")
 
-# Define schema
+# Define the schema. property() declares a value that every write must supply,
+# property_nullable() one that may be left out.
 db.schema() \
-  .label("Person").property("name", "string").property("age", "int").done() \
-  .edge_type("KNOWS", ["Person"], ["Person"]).done() \
+  .label("Person").property("name", "string").property_nullable("age", "int").done() \
+  .edge_type("KNOWS", ["Person"], ["Person"]).property_nullable("since", "int").done() \
   .apply()
 
 # Create a session for reads
@@ -53,6 +55,9 @@ result = session.query(
     "MATCH (n:Person) WHERE n.name = $name RETURN n",
     {"name": "Alice"}
 )
+
+# Release the database, so that it can be opened again
+db.shutdown()
 ```
 
 ## Async Quick Start
@@ -62,7 +67,7 @@ import uni_db
 import asyncio
 
 async def main():
-    db = await uni_db.AsyncUni.open("/path/to/db")
+    db = await uni_db.AsyncUni.open("./people")
     async with db:
         session = db.session()
 
@@ -101,6 +106,7 @@ The main synchronous entry point. Exposed as `uni_db.Uni` in Python.
 ```python
 # Simplest usage
 db = uni_db.Uni.open("./my_graph")
+db.shutdown()
 
 # In-memory for tests
 db = uni_db.Uni.temporary()
@@ -108,7 +114,7 @@ db = uni_db.Uni.temporary()
 # Context manager (shuts the database down on exit)
 with uni_db.Uni.open("./my_graph") as db:
     session = db.session()
-    # ...
+    ...
 ```
 
 #### Instance Methods
@@ -128,7 +134,7 @@ with uni_db.Uni.open("./my_graph") as db:
 | `db.shutdown()` | `None` | Flush, stop background tasks and release the writer lock or lease. Raises if the final flush failed (the commits stay in the WAL); the tasks stop and the lease is released either way. On a `with` block's exit the failure is raised, or, when the block is already raising, issued as a `RuntimeWarning` |
 | `db.label_exists(name)` | `bool` | Check if a label exists |
 | `db.edge_type_exists(name)` | `bool` | Check if an edge type exists |
-| `db.list_labels()` | `list[str]` | List all label names |
+| `db.list_labels()` | `list[str]` | The declared labels, and the undeclared ones that some vertex has. For an undeclared one `label_exists()` is `False` and `get_label_info()` is `None` |
 | `db.list_edge_types()` | `list[str]` | List all edge type names |
 | `db.get_label_info(name)` | `LabelInfo \| None` | Detailed label metadata |
 | `db.get_edge_type_info(name)` | `EdgeTypeInfo \| None` | Detailed edge type metadata |
@@ -142,15 +148,90 @@ with uni_db.Uni.open("./my_graph") as db:
 | `db.uri` | `str` | Path or URI backing the database (property) |
 | `db.bulk_load_applied(load_id)` | `bool` | Whether the bulk load `load_id` reached its commit point |
 | `db.background_task_count()` | `int` | Number of background tasks attached to the database |
+| `db.recovery_trigger_skips()` | `list[dict]` | Triggers that did not fire for the commits this open recovered from the write-ahead log: `trigger`, `reason`, `recovered_commits` |
+
+The `Uni` methods for forks are under [Forks](#forks), those for plugins under
+[Plugins](#plugins).
 
 The `count` returned by `db.get_label_info()` / `db.get_edge_type_info()` is
 obtained with a Cypher `count(...)`, so it includes rows still buffered in L0
 and excludes tombstoned
-or superseded versions. The element name is backtick-quoted, so names containing
-punctuation (such as `.`), leading digits, or non-ASCII characters count
-correctly; a name containing a backtick cannot be quoted and raises
-`UniQueryError`. Counting failures raise rather than being reported as
-`count == 0`.
+or superseded versions. The element name is backtick-quoted (a backtick inside it
+doubled), so names containing punctuation (such as `.` or a backtick), leading
+digits, or non-ASCII characters count correctly. Counting failures raise rather
+than being reported as `count == 0`.
+
+#### Metrics of the database
+
+`db.metrics()` returns a `DatabaseMetrics`, a snapshot of these attributes:
+
+| Attributes | Meaning |
+|---|---|
+| `uptime_secs`, `active_sessions`, `total_queries`, `total_commits`, `schema_version` | The handle as a whole |
+| `l0_mutation_count`, `l0_estimated_size_bytes` | Committed changes in memory, not flushed yet |
+| `l1_run_count`, `compaction_in_progress` | Flushed generations that wait for compaction |
+| `wal_lsn`, `wal_size_bytes` | The write-ahead log |
+| `write_throttle_pressure` (0 to 1), `write_throttle_waits`, `write_throttle_wait_time_secs`, `writes_stalled` | Writes slowed down or refused because compaction lags |
+| `storage_metadata_cache_bytes`, `storage_index_cache_bytes`, `property_cache_bytes` | Caches of the storage |
+| `adjacency_cache_bytes`, `adjacency_cache_max_bytes`, `adjacency_cache_evictions`, `adjacency_cache_warms`, `adjacency_cache_oversize_admissions`, `adjacency_overlay_bytes`, `adjacency_shadow_bytes` | Caches of the relationships |
+
+#### Session templates
+
+`db.session_template()` prepares what every session shall start with. Rules are compiled
+once, by `rules()`.
+
+<!-- doc-run: setup
+db = uni_db.Uni.temporary()
+db.schema().label("Person").property("name", "string").property_nullable("age", "int").apply()
+db.session().run("CREATE (:Person {name: 'Alice', age: 30})")
+db.flush()
+-->
+
+```python
+template = (
+    db.session_template()
+    .param("tenant", "acme")
+    .rules("CREATE RULE adult AS MATCH (p:Person) WHERE p.age >= 18 YIELD KEY p")
+    .query_timeout(10.0)
+    .build()
+)
+session = template.create()
+print(session.params().get("tenant"), session.rules().list())
+```
+
+| `SessionTemplateBuilder` | Description |
+|---|---|
+| `.param(name, value)` | A session parameter, read as `$session.<name>` |
+| `.rules(program)` | Locy rules that are registered on the session |
+| `.hook(name, hook)` | A [session hook](#session-hooks) |
+| `.query_timeout(seconds)`, `.transaction_timeout(seconds)` | The timeouts of its statements and transactions |
+| `.build()` | The `SessionTemplate`; its `create()` opens a session |
+
+#### Indexes and compaction
+
+```python
+db.schema().label("Person").property("name", "string").index("name", "btree").apply()
+
+for index in db.indexes().list("Person"):
+    print(index.name, index.index_type, index.properties, index.state)
+
+db.indexes().rebuild("Person")                          # waits for the build
+task = db.indexes().rebuild("Person", background=True)  # the id of a task
+print([(t.id, t.status) for t in db.indexes().rebuild_status()])
+
+stats = db.compaction().compact("Person")
+print(stats.fragments_removed, stats.bytes_reclaimed)
+db.compaction().wait()
+```
+
+| Method | Returns | Description |
+|---|---|---|
+| `db.indexes().list(label=None)` | `list[IndexDefinitionInfo]` | The indexes of one label, or all: `name`, `index_type`, `label`, `properties`, `state` |
+| `db.indexes().rebuild(label, background=False)` | `str \| None` | Build the label's indexes again; the task's id in the background |
+| `db.indexes().rebuild_status()` | `list[IndexRebuildTaskInfo]` | The background builds |
+| `db.indexes().retry_failed()` | `list[str]` | Start the failed builds again; the ids of their tasks |
+| `db.compaction().compact(name)` | `CompactionStats` | Compact the tables of a label or relationship type |
+| `db.compaction().wait()` | `None` | Wait for a compaction that is running |
 
 ---
 
@@ -173,7 +254,7 @@ Fluent builder for advanced database configuration. Exposed as `uni_db.UniBuilde
 | Method | Description |
 |--------|-------------|
 | `.cache_size(bytes)` | Maximum cache size in bytes |
-| `.parallelism(n)` | Number of worker threads |
+| `.parallelism(n)` | Partitions per query plan, so how many cores one query uses; default: the number of cores |
 | `.schema_file(path)` | Declare the schema in a JSON file (the form of `catalog/schema.json`) when the database opens; decoded strictly, so a misspelled key fails `build()`. Refused on a read-only handle |
 | `.xervo_catalog_from_file(path)` | Configure Xervo models from a JSON file |
 | `.xervo_catalog_from_str(json)` | Configure Xervo models from a JSON string |
@@ -197,12 +278,13 @@ Fluent builder for advanced database configuration. Exposed as `uni_db.UniBuilde
 
 ```python
 db = (
-    uni_db.UniBuilder.open("/path/to/db")
+    uni_db.UniBuilder.open("./tuned")
     .cache_size(1024 * 1024 * 100)   # 100 MB cache
     .parallelism(4)
     .wal_enabled(True)
     .build()
 )
+db.shutdown()
 ```
 
 ---
@@ -300,7 +382,6 @@ builder = uni_db.UniBuilder.temporary().config({
 })
 db = builder.build()
 effective = db.config()
-db.shutdown()
 ```
 
 `LocyConfig` and the dictionary passed to `locy_with(...).with_config(...)`
@@ -321,6 +402,8 @@ For Python callbacks or custom retry settings, use the existing
 `uni_db.transact_with_retry` / `async_transact_with_retry` helpers.
 Transaction execute and Locy builders both accept `.params({...})`.
 
+### Plugins
+
 `db.load_python_plugin(module_src, module_name, grants=None)` registers for every
 session of that database. `session.load_python_plugin(...)` retains its
 session-local scope. Async database and session methods are awaitable.
@@ -337,6 +420,28 @@ Every loader takes it, sync and async, and returns the limits in force under
 `"limits"`. A value above `plugin_limits`, zero, or a limit the runtime cannot
 enforce raises `UniInvalidArgumentError`.
 
+`load_rhai_plugin` and `load_python_plugin` are in every published wheel.
+`load_wasm_component` and `load_wasm_extism` exist only in a build from source with
+their feature: `maturin develop --release --features wasm-plugins,extism-plugins`. In a
+published wheel the methods are missing, so the call raises `AttributeError`.
+
+`session.scalar_fn(...)`, `session.aggregate_fn(...)` and `session.procedure(...)` declare
+functions of a plugin that is written in the program itself;
+`session.finalize_plugin(plugin_id)` then loads it for that session:
+
+```python
+session = db.session()
+
+@session.scalar_fn("fahrenheit", args=["float"], returns="float")
+def fahrenheit(celsius):
+    return celsius * 9 / 5 + 32
+
+session.finalize_plugin("example.weather")
+print(session.query("RETURN example.weather.fahrenheit(20.0) AS f")[0]["f"])  # 68.0
+```
+
+See [Python plugins](../plugins/loaders/pyo3.md).
+
 `db.plugins()` returns `[(plugin_id, generation, state)]` for every plugin loaded
 on the database (state lowercase, e.g. `"active"`), and
 `db.remove_plugin(plugin_id)` unloads one. On `AsyncUni` both are awaitable.
@@ -352,6 +457,17 @@ Sessions are lightweight and can be created freely. Each session maintains its o
 
 `session.query()` is **read-only** — mutation clauses (CREATE, SET, DELETE, MERGE, REMOVE) return an error. Use `session.tx()` for writes.
 
+<!-- doc-run: fresh -->
+<!-- doc-run: setup
+import uni_db
+db = uni_db.Uni.temporary()
+db.schema() \
+  .label("Person").property("name", "string").property_nullable("age", "int") \
+  .property_nullable("tenant", "string").done() \
+  .edge_type("KNOWS", ["Person"], ["Person"]).property_nullable("since", "int").done() \
+  .apply()
+-->
+
 ```python
 session = db.session()
 ```
@@ -363,6 +479,7 @@ session = db.session()
 | `session.query(cypher, params=None)` | `QueryResult` | Execute a read-only query. Rejects mutations with an error. |
 | `session.query_with(cypher)` | `SessionQueryBuilder` | Fluent read query builder |
 | `session.run(cypher)` | `QueryResult` | Run one statement: a read runs as `query()`, a write in its own auto-committed transaction |
+| `session.flush()` | `None` | Write what is committed from memory to storage |
 
 ```python
 # Simple query
@@ -404,10 +521,16 @@ result = (
 ```python
 # Default transaction
 tx = session.tx()
+tx.rollback()
 
 # Configured transaction
 tx = session.tx_with().timeout(30.0).isolation("serialized").start()
+tx.rollback()
 ```
+
+A session has one open transaction at a time: starting a second one before the first is
+committed or rolled back raises `UniWriteContextAlreadyActiveError`. Use a second session
+for a second transaction.
 
 #### Prepared Statements
 
@@ -423,13 +546,36 @@ tx = session.tx_with().timeout(30.0).isolation("serialized").start()
 | `session.rules()` | `RuleRegistry` | Session-scoped rule registry |
 | `session.params()` | `Params` | Session-scoped parameter store |
 
-Cypher and Locy read a session parameter as `$session.<key>`:
+Cypher and Locy read a session parameter as `$session.<key>`, also in a transaction of the session
+and from a prepared statement. Each statement reads the values set when it starts. A dict passed as
+the parameter `session` wins key by key; another value under that name raises
+`UniInvalidArgumentError` while the session has parameters:
 
 ```python
 session.params().set("tenant", "acme")
 session.query("MATCH (n:Person) WHERE n.tenant = $session.tenant RETURN n")
 session.locy("CREATE RULE t AS MATCH (n:Person) WHERE n.tenant = $session.tenant YIELD KEY n")
 ```
+
+| `Params` | Returns | Description |
+|---|---|---|
+| `.set(key, value)`, `.set_all(dict)` | `None` | Set one parameter, or several beside those there are |
+| `.get(key)` | `Any \| None` | One value |
+| `.get_all()` | `dict` | A copy of all |
+| `.unset(key)` | `Any \| None` | Remove one; its value |
+
+A `RuleRegistry` keeps compiled Locy rules that later programs use without declaring them.
+There is one for the database (`db.rules()`), which is stored and outlives the handle, one for each session, which starts with a copy
+of the database's, and one for each transaction, whose rules the commit adds to those of
+its session:
+
+| `RuleRegistry` | Returns | Description |
+|---|---|---|
+| `.register(program)` | `None` | Compile the rules of a program and keep them |
+| `.list()`, `.count()` | `list[str]`, `int` | The names of the rules, their number |
+| `.get(name)` | `RuleInfo \| None` | `name`, `clause_count`, `is_recursive` |
+| `.remove(name)` | `bool` | Whether there was such a rule |
+| `.clear()` | `None` | Remove all |
 
 #### Version Pinning
 
@@ -450,12 +596,14 @@ session.locy("CREATE RULE t AS MATCH (n:Person) WHERE n.tenant = $session.tenant
 ```python
 # Watch all commits
 with session.watch() as stream:
+    db.session().run("CREATE (:Person {name: 'Alice', age: 30})")
     for notification in stream:
         print(f"Version {notification.version}: {notification.labels_affected}")
         break  # just one
 
 # Watch specific labels
 stream = session.watch_with().labels(["Person"]).build()
+stream.close()
 ```
 
 `stream.close()` ends the wait of a reader in another thread or task.
@@ -491,6 +639,11 @@ session.add_hook("audit", AuditHook())
 | `session.id()` | `str` | Session identifier |
 | `session.cancellation_token()` | `CancellationToken` | Cooperative cancellation token |
 | `session.cancel()` | `None` | Cancel in-progress operations, also those of other threads; does not wait for them |
+
+| Class | Attributes |
+|---|---|
+| `SessionMetrics` | `session_id`, `active_since_secs` (how long it has been open), `queries_executed`, `locy_evaluations`, `total_query_time_secs`, `total_rows_returned`, `total_rows_scanned`, `transactions_committed`, `transactions_rolled_back`, `plan_cache_hits`, `plan_cache_misses`, `plan_cache_size` |
+| `SessionCapabilities` | `can_write`, `can_pin`, `isolation`, `has_notifications`, `write_lease` |
 
 Context manager support cancels in-progress operations on exit:
 
@@ -719,6 +872,17 @@ Returned by `tx.apply_with(derived_fact_set)`.
 
 Returned by `db.schema()`. Accumulates label and edge type definitions, then applies them atomically.
 
+!!! note "Required and optional properties"
+    `.property()` and `.vector()` declare a value that every write must supply: a node
+    without it is refused with `UniConstraintError`. Declare one that may be missing with
+    `.property_nullable()`, a vector as `.property_nullable(name, "vector:N")`.
+
+<!-- doc-run: fresh -->
+<!-- doc-run: setup
+import uni_db
+db = uni_db.Uni.temporary()
+-->
+
 ```python
 db.schema() \
   .label("Person") \
@@ -759,7 +923,22 @@ Returned by `schema.label(name)`.
 | `.done()` | `SchemaBuilder` | Return to parent builder |
 | `.apply()` | `None` | Apply schema changes immediately |
 
-The `index_type` parameter can be a string (`"btree"`, `"vector"`, `"fulltext"`, `"inverted"`) or a dict with detailed configuration:
+The `index_type` parameter is a string or, to set options, a dict with the string as its
+`"type"`:
+
+| `index_type` | Property | Index |
+|---|---|---|
+| `"btree"`, `"scalar"` | scalar | B-tree: equality, ranges, prefixes |
+| `"hash"` | scalar | Equality; built as a B-tree |
+| `"bitmap"` | scalar with few values | Bitmap |
+| `"label_list"` | `list:T` | Which lists hold a value |
+| `"fulltext"` | `string` | Full-text search with BM25 |
+| `"inverted"` | `list:string` | `ANY(x IN n.tags WHERE x IN [...])` |
+| `"vector"` | `vector:N`, `list:vector:N` | Nearest neighbors |
+| `{"type": "sparse"}` | `sparse_vector:N` | Sparse vector search. As a plain string it is refused |
+
+An index needs a declared property of a fitting type, and a property has one vector index.
+In the example, `embedding` and `tokens` show one configuration each.
 
 ```python
 # Indexed properties must be declared on the label first
@@ -767,8 +946,10 @@ builder = (
     db.schema().label("Document")
     .property("name", "string")
     .vector("embedding", 768)               # VECTOR(768)
+    .vector("title_embedding", 768)
     .property("tokens", "list:vector:128")  # multi-vector, for MUVERA
     .property("content", "string")
+    .property("terms", "sparse_vector:30522")
 )
 
 # Simple index
@@ -784,7 +965,7 @@ builder.index("embedding", {
 })
 
 # HNSW configuration
-builder.index("embedding", {
+builder.index("title_embedding", {
     "type": "vector",
     "algorithm": "hnsw",
     "m": 32,
@@ -809,6 +990,11 @@ builder.index("content", {
     "ngram_min": 2,
     "ngram_max": 4
 })
+
+# Sparse vector index
+builder.index("terms", {"type": "sparse"})
+
+builder.apply()
 ```
 
 `"tokenizer"` is one of `"standard"` (default), `"whitespace"`, `"ngram"` or `"custom"`
@@ -838,6 +1024,17 @@ Bulk loading APIs are accessed through a **Transaction**.
 ### BulkWriter
 
 High-throughput bulk data ingestion. Created via `tx.bulk_writer().build()`.
+
+<!-- doc-run: fresh -->
+<!-- doc-run: setup
+import uni_db
+db = uni_db.Uni.temporary()
+db.schema() \
+  .label("Person").property("name", "string").property_nullable("age", "int") \
+  .property_nullable("tenant", "string").done() \
+  .edge_type("KNOWS", ["Person"], ["Person"]).property_nullable("since", "int").done() \
+  .apply()
+-->
 
 ```python
 session = db.session()
@@ -874,7 +1071,7 @@ Returned by `tx.bulk_writer()`. All methods are chainable.
 | `.async_indexes(bool)` | Rebuild every index kind whose `defer_*` flag is unset in the background (default `False`) |
 | `.validate_constraints(bool)` | Enable/disable constraint validation |
 | `.max_buffer_size_bytes(n)` | Maximum in-memory buffer size |
-| `.on_progress(callback)` | Register a progress callback (receives `BulkProgress`). It runs inside the insert or commit: calling the same writer from it raises `RuntimeError`, and an exception it raises goes to `sys.unraisablehook` while the load goes on |
+| `.on_progress(callback)` | Register a progress callback (receives a `BulkProgress`: `phase`, `rows_processed`, `total_rows`, `current_label`, `elapsed_secs`). It runs inside the insert or commit: calling the same writer from it raises `RuntimeError`, and an exception it raises goes to `sys.unraisablehook` while the load goes on |
 | `.skip_before_triggers(bool)` | Load even though a synchronous before-trigger subscribes to what it writes, without running that trigger (by default such a load is refused) |
 | `.build()` | Build the `BulkWriter` |
 
@@ -914,9 +1111,11 @@ for a string that is not a load id.
 Context manager support (auto-aborts on exception):
 
 ```python
-with tx.bulk_writer().build() as writer:
-    writer.insert_vertices("Person", [...])
-    writer.commit()
+with session.tx() as tx:
+    with tx.bulk_writer().build() as writer:
+        writer.insert_vertices("Person", [{"name": "Carol", "age": 28}])
+        writer.commit()
+    tx.commit()
 ```
 
 ### StreamingAppender
@@ -924,6 +1123,8 @@ with tx.bulk_writer().build() as writer:
 Single-label streaming appender for incremental loading. Created via `tx.appender(label)`.
 
 ```python
+data_source = [{"name": "Dana", "age": 41}, {"name": "Eli", "age": 19}]
+
 with session.tx() as tx:
     appender = tx.appender("Person")
     for record in data_source:
@@ -973,7 +1174,7 @@ Then query:
 
 ```python
 session = db.session()
-query_vec = [0.1, 0.2, ...]  # 128 dimensions
+query_vec = [0.1] * 128  # as many numbers as the property has dimensions
 result = session.query(
     "CALL uni.vector.query('Document', 'embedding', $vec, 10) "
     "YIELD vid, distance RETURN vid, distance",
@@ -1014,12 +1215,15 @@ fork.query("MATCH (p:Person) RETURN count(p) AS n")
 session.is_forked()      # False on the primary session
 ```
 
+`session.fork(name)` opens the fork if there is one of that name. `.new_()` demands a new
+one: `build()` then raises `UniForkAlreadyExistsError` for a name that is taken.
+
 ### Session methods
 
 | Method | Returns | Description |
 |---|---|---|
-| `session.fork(name)` | `ForkBuilder` | Open or create a fork. `.ttl()`, then `.build()` |
-| `session.fork_schema()` | `ForkSchemaBuilder` | Fork-local schema additions; `.apply()` |
+| `session.fork(name)` | `ForkBuilder` | Open or create a fork. `.ttl(timedelta)` and `.new_()` if wanted, then `.build()` |
+| `session.fork_schema()` | `ForkSchemaBuilder` | Fork-local schema additions: `.label(name)`, `.edge_type(name, from_labels, to_labels)`, `.apply()` |
 | `session.is_forked()` | `bool` | Whether this session is scoped to a fork |
 
 ### Lifecycle and admin (on `Uni` / `AsyncUni`)
@@ -1031,6 +1235,10 @@ session.is_forked()      # False on the primary session
 | `check_forks(name=None)` | `list[ForkCheck]` | Whether one fork, or every fork, finds the files it inherited: `sound`, `at_risk`, `copied`, `moved` or `damaged`. See [Moving and copying a store](../features/forks.md#moving-and-copying-a-store) |
 | `drop_fork(name)` | `None` | Drop a leaf fork. **Refuses a fork with children or tags** |
 | `drop_fork_cascade(name)` | `None` | Drop a fork and its whole subtree; refuses if any fork in it has tags |
+
+A `ForkInfo` has `id`, `name`, `parent_fork_id`, `parent_snapshot_id`, `created_at`,
+`ttl_expires_at`, `schema_version_at_creation`, `datasets` (the branch of each table that
+the fork has written) and `status` (`ForkStatus.Active`, `.Pending` or `.Tombstoned`).
 
 ### Tags
 
@@ -1053,10 +1261,8 @@ raises `UniInvalidArgumentError`.
 db.tag_fork("scenario_1", "audit-2026-q1")
 db.list_fork_tags("scenario_1")   # tags of the live fork
 
-# Later: untag, then drop
+# Later: untag. Only a fork without tags can be dropped.
 db.untag_fork("scenario_1", "audit-2026-q1")
-del fork
-db.drop_fork("scenario_1")
 ```
 
 ### Diff and promote
@@ -1066,7 +1272,7 @@ db.drop_fork("scenario_1")
 | `diff_fork_primary(fork_name)` | `ForkDiff` | Fork vs primary |
 | `diff_forks(a, b)` | `ForkDiff` | Two forks against each other |
 | `promote_from_fork(fork_name, patterns)` | `PromoteReport` | Apply fork changes to primary |
-| `promote_from_fork_with_options(fork_name, patterns, ...)` | `PromoteReport` | As above, with options |
+| `promote_from_fork_with_options(fork_name, patterns, options)` | `PromoteReport` | As above, with a `PromoteOptions` |
 
 Diff identity is a **content-addressed UID**, not a VID, so sibling forks and
 entirely unrelated forks compare correctly even when their VIDs collide. An
@@ -1083,6 +1289,10 @@ for c in diff.vertices.changed:
     print(c.label, c.ext_id, c.vid, [(p.key, p.before, p.after) for p in c.changes])
 ```
 
+A `ForkDiff` has `vertices` and `edges`, each with the lists `added`, `deleted` and
+`changed`. `is_empty()` and `total_rows()` sum it up, and `invert()` gives the diff seen
+from the other side.
+
 Promote runs inside **one** primary transaction across every pattern, so a
 failure on pattern *N* rolls back patterns 1..*N*-1. Mix vertex and edge patterns
 in a single call when edges need their endpoints promoted alongside them —
@@ -1095,7 +1305,34 @@ report = db.promote_from_fork("scenario_1", [
     PromotePattern.label("Person"),
     PromotePattern.edge_type("KNOWS"),
 ])
+print(report.vertices_inserted, report.edges_inserted, report.per_pattern_inserted)
+
+# A dropped fork is gone for good. Close its sessions first.
+del fork
+db.drop_fork("scenario_1")
 ```
+
+Both patterns take a second argument, `where_clause`, which selects rows: a Cypher
+condition over the vertex `n`, or over the relationship `r` and its ends `a` and `b`, as in
+`PromotePattern.label("Person", "n.age > 30")`.
+
+A plain promote only adds rows. `PromoteOptions(upsert=False, delete_promotion=False,
+on_conflict=ConflictPolicy.Skip)` changes that:
+
+| Option | Effect |
+|---|---|
+| `upsert=True` | A vertex that primary has under the same label and `ext_id` is updated instead of added a second time |
+| `delete_promotion=True` | What the fork deleted is deleted on primary too, and rows that primary changed since the fork are found as conflicts |
+| `on_conflict` | For such a conflict: `ConflictPolicy.Skip` keeps primary's row, `ConflictPolicy.Overwrite` takes the fork's |
+
+| `PromoteReport` | Counts |
+|---|---|
+| `vertices_inserted`, `vertices_updated`, `vertices_deleted`, `edges_inserted`, `per_pattern_inserted` | What was written; the last one a list with a number for each pattern |
+| `vertices_skipped_uid_conflict`, `edges_skipped_duplicate`, `vertices_skipped_no_op` | Primary has the same row already |
+| `vertices_conflicting` | Primary changed the row since the fork |
+| `vertices_skipped_no_ext_id_for_delete` | Deleted vertices without an `ext_id`, which primary cannot be searched for |
+| `edges_skipped_no_endpoint` | Primary lacks an endpoint |
+| `edges_skipped` | Relationships of types that no pattern named |
 
 A label or edge type the fork *declared* (through `fork_schema()`) must be
 declared on primary first; promote checks for it before opening the transaction
@@ -1110,6 +1347,21 @@ promoted as is.
 Locy is Uni's built-in Datalog-based reasoning engine. Evaluate programs through a Session or Transaction.
 
 ### Basic Evaluation
+
+<!-- doc-run: fresh -->
+<!-- doc-run: setup
+import uni_db
+db = uni_db.Uni.temporary()
+db.schema() \
+  .label("Person").property("name", "string").property_nullable("age", "int") \
+  .property_nullable("tenant", "string").done() \
+  .edge_type("KNOWS", ["Person"], ["Person"]).property_nullable("since", "int").done() \
+  .apply()
+-->
+
+<!-- doc-run: setup
+db.session().run("CREATE (:Person {name: 'Alice', age: 30})-[:KNOWS]->(:Person {name: 'Bob', age: 25})")
+-->
 
 ```python
 session = db.session()
@@ -1142,6 +1394,14 @@ print(result.stats)  # LocyStats(strata=..., iterations=..., time=...)
 ### Builder Pattern
 
 ```python
+program = """
+    CREATE RULE influences AS
+        MATCH (a:Person)-[:KNOWS]->(b:Person)
+        WHERE a.name = $start_node
+        DERIVE (a)-[:INFLUENCES]->(b)
+
+    DERIVE influences
+"""
 result = (
     session.locy_with(program)
     .param("start_node", "Alice")
@@ -1161,7 +1421,7 @@ result = (
 After evaluating a Locy program at the session level, materialize its writes into the graph. `result.derived_fact_set` holds every write of the program — `DERIVE` output and Cypher write commands, in program order — and `tx.apply` replays them in one transaction. (The program's own later commands already read those writes; see [Commands run in sequence](../locy/rule-semantics.md#commands-run-in-sequence).)
 
 ```python
-result = session.locy(program)
+result = session.locy(program, {"start_node": "Alice"})
 
 with session.tx() as tx:
     apply_result = tx.apply(result.derived_fact_set)
@@ -1171,9 +1431,14 @@ with session.tx() as tx:
     tx.commit()
 ```
 
+A `DerivedFactSet` can be looked at first: `evaluated_at_version`, `vertex_count`,
+`edge_count`, `fact_count`, `vertices` (rows by label), `edges` and `is_empty()`.
+
 For controlled application with version gap checks:
 
 ```python
+result = session.locy(program, {"start_node": "Alice"})
+
 with session.tx() as tx:
     apply_result = (
         tx.apply_with(result.derived_fact_set)
@@ -1184,14 +1449,56 @@ with session.tx() as tx:
     tx.commit()
 ```
 
+### LocyConfig
+
+`with_config` takes a dict or a `LocyConfig`, whose constructor has these keyword
+arguments, all optional. In a dict the timeout is called `timeout`.
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `max_iterations` | 1000 | Iterations of one recursive stratum |
+| `timeout_secs` | not set | Limit of the whole evaluation. Not set: 300 s, and the database's `query_timeout` for each operator |
+| `allow_partial` | `False` | At a limit return what there is, with `incomplete` set, instead of raising `UniLocyIncompleteError` |
+| `max_explain_depth` | 100 | Depth of a derivation tree |
+| `max_abduce_candidates`, `max_abduce_results` | 20, 10 | Changes that `ABDUCE` tries, and those it returns |
+| `max_derived_bytes` | 256 MiB | Memory of the facts of one relation |
+| `deterministic_best_by` | `True` | `BEST BY` settles a tie by the other columns |
+| `strict_probability_domain` | `False` | Refuse a probability outside 0 to 1 instead of clamping it |
+| `probability_epsilon` | 1e-15 | Products below this are summed as logarithms |
+| `exact_probability` | `False` | Exact probabilities where facts share evidence |
+| `max_bdd_variables` | 1000 | Base facts per group that the exact way may use |
+| `top_k_proofs` | 0 (all) | Proofs kept for each fact |
+| `semiring` | `"add_mult_prob"` | Also `"max_min_prob"`, `"bdd_exact"`, `{"top_k_proofs": k}` |
+| `goal_directed` | `"auto"` | Evaluate a `QUERY` from its condition: `"on"`, `"off"`, `"shadow"` |
+| `returned_rules` | `"all"` | Rules whose facts `derived` has: `"none"` or a list of names |
+| `neural_predicates_preview` | `True` | Accept `CREATE MODEL` |
+| `classifier_cache_max` | 100000 | Answers of classifiers that are kept |
+| `max_slg_depth` | | Deprecated, without effect |
+
+`register_classifier(alias, callable, calibrator=None)` gives a `CREATE MODEL` its
+function, `classifier_aliases()` lists those registered.
+
+```python
+config = uni_db.LocyConfig(max_iterations=500, allow_partial=True)
+result = (
+    session.locy_with(program).param("start_node", "Alice").with_config(config).run()
+)
+```
+
 ### LocyResult
 
 | Attribute/Method | Type | Description |
 |------------------|------|-------------|
-| `.derived` | `dict` | Derived relations: `rule_name -> list[dict]` |
+| `.derived` | `dict` | Derived relations: `rule_name -> list[dict]`, converted on first use |
+| `.derived_async()` | awaitable of `dict` | The same without blocking the event loop |
 | `.stats` | `LocyStats` | Evaluation statistics |
 | `.command_results` | `list` | One result per command; an ASSUME's `AssumeCommandResult` has `.results` (one per body command), `.derived` and `.rows` |
-| `.warnings` | `list` | Runtime warnings |
+| `.warnings` | `list[dict]` | Runtime warnings; `.warnings_list()` returns the same |
+| `.compile_warnings` | `list[dict]` | What the compiler warns of: `code`, `message`, `rule_name` |
+| `.notices` | `list[str]` | A bound that cut an answer, and the warnings of the program's Cypher statements |
+| `.incomplete` | `dict \| None` | With `allow_partial`, what a limit cut; `None` for a complete result |
+| `.timed_out` | `bool` | Whether a limit cut the evaluation: `True` exactly when `incomplete` is set |
+| `.metrics` | `QueryMetrics` | Times and scan counters |
 | `.approximate_groups` | `dict` | Groups with approximate probabilities: `rule_name -> list[str]` |
 | `.derived_fact_set` | `DerivedFactSet \| None` | Opaque fact set for `tx.apply()`; `None` when there is nothing to apply, and always from `tx.locy(...)`, which writes into its transaction directly |
 | `.rows()` | `list \| None` | Rows from the first QUERY or Cypher command, searching an ASSUME's body results depth first |
@@ -1208,6 +1515,7 @@ See [Locy Overview](../locy/index.md) for the language reference.
 
 Access the configured model runtime via `db.xervo()`. Requires a Xervo catalog configured at database open time.
 
+<!-- doc-run: skip reason="needs a model" -->
 ```python
 db = (
     uni_db.UniBuilder.open("./graph")
@@ -1260,6 +1568,7 @@ With a kniv v7 model under an `nlp` alias, `extract_facts()` and
 See [NLP Extraction](../features/nlp-extraction.md) for the attributes and
 their meaning.
 
+<!-- doc-run: skip reason="needs a model" -->
 ```python
 xervo = db.xervo()
 
@@ -1293,6 +1602,7 @@ the same methods as coroutines.
 `uni.nlp.words` and `uni.nlp.sentences`, as `AnalyzedWord` /
 `AnalyzedSentence` objects. They take the same `input` and only `alias`.
 
+<!-- doc-run: skip reason="needs a model" -->
 ```python
 for w in xervo.analyze_words("Ada Lovelace wrote the first program."):
     print(w.word, w.text, w.pos, w.lemma, w.head, w.deprel, w.morph)
@@ -1310,6 +1620,7 @@ for s in xervo.analyze_sentences("I love it! Did Babbage build the engine?"):
 
 Pre-load models at startup to avoid cold-start latency on first inference. Without prefetch, the first call to `embed()`, `generate()`, or a query that reranks pays the full model load cost (download, session init, warmup).
 
+<!-- doc-run: skip reason="needs a model" -->
 ```python
 xervo = db.xervo()
 xervo.prefetch(["embed/default", "llm/default"])  # blocks until loaded
@@ -1327,6 +1638,7 @@ therefore costs N copies of every model.
 Build the runtime once and pass the handle to each builder to share one resident
 copy:
 
+<!-- doc-run: skip reason="needs a model" -->
 ```python
 runtime = uni_db.ModelRuntime.from_catalog_str(catalog_json)
 # or: uni_db.ModelRuntime.from_catalog_file("./models.json")
@@ -1352,6 +1664,7 @@ model rather than staying flat.
 A runtime can also come from a database that already has one, which is useful
 when a bootstrap database owns the catalog:
 
+<!-- doc-run: skip reason="needs a model" -->
 ```python
 runtime = bootstrap.xervo().raw_runtime()   # None if no Xervo is configured
 db = uni_db.UniBuilder.open("./graph").xervo_runtime(runtime).build()
@@ -1372,6 +1685,7 @@ loop, which matters when the catalog uses `"warmup": "eager"`.
 
 ### Async Xervo
 
+<!-- doc-run: skip reason="needs a model" -->
 ```python
 db = await uni_db.AsyncUni.builder() \
     .open("./graph") \
@@ -1387,10 +1701,12 @@ result = await xervo.generate_text("llm/default", "Hello!")
 ### Message Constructors
 
 ```python
+from uni_db import Message
+
 Message.user("content")        # role = "user"
 Message.assistant("content")   # role = "assistant"
 Message.system("content")      # role = "system"
-Message(role, content)         # explicit
+Message("user", "content")     # explicit
 ```
 
 `generate()` also accepts plain dicts with `"role"` and `"content"` keys instead of `Message` objects.
@@ -1400,6 +1716,17 @@ Message(role, content)         # explicit
 ## Prepared Statements
 
 Prepare a query or Locy program once, then execute it many times with different parameters. Avoids repeated parsing and planning.
+
+<!-- doc-run: fresh -->
+<!-- doc-run: setup
+import uni_db
+db = uni_db.Uni.temporary()
+db.schema() \
+  .label("Person").property("name", "string").property_nullable("age", "int") \
+  .property_nullable("tenant", "string").done() \
+  .edge_type("KNOWS", ["Person"], ["Person"]).property_nullable("since", "int").done() \
+  .apply()
+-->
 
 ### PreparedQuery
 
@@ -1465,6 +1792,7 @@ Subscribe to real-time commit notifications from any session.
     immediately before this one. Filter skips are never counted there, so
     `labels()` or `debounce()` cannot raise a false alarm.
 
+    <!-- doc-run: skip reason="reads the stream opened below" -->
     ```python
     for notification in stream:
         if notification.dropped_before:
@@ -1480,19 +1808,31 @@ Subscribe to real-time commit notifications from any session.
 ```python
 session = db.session()
 
-# Watch all commits
-with session.watch() as stream:
-    for notification in stream:
-        print(f"v{notification.version}: {notification.labels_affected}")
-
 # Watch with filters
 stream = (
     session.watch_with()
     .labels(["Person", "Company"])
     .edge_types(["WORKS_AT"])
+    .exclude_session(session.id())   # not what this session commits
     .build()
 )
+stream.close()
+
+# Watch all commits. The loop ends when another thread calls stream.close().
+with session.watch() as stream:
+    db.session().run("CREATE (:Person {name: 'Alice'})")
+    for notification in stream:
+        print(f"v{notification.version}: {notification.labels_affected}")
+        break
 ```
+
+| `WatchBuilder` | Description |
+|---|---|
+| `.labels(list)`, `.edge_types(list)` | Only commits that touch one of them |
+| `.exclude_session(session_id)` | Leave out what that session commits |
+| `.debounce(seconds)` | At most one notification in that time; the others are dropped |
+| `.build()` | A `CommitStream`, whose loop blocks the thread |
+| `.build_async()` | An `AsyncCommitStream` for `async for`, from a `Session` and an `AsyncSession` alike |
 
 `CommitNotification` fields:
 
@@ -1507,6 +1847,8 @@ stream = (
 | `tx_id` | `str` | Transaction ID |
 | `session_id` | `str` | Committing session ID |
 | `causal_version` | `int` | Version when the transaction started |
+| `dropped_before` | `int` | Commits lost just before this one because the reader was too slow |
+| `redacted` | `bool` | Whether an authorization policy hides labels or types of this commit from the reader |
 
 ### Session Hooks
 
@@ -1544,6 +1886,14 @@ statements and Locy programs. `apply` is one statement with the text
 `ctx["outcome"]`. For a statement that fails or is cancelled, `metrics` holds its
 duration only.
 
+`ctx` is a dict:
+
+| Hook | Keys |
+|---|---|
+| `before_query` | `session_id`, `query_text`, `query_type`, `params` |
+| `after_query` | `session_id`, `query_text`, `query_type`, `outcome` |
+| `before_commit`, `after_commit` | `session_id`, `tx_id`, `mutation_count` |
+
 `after_query` and `after_commit` may also take `ctx` alone. What they raise changes
 nothing any more and is passed to `sys.unraisablehook`.
 
@@ -1564,6 +1914,13 @@ When defining properties with strings in `SchemaBuilder`:
 | `"float32"` | `float` | 32-bit float |
 | `"bool"` | `bool` | Boolean |
 | `"vector:N"` | `list[float]` | N-dimensional float vector |
+| `"sparse_vector:N"` | `SparseVector` | Learned sparse vector with N terms |
+| `"binary_vector:N"` | `list[int]` | N integers from 0 to 255, compared bit by bit: 64 bits are `"binary_vector:8"` |
+| `"list:T"` | `list` | List of a type, as `"list:string"` or `"list:vector:128"` (a multi-vector) |
+| `"map:string:T"` | `dict` | Map of a type; the keys are always strings |
+| `"point:geographic"`, `"point:cartesian2d"`, `"point:cartesian3d"` | `dict` | Point |
+| `"crdt:T"` | `dict` | `GCounter`, `GSet`, `ORSet`, `LWWRegister`, `LWWMap`, `Rga`, `VectorClock` or `VCRegister`, in any case |
+| `"btic"` | `Btic` | Time interval with a granularity and a certainty |
 | `"timestamp"` | `datetime` | Timestamp |
 | `"date"` | `date` | Calendar date |
 | `"time"` | `time` | Time of day |
@@ -1571,6 +1928,10 @@ When defining properties with strings in `SchemaBuilder`:
 | `"duration"` | `timedelta` or `Duration` | Duration |
 | `"json"` | `Any` | Arbitrary JSON-like value |
 | `"bytes"` | `bytes` | Raw byte buffer |
+
+The types in a name can be nested: `"map:string:list:int"`. Declare a property with
+`.property(name, type)` if every write supplies it, else with
+`.property_nullable(name, type)`.
 
 ### Value Limits
 
@@ -1660,7 +2021,7 @@ For programmatic type definitions, use `uni_db.DataType`:
 ```python
 from uni_db import DataType
 
-db.schema().label("Person") \
+db.schema().label("Player") \
     .property("name", DataType.STRING()) \
     .property("age", DataType.INT64()) \
     .property("score", DataType.FLOAT64()) \
@@ -1688,9 +2049,11 @@ Available constructors:
 | `DataType.DURATION()` | Duration |
 | `DataType.JSON()` | Arbitrary value |
 | `DataType.BYTES()` | Raw byte buffer (images, audio, blobs) |
+| `DataType.BTIC()` | Time interval with a granularity and a certainty |
 | `DataType.vector(dimensions)` | N-dimensional float vector |
+| `DataType.sparse_vector(dimensions)` | Learned sparse vector |
 | `DataType.list(element_type)` | Typed list |
-| `DataType.map(key_type, value_type)` | Typed map |
+| `DataType.map(key_type, value_type)` | Typed map. The key type must be `DataType.STRING()`; any other is refused |
 | `DataType.crdt(crdt_type)` | CRDT type |
 
 ---
@@ -1700,6 +2063,22 @@ Available constructors:
 ### QueryResult
 
 Returned by `session.query()` and `tx.query()`. Implements the sequence protocol.
+
+<!-- doc-run: fresh -->
+<!-- doc-run: setup
+import uni_db
+db = uni_db.Uni.temporary()
+db.schema() \
+  .label("Person").property("name", "string").property_nullable("age", "int") \
+  .property_nullable("tenant", "string").done() \
+  .edge_type("KNOWS", ["Person"], ["Person"]).property_nullable("since", "int").done() \
+  .apply()
+-->
+
+<!-- doc-run: setup
+db.session().run("CREATE (:Person {name: 'Alice', age: 30})-[:KNOWS]->(:Person {name: 'Bob', age: 25})")
+session = db.session()
+-->
 
 ```python
 result = session.query("MATCH (n:Person) RETURN n.name AS name, n.age AS age")
@@ -1867,8 +2246,9 @@ Every read returns `Row`, the type a `QueryResult` holds and the builders'
 Also supports Python iterator protocol:
 
 ```python
-for row in cursor:
-    print(row)
+with session.query_with("MATCH (n) RETURN n").cursor() as cursor:
+    for row in cursor:
+        print(row)
 ```
 
 Threads, or the tasks of an async cursor, may share a cursor: their calls run one after the
@@ -1912,6 +2292,13 @@ print(profile.warnings)  # EXPLAIN's warnings plus rewrites declined at physical
 ### Locy EXPLAIN
 
 ```python
+program = """
+    CREATE RULE knows AS
+        MATCH (a:Person)-[:KNOWS]->(b:Person)
+        YIELD KEY a, KEY b
+
+    QUERY knows
+"""
 explain = session.locy_with(program).explain()
 
 print(explain.plan_text)
@@ -1952,10 +2339,10 @@ for snap in db.list_snapshots():
 
 # Restore to a snapshot (data and schema)
 db.restore_snapshot(snapshot_id)
-
-# Delete a snapshot; compaction then reclaims the versions only it kept
-db.delete_snapshot(snapshot_id)
 ```
+
+`db.delete_snapshot(snapshot_id)` removes one; compaction then reclaims the versions only
+it kept.
 
 ### Time-Travel Reads
 
@@ -1969,13 +2356,24 @@ session.pin_to_version(snapshot_id)
 result = session.query("MATCH (n:Person) RETURN n")
 
 # Or pin to a timestamp (seconds since epoch)
-session.pin_to_timestamp(1700000000.0)
+import time
+session.pin_to_timestamp(time.time())
 
 # Unpin and return to latest
 session.refresh()
 ```
 
 ### Async Snapshots
+
+<!-- doc-run: fresh -->
+<!-- doc-run: setup
+import uni_db
+db = await uni_db.AsyncUni.temporary()
+await db.schema().label("Person").property("name", "string").apply()
+tx = await db.session().tx()
+await tx.execute("CREATE (:Person {name: 'Alice'})")
+await tx.commit()
+-->
 
 ```python
 snapshot_id = await db.create_snapshot("pre-migration")
@@ -1991,6 +2389,12 @@ await db.delete_snapshot(snapshot_id)
 ## Error Handling
 
 All exceptions inherit from `uni_db.UniError`, which inherits from Python's `Exception`.
+
+<!-- doc-run: fresh -->
+<!-- doc-run: setup
+import uni_db
+db = uni_db.Uni.temporary()
+-->
 
 ```python
 import uni_db
@@ -2015,168 +2419,68 @@ command raises `UniConstraintError`, an option a nested procedure refuses
 raises `UniInvalidArgumentError`, and so on. `UniQueryError` is for errors
 with no more specific class.
 
-**Base:**
+[Errors](errors.md) lists every exception: when it occurs, the class it extends and the
+attributes it carries. What a program most often tells apart:
 
-| Exception | Description |
-|-----------|-------------|
-| `UniError` | Base for all Uni database errors |
+| To catch | Class |
+|---|---|
+| Text that is not valid Cypher or Locy | `UniParseError` |
+| A statement that cannot be planned or run, a missing `$parameter` included | `UniQueryError` |
+| A refused value, option or argument | `UniTypeError`, `UniInvalidArgumentError` |
+| A broken uniqueness, required value, `CHECK` or edge endpoint | `UniConstraintError` |
+| A limit of time or memory | `UniTimeoutError`, `UniMemoryLimitExceededError` |
+| What running the transaction again can cure | `uni_db.RETRIABLE_EXCEPTIONS`, a tuple of classes for `except` |
+| Another writer has the store open | `UniStoreLockedError` |
+| A Locy program that does not compile, or fails while it runs | `UniLocyCompileError`, `UniLocyRuntimeError`, both `UniQueryError`s |
+| A model that names a calibration its classifier lacks | `UniModelCalibrationNotRegisteredError`, a `UniQueryError` |
 
-**Database Lifecycle:**
+### Retrying
 
-| Exception | Description |
-|-----------|-------------|
-| `UniNotFoundError` | Database path does not exist |
-| `UniStoreLockedError` | Another handle holds the store open for writing; `holder` names it |
-| `UniWriterFencedError` | This handle lost the store (lease taken over or lapsed, closed, read-only) |
-| `UniStaleWalError` | A hybrid store's local WAL belongs to an earlier writer; `store`, `wal`, `segments` |
-| `UniDatabaseLockedError` | Kept for compatibility; nothing raises it (see `UniStoreLockedError`) |
+`transact_with_retry` runs a function in a transaction, commits, and starts again after a
+retriable error; `async_transact_with_retry` does the same with an `AsyncSession`.
 
-**Schema:**
+```python
+def add_person(tx):
+    return tx.execute("CREATE (:Person {name: 'Alice'})")
 
-| Exception | Description |
-|-----------|-------------|
-| `UniSchemaError` | Schema definition or migration error |
-| `UniLabelNotFoundError` | Label not found in schema |
-| `UniEdgeTypeNotFoundError` | Edge type not found in schema |
-| `UniPropertyNotFoundError` | Property not found on entity |
-| `UniIndexNotFoundError` | Index not found |
-| `UniLabelAlreadyExistsError` | Label already exists |
-| `UniEdgeTypeAlreadyExistsError` | Edge type already exists |
-| `UniConstraintError` | Constraint violation |
-| `UniEdgeEndpointError` | Subclass of `UniConstraintError`: an edge's endpoint lacks every label its edge type allows; `edge_type`, `endpoint`, `labels`, `allowed` |
-| `UniEdgeIdentityError` | Subclass of `UniConstraintError`: a `SET` / `REMOVE` on a relationship named other endpoints or another type; `eid`, `stored`, `requested` |
-| `UniInvalidIdentifierError` | Invalid identifier name |
+uni_db.transact_with_retry(session, add_person, max_attempts=5)
+```
 
-**Query & Parse:**
+---
 
-| Exception | Description |
-|-----------|-------------|
-| `UniParseError` | Cypher or Locy parse error |
-| `UniQueryError` | Query execution error |
-| `UniParameterMissingError` | Subclass of `UniQueryError`: the query refers to a `$parameter` the call did not supply; `names` |
-| `UniEphemeralWriteError` | Subclass of `UniQueryError`: a write targeted an ephemeral (in-query, return-only) node or edge such as `uni.create.vNode` mints; `kind` (`node` / `edge`), `id` |
-| `UniTriggerRejectedError` | A synchronous before-mutation or before-commit trigger rejected the commit; `trigger`, `reason` |
-| `UniTypeError` | Type mismatch error |
+## About the Installed Wheel
 
-**Transaction:**
-
-| Exception | Description |
-|-----------|-------------|
-| `UniTransactionError` | General transaction error |
-| `UniUncommittedWritesError` | Subclass of `UniTransactionError`: the operation cannot run in a transaction holding uncommitted writes; `operation`, `reason` |
-| `UniTransactionRollbackOnlyError` | Subclass of `UniTransactionError`: a previous statement in the transaction failed, so every further statement and `commit()` is refused; roll back and retry in a fresh transaction |
-| `UniTransactionConflictError` | Transaction serialization conflict |
-| `UniTransactionAlreadyCompletedError` | Transaction already committed or rolled back |
-| `UniTransactionExpiredError` | Transaction exceeded its deadline |
-| `UniCommitTimeoutError` | Commit timed out waiting for writer lock |
-| `UniConstraintConflictError` | Commit-time uniqueness race (e.g. concurrent `MERGE` on the same key); retriable |
-| `UniLockTimeoutError` | Timed out waiting for a `FOR UPDATE` row lock; retriable |
-| `UniStoreRestoredError` | A snapshot was restored, or a property renamed or dropped, since the statement, transaction or bulk load began; nothing of it was applied; retriable |
-
-**Resource Limits:**
-
-| Exception | Description |
-|-----------|-------------|
-| `UniMemoryLimitExceededError` | Query exceeded memory limit |
-| `UniTimeoutError` | Operation timed out |
-| `UniWriteStalledError` | Writes stopped at the write throttle's hard limit with compaction disabled; `l1_runs`, `hard_limit` |
-| `UniRegexBacktrackLimitError` | A `=~` match exceeded `regex_backtrack_limit`; carries `pattern` and `limit` |
-| `UniGraphComputeIncompleteError` | A graph algorithm stopped before completing; `reason` (`timeout`, `iteration_limit`, `exhausted`), `algorithm`, `elapsed_ms`, `iterations`, `work_charged`, `work_budget` |
-
-**Access Control:**
-
-| Exception | Description |
-|-----------|-------------|
-| `UniReadOnlyError` | Write on a read-only database |
-| `UniPermissionDeniedError` | Permission denied |
-| `UniAuthorizationDeniedError` | Subclass of `UniPermissionDeniedError`: an authorization policy denied the operation for the session's principal; `reason` |
-| `UniAuthenticationError` | The credentials matched no authentication provider, or it rejected them; `reason` |
-
-**Storage & I/O:**
-
-| Exception | Description |
-|-----------|-------------|
-| `UniStorageError` | Storage layer error |
-| `UniIOError` | I/O error |
-| `UniInternalError` | Internal error |
-
-**Snapshot:**
-
-| Exception | Description |
-|-----------|-------------|
-| `UniSnapshotNotFoundError` | Snapshot not found |
-
-**Arguments:**
-
-| Exception | Description |
-|-----------|-------------|
-| `UniInvalidArgumentError` | Invalid argument |
-
-**Concurrency:**
-
-| Exception | Description |
-|-----------|-------------|
-| `UniWriteContextAlreadyActiveError` | A write context is already active on the session |
-| `UniCancelledError` | Operation was cancelled |
-
-**Locy:**
-
-| Exception | Description |
-|-----------|-------------|
-| `UniStaleDerivedFactsError` | Derived facts are stale relative to current database version |
-| `UniRuleConflictError` | Locy rule conflict during promotion |
-| `UniHookRejectedError` | A session hook rejected the operation |
-| `UniLocyCompileError` | Locy program compilation error |
-| `UniLocyRuntimeError` | Locy program runtime error |
-| `UniLocyIncompleteError` | Evaluation stopped early (timeout or iteration/depth limit); `reason`, `elapsed_ms`, `limit_ms`, `max_iterations`, `completed_strata`, `total_strata`, `incomplete_rules`, `skipped_rules`, `complement_rules_affected` |
-
-**Bulk Loading:**
-
-| Exception | Description |
-|-----------|-------------|
-| `UniBulkCommitIncompleteError` | The load is committed but its publish was not finished; it completes in the background or on the next open. Do not retry. `load_id`, `reason` |
-| `UniBulkCommitOutcomeUnknownError` | Whether the load committed is unknown; reopen and check `bulk_load_applied(load_id)` before retrying. `load_id`, `reason` |
-| `UniBulkLoadFailedError` | An insert or append failed after it had taken rows, so the load cannot be committed; nothing of it was stored. Raised by every later call except `abort()`. `load_id`, `reason` |
-| `UniBulkLoadBlockedByTriggerError` | A synchronous before-trigger watches what the load writes; nothing was written. Load with `skip_before_triggers(True)` to load without running it. Only a Rust trigger plugin can be such a trigger. `trigger`, `target` |
-| `UniBulkLoadUnsupportedError` | The storage backend cannot stage a bulk load (no backend a Python database opens). `reason` |
-
-**Forks:**
-
-| Exception | Description |
-|-----------|-------------|
-| `UniForkNotFoundError` | No fork with that name; `name` |
-| `UniForkNameInvalidError` | Subclass of `UniInvalidArgumentError`: the fork name is empty, all whitespace, too long, or has control characters; nothing was created. `reason` |
-| `UniForkAlreadyExistsError` | A fork with that name already exists; `name` |
-| `UniForkInUseError` | Drop refused while forked sessions are alive; `name`, `holder_count` |
-| `UniForkInflightTxError` | Drop refused while a transaction on the fork has uncommitted mutations; `name` |
-| `UniForkHasChildrenError` | `drop_fork` refused because the fork has nested children; `name`, `children` |
-| `UniForkSubtreeInUseError` | `drop_fork_cascade` refused because the subtree has live sessions or open transactions; `blockers` |
-| `UniForkTaggedError` | `drop_fork` / `drop_fork_cascade` refused because a fork has tags; nothing is dropped. `name`, `tags` |
-| `UniForkDamagedError` | Opening or reading a fork needs files that are not where it looks for them; `name`, `state` (`damaged`, `moved` or `copied`), `tables`, `missing` |
-| `UniForkBudgetExceededError` | Fork creation refused at the `max_forks` cap; `current`, `max` |
-| `UniForkCorruptRegistryError` | The fork registry on disk is malformed |
-| `UniForkLifecycleError` | A step of a fork create, open or drop failed; `name`, `stage` |
-| `UniForkWritesNotYetSupportedError` | A write through a fork was refused because the fork cannot take writes (no current fork raises it) |
-| `UniRestoreBlockedByForksError` | `restore_snapshot` refused because the database has forks; `forks` lists them |
-| `UniRestoreBlockedError` | `restore_snapshot` refused because of an open transaction, a publishing bulk load or a failed flush; `reason` |
-| `UniPropertyChangeBlockedError` | `ALTER ... RENAME PROPERTY` or `DROP PROPERTY` refused because of what uses the property or the new name; `entity`, `property`, `change`, `blockers` |
-
-**Plugins:**
-
-| Exception | Description |
-|-----------|-------------|
-| `UniPluginError` | A plugin load, removal or reload was refused; `plugin`, `reason` (snake_case tag such as `already_installed`, `not_installed`, `in_use`) |
-| `UniPluginInitError` | Subclass of `UniPluginError`: the plugin's init failed |
-| `UniPluginInUseError` | Subclass of `UniPluginError`: another installed plugin depends on it |
-| `UniPluginDependencyError` | Subclass of `UniPluginError`: a required dependency is not installed |
-| `UniPluginAbiError` | Subclass of `UniPluginError`: the plugin's ABI range is not supported |
-| `UniPluginLimitError` | A call into a guest plugin went over a limit and was stopped; `plugin`, `limit` (the `plugin_limits` key) |
+| Name | Description |
+|---|---|
+| `uni_db.VARIANT` | The name of the installed package, such as `uni-db` or `uni-db-cuda` |
+| `uni_db.probe()` | A dict: `variant`, `platform`, `python_version` and `checks`, whether what the variant needs from the machine is there |
+| `uni_db.recommend()` | The name of the package that fits this machine |
 
 ---
 
 ## Async API
 
-The async API mirrors the sync API. All classes are prefixed with `Async` and methods return awaitables.
+The async API mirrors the sync API with classes prefixed by `Async`. A method that reads or
+writes the database is awaited. One that only hands out another object is not:
+
+| Class | Not awaited |
+|---|---|
+| `AsyncUni` | `session()`, `session_template()`, `schema()`, `rules()`, `xervo()`, `indexes()`, `compaction()`, `metrics()`, `config()`, `write_lease()`, `uri`, `builder()`, `recovery_trigger_skips()`, `background_task_count()` |
+| `AsyncSession` | `params()`, `rules()`, `query_with()`, `locy_with()`, `tx_with()`, `fork()`, `fork_schema()` |
+| `AsyncTransaction` | `rules()`, `query_with()`, `execute_with()`, `locy_with()`, `apply_with()`, `bulk_writer()`, `appender_builder()` |
+| Every builder | all but the last call (`fetch_all()`, `run()`, `start()`, `build()`, `apply()`, ...) |
+| `AsyncIndexes`, `AsyncXervo` | `list()`; `is_available()`, `raw_runtime()` |
+
+Some classes have no async form and are shared:
+
+- `Params`, and the `RuleRegistry` of a session or a transaction: their methods are plain
+  calls. `AsyncUni.rules()` gives an `AsyncRuleRegistry`, whose `register()`, `remove()`
+  and `clear()` are awaited, because they store the rules.
+- `PreparedQuery` and `PreparedLocy`: `execute()` blocks the event loop until the
+  statement has ended. Use `session.query()`, whose plan is cached as well, or call
+  `execute` through `asyncio.to_thread`.
+- `WatchBuilder`, from `await session.watch_with()`: `build()` gives the blocking `CommitStream`, `build_async()` an
+  `AsyncCommitStream` for `async for`.
 
 | Sync | Async |
 |------|-------|
@@ -2184,6 +2488,11 @@ The async API mirrors the sync API. All classes are prefixed with `Async` and me
 | `UniBuilder` | `AsyncUniBuilder` |
 | `Session` | `AsyncSession` |
 | `Transaction` | `AsyncTransaction` |
+
+<!-- doc-run: fresh -->
+<!-- doc-run: setup
+import uni_db
+-->
 
 ```python
 db = await uni_db.AsyncUni.open("./graph")
@@ -2199,15 +2508,16 @@ async with db:
     await tx.commit()
 
     # Locy
-    result = await session.locy(program)
-
-    # Xervo
-    xervo = db.xervo()
-    vectors = await xervo.embed("embed/default", ["hello world"])
+    result = await session.locy(
+        "CREATE RULE adult AS MATCH (p:Person) WHERE p.age >= 18 YIELD KEY p.name AS name"
+    )
 ```
 
 ---
 
-## Full API Documentation
+## See Also
 
-See the [auto-generated pdoc documentation](../api/python/index.md) for complete API details including all method signatures and type annotations.
+- [Python Symbols](python-api-symbols.md): every class and method with its signature
+- [Errors](errors.md), [Procedures](procedures.md) and [Functions](functions.md)
+- [Configuration](configuration.md): every setting with its default
+- [Generated documentation of the package](../api/python/index.md)

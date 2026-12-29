@@ -1,4 +1,4 @@
-//! binding-lock and raw-seconds violations and exemptions.
+//! binding-lock, binding-future and raw-seconds violations and exemptions.
 
 pub struct Writer {
     pub(crate) inner: std::sync::Mutex<Option<Slot>>,
@@ -17,6 +17,14 @@ fn timeout(seconds: f64) -> Duration {
 
 fn hand_checked(seconds: f64) -> Option<Duration> {
     Duration::try_from_secs_f64(seconds).ok()
+}
+
+fn uncounted(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    pyo3_async_runtimes::tokio::future_into_py(py, async { Ok(()) })
+}
+
+fn counted(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    crate::completion::future_into_py(py, async { Ok(()) })
 }
 
 #[cfg(test)]

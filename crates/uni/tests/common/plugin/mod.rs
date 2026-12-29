@@ -1,4 +1,6 @@
 pub mod call_contract;
+pub mod catalog_filters;
+pub mod catalog_guide;
 pub mod claimed_names;
 pub mod damaged_declarations;
 pub mod on_every_runtime;

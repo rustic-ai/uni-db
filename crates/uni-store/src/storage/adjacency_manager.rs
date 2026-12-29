@@ -157,6 +157,19 @@ impl PinnedVersions {
         self.state.lock().counts.keys().next().copied()
     }
 
+    /// The versions in-flight readers are pinned at, in ascending order.
+    #[must_use]
+    pub fn pinned(&self) -> Vec<u64> {
+        self.state.lock().counts.keys().copied().collect()
+    }
+
+    /// Whether an in-flight reader is pinned at one of `versions`, and so reads
+    /// a row that was the newest of its node or relationship in just those.
+    #[must_use]
+    pub fn is_pinned_within(&self, versions: std::ops::Range<u64>) -> bool {
+        !versions.is_empty() && self.state.lock().counts.range(versions).next().is_some()
+    }
+
     /// Number of distinct pinned versions; for tests and diagnostics.
     pub fn distinct_pinned(&self) -> usize {
         self.state.lock().counts.len()

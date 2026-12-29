@@ -1,6 +1,8 @@
 # Locy contract drift: one rule, several meanings
 
-**Date:** 2026-10-09 · **Status:** L1 done (`9e24aa3d6`); L2 done (`374be77f2`, closes #298); L3 done (`5d9224467`); YIELD value typing fixed (`821fcca98`); L4 done (`8e081a882`); L5 and L6 implemented (uncommitted) · **Trigger:** issue #298
+> **State on 2026-12-29:** Shipped in 5.0.0, L5 and L6 included.
+
+**Date:** 2026-10-09 · **Status:** L1 done (`9e24aa3d6`); L2 done (`374be77f2`, closes #298); L3 done (`5d9224467`); YIELD value typing fixed (`821fcca98`); L4 done (`8e081a882`); L5 and L6 implemented · **Trigger:** issue #298
 
 ## Why
 

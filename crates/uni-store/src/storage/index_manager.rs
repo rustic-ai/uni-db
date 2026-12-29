@@ -36,10 +36,9 @@ use uni_common::vector_index_opts::{AUTO_SUB_VECTORS, default_refine_factor, def
 ///
 /// Every `create_*_index` path registers the index definition in the schema even
 /// when the backend refuses to build the artifact: `CREATE INDEX` succeeds before
-/// the label has ever been flushed, and a scalar or full-text index over a
-/// degenerate column does not fail its statement. A vector index the backend
-/// refuses is registered too, but the statement that asked for it returns the
-/// error ([`IndexManager::create_vector_index`]).
+/// the label has ever been flushed. An index the backend refuses is registered
+/// too, but the statement that asked for it returns the error
+/// ([`IndexBuild::refused`]).
 ///
 /// The cost used to be paid silently. `IndexMetadata::default()` sets
 /// `status: Online` (`uni-common/src/core/schema/index_types.rs:13-17`), so
@@ -220,10 +219,10 @@ pub fn first_fault(failed: Vec<FailedBuild>) -> Result<()> {
     first_failure(failed.into_iter().filter(|f| !f.refused).collect())
 }
 
-/// What building one vector index did, once its outcome is in the catalog.
+/// What building one index did, once its outcome is in the catalog.
 #[cfg(feature = "lance-backend")]
 #[derive(Debug, Default)]
-struct VectorBuild {
+struct IndexBuild {
     /// Whether the label's table was rewritten, which dropped its other
     /// indexes.
     rewrote: bool,
@@ -776,30 +775,18 @@ impl IndexManager {
     #[instrument(skip(self), level = "info")]
     pub async fn create_vector_index(&self, config: VectorIndexConfig) -> Result<()> {
         let (label, name) = (config.label.clone(), config.name.clone());
+        self.clear_leftovers(&[IndexDefinition::Vector(config.clone())])
+            .await?;
         let build = self
             .create_vector_index_inner(config, Fill::IfUnregistered)
             .await?;
-        // The rewrite dropped the label's other indexes, whatever became of
-        // this one.
-        let restored = if build.rewrote {
-            let skip = HashSet::from([name]);
-            first_fault(
-                self.restore_label_indexes(&label, &HashSet::new(), &skip, false, IndexKinds::ALL)
-                    .await,
-            )
-        } else {
-            Ok(())
-        };
-        match build.refused {
-            Some(e) => Err(e),
-            None => restored,
-        }
+        self.finish_create(&label, name, build).await
     }
 
     /// Like [`Self::create_vector_index`]; `fill` says whether a MUVERA index's
     /// derived FDE column may be (re)materialised by a table rewrite. A build
     /// the storage engine refuses is recorded and handed back in
-    /// [`VectorBuild::refused`], not an `Err`.
+    /// [`IndexBuild::refused`], not an `Err`.
     ///
     /// [`Fill::Rewrite`] re-materialises it over ALL current rows even if it was already
     /// registered: full rebuilds ([`Self::rebuild_indexes_for_label`], hence
@@ -816,7 +803,7 @@ impl IndexManager {
         &self,
         mut config: VectorIndexConfig,
         fill: Fill,
-    ) -> Result<VectorBuild> {
+    ) -> Result<IndexBuild> {
         let unbuildable = {
             // Refused here as at the declaration (`check_index_declaration`): an
             // ANN index is built over a fixed width with a metric that has an
@@ -852,7 +839,7 @@ impl IndexManager {
                         index = %config.name,
                         "MUVERA index left as is: its FDE column needs a table rewrite"
                     );
-                    return Ok(VectorBuild::default());
+                    return Ok(IndexBuild::default());
                 }
             }
             let inner_cfg = VectorIndexConfig {
@@ -871,16 +858,19 @@ impl IndexManager {
         };
         let row_count = self.built_row_count(&config.label, outcome).await;
         config.metadata = outcome.into_metadata(row_count);
+        let on = [config.property.as_str()];
         let refused = refused.map(|e| {
-            let what = format!(
-                "vector index '{}' on {}.{} could not be built and is recorded STALE; \
-                 searches compare every row until a rebuild succeeds: {e:#}",
-                config.name, config.label, config.property
-            );
-            e.context(what)
+            refused_build(
+                "vector",
+                &config.name,
+                &config.label,
+                &on,
+                "searches compare",
+                e,
+            )
         });
         self.record_index(IndexDefinition::Vector(config)).await?;
-        Ok(VectorBuild { rewrote, refused })
+        Ok(IndexBuild { rewrote, refused })
     }
 
     /// Prepare a MUVERA index's derived `__fde_*` column: register it as an internal
@@ -1108,10 +1098,16 @@ impl IndexManager {
                 "Building physical vector index '{}' on '{}'",
                 config.name, table
             );
-            match backend
-                .create_vector_index(&table, property, &config.name, params)
-                .await
+            let built = match drop_misplaced(backend.as_ref(), &table, &config.name, property).await
             {
+                Ok(()) => {
+                    backend
+                        .create_vector_index(&table, property, &config.name, params)
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+            match built {
                 Ok(()) => {
                     info!("Vector index '{}' created", config.name);
                     Ok((BuildOutcome::Built, None))
@@ -1142,30 +1138,25 @@ impl IndexManager {
     #[instrument(skip(self), level = "info")]
     pub async fn create_scalar_index(&self, config: ScalarIndexConfig) -> Result<()> {
         let (label, name) = (config.label.clone(), config.name.clone());
-        if self
+        self.clear_leftovers(&[IndexDefinition::Scalar(config.clone())])
+            .await?;
+        let build = self
             .create_scalar_index_inner(config, Fill::Rewrite)
-            .await?
-        {
-            let skip = HashSet::from([name]);
-            first_fault(
-                self.restore_label_indexes(&label, &HashSet::new(), &skip, false, IndexKinds::ALL)
-                    .await,
-            )?;
-        }
-        Ok(())
+            .await?;
+        self.finish_create(&label, name, build).await
     }
 
     /// [`Self::create_scalar_index`]; `fill` says whether a keyed index's key
     /// columns may be re-derived by a table rewrite ([`Fill::Rewrite`]: a
     /// create, an upgrade, a rebuild; rows written while no such index was
-    /// declared carry no key). Returns whether the table was rewritten, which
-    /// dropped the label's other Lance indexes.
+    /// declared carry no key). A build the storage engine refuses is recorded
+    /// and handed back in [`IndexBuild::refused`], not an `Err`.
     #[cfg(feature = "lance-backend")]
     async fn create_scalar_index_inner(
         &self,
         mut config: ScalarIndexConfig,
         fill: Fill,
-    ) -> Result<bool> {
+    ) -> Result<IndexBuild> {
         // Test-only seam (no-op without `failpoints`): a build that fails
         // after its declaration was published.
         fail::fail_point!("index_manager::scalar-build", |_| Err(anyhow!(
@@ -1194,6 +1185,7 @@ impl IndexManager {
         // which neither the flush nor the rebuild checker retries, rather than
         // attempted (and logged) at every flush.
         check_index_name(&schema, &IndexDefinition::Scalar(config.clone()))?;
+        check_index_properties(&schema, &IndexDefinition::Scalar(config.clone()))?;
         if let Err(reason) = schema.resolve_scalar_index(&mut config) {
             if !schema.records_scalar_index(&config) {
                 return Err(anyhow!("Cannot create index '{}': {reason}", config.name));
@@ -1204,7 +1196,7 @@ impl IndexManager {
                 ..Default::default()
             };
             self.record_index(IndexDefinition::Scalar(config)).await?;
-            return Ok(false);
+            return Ok(IndexBuild::default());
         }
         if config.key.is_some() {
             return self
@@ -1225,16 +1217,29 @@ impl IndexManager {
         };
         let table = table_names::vertex_table_name(label);
 
+        let mut refused = None;
         let outcome = if let Some(backend) = self.backend.as_ref() {
             if backend.table_exists(&table).await? {
                 info!(
                     "Building physical scalar index '{}' on '{}'",
                     config.name, table
                 );
-                if let Err(e) = backend
-                    .create_scalar_index(&table, &columns, backend_idx_type, Some(&config.name))
-                    .await
-                {
+                let column = columns.first().copied().unwrap_or_default();
+                let built =
+                    match drop_misplaced(backend.as_ref(), &table, &config.name, column).await {
+                        Ok(()) => {
+                            backend
+                                .create_scalar_index(
+                                    &table,
+                                    &columns,
+                                    backend_idx_type,
+                                    Some(&config.name),
+                                )
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    };
+                if let Err(e) = built {
                     // The error is reported as-is. It previously read "(table
                     // may be empty)", which guessed at a cause and guessed
                     // wrong for the reachable case — a column that does not
@@ -1243,6 +1248,7 @@ impl IndexManager {
                         "Failed to build physical scalar index '{}' on '{}': {}",
                         config.name, table, e
                     );
+                    refused = Some(e);
                     BuildOutcome::Failed
                 } else {
                     info!("Scalar index '{}' created", config.name);
@@ -1267,10 +1273,14 @@ impl IndexManager {
         fail::fail_point!("index_manager::scalar-built");
         let row_count = self.built_row_count(&config.label, outcome).await;
         config.metadata = outcome.into_metadata(row_count);
+        let refused = refused_scalar(&config, refused);
 
         self.record_index(IndexDefinition::Scalar(config)).await?;
 
-        Ok(false)
+        Ok(IndexBuild {
+            rewrote: false,
+            refused,
+        })
     }
 
     /// Whether every key column of `key` is registered on `label`.
@@ -1339,14 +1349,14 @@ impl IndexManager {
     /// [`Fill::Never`] an index that needs a rewrite (an upgrade, or key
     /// columns unregistered over a flushed table) is left as it is.
     ///
-    /// Returns whether the table was rewritten.
+    /// A refused build is handed back as by [`Self::create_scalar_index_inner`].
     #[cfg(feature = "lance-backend")]
     async fn create_keyed_scalar_index(
         &self,
         mut config: ScalarIndexConfig,
         fill: Fill,
         upgrade: bool,
-    ) -> Result<bool> {
+    ) -> Result<IndexBuild> {
         let key = config
             .key
             .clone()
@@ -1364,34 +1374,46 @@ impl IndexManager {
                         "keyed index left as is: its key needs a table rewrite, which runs \
                          at the next writable open or an explicit rebuild"
                     );
-                    return Ok(false);
+                    return Ok(IndexBuild::default());
                 }
                 false
             }
         };
         let rewrote = self.fill_key_columns(&config, rewrite).await?;
 
+        let mut refused = None;
         let outcome = match self.backend.as_ref() {
             Some(backend) if table_exists => {
                 let mut outcome = BuildOutcome::Built;
+                let def = IndexDefinition::Scalar(config.clone());
                 for (column, index_name) in key.columns.iter().zip(config.physical_index_names()) {
                     info!(
                         "Building key index '{}' on '{}.{}' for '{}'",
                         index_name, table, column, config.name
                     );
-                    if let Err(e) = backend
-                        .create_scalar_index(
-                            &table,
-                            &[column.as_str()],
-                            crate::backend::types::ScalarIndexType::BTree,
-                            Some(&index_name),
-                        )
-                        .await
-                    {
+                    let ready = match self.held_by_another(&def, &index_name) {
+                        Some(e) => Err(e),
+                        None => drop_misplaced(backend.as_ref(), &table, &index_name, column).await,
+                    };
+                    let built = match ready {
+                        Ok(()) => {
+                            backend
+                                .create_scalar_index(
+                                    &table,
+                                    &[column.as_str()],
+                                    crate::backend::types::ScalarIndexType::BTree,
+                                    Some(&index_name),
+                                )
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = built {
                         warn!(
                             "Failed to build key index '{}' on '{}': {}",
                             index_name, table, e
                         );
+                        refused = Some(e);
                         outcome = BuildOutcome::Failed;
                         break;
                     }
@@ -1416,8 +1438,9 @@ impl IndexManager {
         fail::fail_point!("index_manager::scalar-built");
         let row_count = self.built_row_count(&config.label, outcome).await;
         config.metadata = outcome.into_metadata(row_count);
+        let refused = refused_scalar(&config, refused);
         self.record_index(IndexDefinition::Scalar(config)).await?;
-        Ok(rewrote)
+        Ok(IndexBuild { rewrote, refused })
     }
 
     /// Rewrites the label's flushed rows with a keyed index's key columns
@@ -1590,22 +1613,25 @@ impl IndexManager {
         // A scalar index is matched on the covered column set, not the name:
         // the physical artifact may have been created by a path that named it
         // differently (e.g. `ensure_default_indexes` passes `None`). A
-        // full-text index is matched by name, because a scalar index on the
+        // full-text index is matched by name too, because a scalar index on the
         // same column would otherwise pass for it; the build path always names
-        // it after the declaration.
+        // it, or its part for each property, after the declaration.
         let covers = |props: &[String]| {
             existing.iter().any(|idx| {
                 idx.columns.len() == props.len() && props.iter().all(|p| idx.columns.contains(p))
             })
         };
-        let named = |name: &str| existing.iter().any(|idx| idx.name == name);
-
         let schema = self.schema_manager.schema();
+        // One that fails does not stop the others. What the storage engine
+        // refused is recorded and does not fail the flush, whose rows are
+        // searched without it.
+        let mut first_error = None;
         for def in declared {
             // Reuse the single build path for each kind so the outcome-to-status
             // mapping stays in one place; it re-registers the definition with
             // fresh metadata.
-            match def {
+            let what = def.name().to_string();
+            let built = match def {
                 // Matched on the columns it is built on: a keyed index's key
                 // columns, each with its own index. `Failed` is permanent (a
                 // column type the index cannot index). An index that needs a
@@ -1620,29 +1646,72 @@ impl IndexManager {
                     );
                     // Inside a flush, whose rows already carry the key when
                     // its columns are registered.
-                    self.create_scalar_index_inner(config, Fill::Never).await?;
+                    self.create_scalar_index_inner(config, Fill::Never)
+                        .await
+                        .map(|build| build.refused)
                 }
-                IndexDefinition::FullText(config) if !named(&config.name) => {
+                IndexDefinition::FullText(config) => {
+                    let def = IndexDefinition::FullText(config.clone());
+                    let mut missing = table_parts(&def);
+                    // A part whose name another index has can never be built;
+                    // the index is `STALE` and a rebuild says why.
+                    missing.retain(|(column, name)| {
+                        !is_stored(&existing, column, name)
+                            && self.held_by_another(&def, name).is_none()
+                    });
+                    if missing.is_empty() {
+                        continue;
+                    }
                     info!(
                         "Resolving deferred full-text index '{}' on '{}' at flush",
                         config.name, table
                     );
-                    self.create_fts_index(config).await?;
+                    let missing: HashSet<String> =
+                        missing.into_iter().map(|(_, name)| name).collect();
+                    self.create_fts_index_inner(config, Some(&missing)).await
                 }
-                IndexDefinition::JsonFullText(config) if !named(&config.name) => {
+                IndexDefinition::JsonFullText(config)
+                    if !is_stored(&existing, &config.derived_column(), &config.name) =>
+                {
                     info!(
                         "Resolving deferred JSON full-text index '{}' on '{}' at flush",
                         config.name, table
                     );
                     // Inside a flush, whose rows already carry the text.
                     self.create_json_fts_index_inner(config, Fill::Never)
-                        .await?;
+                        .await
+                        .map(|build| build.refused)
                 }
-                _ => {}
+                _ => Ok(None),
+            };
+            match built {
+                Ok(None) => {}
+                Ok(Some(e)) => debug!(index = %what, "not built at the flush: {e:#}"),
+                Err(e) => {
+                    warn!(index = %what, "could not build the index at the flush: {e:#}");
+                    first_error.get_or_insert(e);
+                }
             }
         }
 
-        Ok(())
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Why no part of `def` may be stored as `name`, if another recorded index
+    /// has it: building it would replace that one.
+    ///
+    /// New declarations are refused such a name (`Schema::index_name_clash`);
+    /// only a catalog of an earlier release holds both.
+    fn held_by_another(&self, def: &IndexDefinition, name: &str) -> Option<anyhow::Error> {
+        let schema = self.schema_manager.schema();
+        let owner = schema.physical_index_owner(def.label(), name)?;
+        (!same_index(owner, def)).then(|| {
+            anyhow!(
+                "it is stored under the name '{name}', which index '{}' uses; drop one of the \
+                 two and declare it under another name",
+                owner.name()
+            )
+        })
     }
 
     /// Whether a declared scalar index lacks its physical artifact and should
@@ -1708,8 +1777,9 @@ impl IndexManager {
 
     /// Records each index of `names` that no build has completed as not built,
     /// after its build failed with `error` once the catalog already held it:
-    /// a vector index `STALE`, which a rebuild tries again and whose searches
-    /// scan meanwhile, any other `FAILED`.
+    /// a vector or a full-text index `STALE`, which a rebuild tries again and
+    /// whose searches scan meanwhile, any other `FAILED`. One the storage engine
+    /// refused is recorded where it was built; do not name it here.
     ///
     /// For the declaration paths that publish the catalog and then build
     /// (`SchemaBuilder::apply`, `uni.schema.createIndex`,
@@ -1727,7 +1797,11 @@ impl IndexManager {
         for name in names {
             let status = match self.schema_manager.get_index(name) {
                 Some(idx) if idx.metadata().last_built_at.is_some() => continue,
-                Some(IndexDefinition::Vector(_)) => IndexStatus::Stale,
+                Some(
+                    IndexDefinition::Vector(_)
+                    | IndexDefinition::FullText(_)
+                    | IndexDefinition::JsonFullText(_),
+                ) => IndexStatus::Stale,
                 Some(_) => IndexStatus::Failed,
                 None => continue,
             };
@@ -1768,11 +1842,12 @@ impl IndexManager {
     /// An index is marked `Stale` when it is recorded `Building` (no build
     /// survives a process), or recorded `Online` over a label table with rows
     /// that holds no artifact for it: a scalar index whose columns carry no
-    /// index, a full-text, JSON full-text or vector index (other than one
-    /// searched exactly, which needs none) with no index of its name, a
-    /// set-membership inverted or sparse index with no postings dataset. The `Stale` status is
-    /// saved first, so a crash during the rebuild that follows leaves the
-    /// index `Stale`, never `Online`; then each affected label is rebuilt
+    /// index, a full-text index that lacks the index of one of its properties,
+    /// a JSON full-text or vector index (other than one searched exactly,
+    /// which needs none) with no index of its name on its column, a
+    /// set-membership inverted or sparse index with no postings dataset. The
+    /// `Stale` status is saved first, so a crash during the rebuild that
+    /// follows leaves the index `Stale`, never `Online`; then each affected label is rebuilt
     /// as `db.indexes().rebuild(label)` would, reading the head versions. A
     /// failed rebuild is logged and the index stays `Stale` for the rebuild
     /// policy (the rebuild worker when `auto_rebuild_enabled`, otherwise an
@@ -1831,7 +1906,6 @@ impl IndexManager {
             let Some(existing) = listed.get(&label).and_then(Option::as_ref) else {
                 continue;
             };
-            let named = |name: &str| existing.iter().any(|i| i.name == name);
             let covers = |props: &[String]| {
                 existing.iter().any(|i| {
                     i.columns.len() == props.len() && props.iter().all(|p| i.columns.contains(p))
@@ -1853,7 +1927,9 @@ impl IndexManager {
                 )
                 .await?
                 .is_built(),
-                other => !named(other.name()),
+                other => !table_parts(other)
+                    .iter()
+                    .all(|(column, name)| is_stored(existing, column, name)),
             };
             if missing {
                 stale.push((idx.name().to_string(), label));
@@ -2038,7 +2114,7 @@ impl IndexManager {
                 Err(e) => warn!(
                     index = %name,
                     error = %e,
-                    "could not upgrade the index to a keyed index; it is left as it was"
+                    "could not upgrade the index to a keyed index"
                 ),
             }
         }
@@ -2046,9 +2122,39 @@ impl IndexManager {
     }
 
     /// Build and persist a full-text search (Lance inverted) index.
+    ///
+    /// Over several properties it is one storage index for each
+    /// ([`FullTextIndexConfig::physical_indexes`]). It is `Online` once all
+    /// are built, and `Stale` when the storage engine refuses one; the others
+    /// are built and searched all the same, and a search of the one compares
+    /// every row. Over flushed rows it is also `Stale`, without an error, while
+    /// one of its properties is not declared, as there is no column to index.
+    ///
+    /// # Errors
+    ///
+    /// The declaration is refused (nothing is recorded), a read or the catalog
+    /// save fails, or the storage engine refuses the build (the index is
+    /// recorded).
     #[cfg(feature = "lance-backend")]
     #[instrument(skip(self), level = "info")]
-    pub async fn create_fts_index(&self, mut config: FullTextIndexConfig) -> Result<()> {
+    pub async fn create_fts_index(&self, config: FullTextIndexConfig) -> Result<()> {
+        self.clear_leftovers(&[IndexDefinition::FullText(config.clone())])
+            .await?;
+        match self.create_fts_index_inner(config, None).await? {
+            Some(refused) => Err(refused),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::create_fts_index`], building only the storage indexes named in
+    /// `missing` when it is given, because the table has the others. Returns
+    /// the first refusal of the storage engine, once the index is recorded.
+    #[cfg(feature = "lance-backend")]
+    async fn create_fts_index_inner(
+        &self,
+        mut config: FullTextIndexConfig,
+        missing: Option<&HashSet<String>>,
+    ) -> Result<Option<anyhow::Error>> {
         let label = &config.label;
         info!(
             "Creating FTS index '{}' on {}.{:?}",
@@ -2057,39 +2163,62 @@ impl IndexManager {
 
         // An unknown label or an invalid analyzer is refused whether or not
         // the label has rows yet, as at the declaration.
-        check_index_declaration(
-            &self.schema_manager.schema(),
-            &IndexDefinition::FullText(config.clone()),
-        )?;
+        let schema = self.schema_manager.schema();
+        let def = IndexDefinition::FullText(config.clone());
+        // One recorded by an earlier release, on a property that holds no text,
+        // is a build that is refused.
+        check_index_declaration(&schema, &def)?;
 
-        let columns: Vec<&str> = config.properties.iter().map(|s| s.as_str()).collect();
         let table = table_names::vertex_table_name(label);
 
+        let mut refused: Option<anyhow::Error> = None;
         let outcome = if let Some(backend) = self.backend.as_ref() {
             if backend.table_exists(&table).await? {
-                info!(
-                    "Building physical FTS index '{}' on '{}'",
-                    config.name, table
-                );
-                if let Err(e) = backend
-                    .create_fts_index(
-                        &table,
-                        &columns,
-                        Some(&config.name),
-                        &config.tokenizer,
-                        config.with_positions,
-                    )
-                    .await
-                {
-                    warn!(
-                        "Failed to build physical FTS index '{}' on '{}': {}",
-                        config.name, table, e
-                    );
-                    BuildOutcome::Failed
-                } else {
-                    info!("FTS index '{}' created", config.name);
-                    BuildOutcome::Built
+                let mut outcome = BuildOutcome::Built;
+                for (property, name) in config.physical_indexes() {
+                    let declared = schema
+                        .label_properties(label)
+                        .is_some_and(|properties| properties.contains_key(property));
+                    if !declared {
+                        debug!(
+                            "'{table}' has no column '{property}'; physical FTS index '{name}' \
+                             deferred until the property is declared"
+                        );
+                        outcome = BuildOutcome::Failed;
+                        continue;
+                    }
+                    let held = self.held_by_another(&def, &name);
+                    if held.is_none() && missing.is_some_and(|missing| !missing.contains(&name)) {
+                        continue;
+                    }
+                    info!("Building physical FTS index '{name}' on '{table}'");
+                    let ready = match held {
+                        Some(e) => Err(e),
+                        None => drop_misplaced(backend.as_ref(), &table, &name, property).await,
+                    };
+                    let built = match ready {
+                        Ok(()) => {
+                            backend
+                                .create_fts_index(
+                                    &table,
+                                    &[property],
+                                    Some(&name),
+                                    &config.tokenizer,
+                                    config.with_positions,
+                                )
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = built {
+                        warn!("Failed to build physical FTS index '{name}' on '{table}': {e:#}");
+                        outcome = BuildOutcome::Failed;
+                        refused.get_or_insert(e);
+                    } else {
+                        info!("FTS index '{name}' created");
+                    }
                 }
+                outcome
             } else {
                 debug!(
                     "Label '{}' not flushed yet; physical FTS index '{}' deferred",
@@ -2106,10 +2235,21 @@ impl IndexManager {
         };
         let row_count = self.built_row_count(&config.label, outcome).await;
         config.metadata = outcome.into_metadata(row_count);
+        let on: Vec<&str> = config.properties.iter().map(String::as_str).collect();
+        let refused = refused.map(|e| {
+            refused_build(
+                "full-text",
+                &config.name,
+                &config.label,
+                &on,
+                "searches read",
+                e,
+            )
+        });
 
         self.record_index(IndexDefinition::FullText(config)).await?;
 
-        Ok(())
+        Ok(refused)
     }
 
     /// Creates a JSON full-text index on a column.
@@ -2126,17 +2266,12 @@ impl IndexManager {
         // Always re-derived: rows written while no such index was declared
         // (before it, or after a drop) carry no text.
         let (label, name) = (config.label.clone(), config.name.clone());
-        if self
+        self.clear_leftovers(&[IndexDefinition::JsonFullText(config.clone())])
+            .await?;
+        let build = self
             .create_json_fts_index_inner(config, Fill::Rewrite)
-            .await?
-        {
-            let skip = HashSet::from([name]);
-            first_fault(
-                self.restore_label_indexes(&label, &HashSet::new(), &skip, false, IndexKinds::ALL)
-                    .await,
-            )?;
-        }
-        Ok(())
+            .await?;
+        self.finish_create(&label, name, build).await
     }
 
     /// Fill a JSON full-text index's text column, storage first: rewrite the
@@ -2161,15 +2296,16 @@ impl IndexManager {
         Ok(rewrote)
     }
 
-    /// [`Self::create_json_fts_index`] as `fill` allows; returns whether the
-    /// table was rewritten. Under [`Fill::Never`] / [`Fill::Filled`] an index
+    /// [`Self::create_json_fts_index`] as `fill` allows. A build the storage
+    /// engine refuses is recorded and handed back in [`IndexBuild::refused`],
+    /// not an `Err`. Under [`Fill::Never`] / [`Fill::Filled`] an index
     /// whose text column is unregistered over a flushed table is left as is.
     #[cfg(feature = "lance-backend")]
     async fn create_json_fts_index_inner(
         &self,
         mut config: JsonFtsIndexConfig,
         fill: Fill,
-    ) -> Result<bool> {
+    ) -> Result<IndexBuild> {
         let label = config.label.clone();
         let derived = config.derived_column();
         let (label, derived) = (&label, &derived);
@@ -2186,6 +2322,7 @@ impl IndexManager {
             ));
         }
         check_index_name(&schema, &IndexDefinition::JsonFullText(config.clone()))?;
+        check_index_properties(&schema, &IndexDefinition::JsonFullText(config.clone()))?;
         let registered = schema
             .properties
             .get(label)
@@ -2202,33 +2339,41 @@ impl IndexManager {
                         index = %config.name,
                         "JSON full-text index left as is: its text column needs a table rewrite"
                     );
-                    return Ok(false);
+                    return Ok(IndexBuild::default());
                 }
                 false
             }
         };
         let rewrote = self.fill_json_fts_column(&config, rewrite).await?;
 
+        let mut refused = None;
         let outcome = if let Some(backend) = self.backend.as_ref() {
             if table_exists {
                 info!(
                     "Building physical JSON FTS index '{}' on '{}.{}'",
                     config.name, table, derived
                 );
-                if let Err(e) = backend
-                    .create_fts_index(
-                        &table,
-                        &[derived.as_str()],
-                        Some(&config.name),
-                        &uni_common::core::schema::TokenizerConfig::Standard,
-                        config.with_positions,
-                    )
-                    .await
-                {
+                let built =
+                    match drop_misplaced(backend.as_ref(), &table, &config.name, derived).await {
+                        Ok(()) => {
+                            backend
+                                .create_fts_index(
+                                    &table,
+                                    &[derived.as_str()],
+                                    Some(&config.name),
+                                    &uni_common::core::schema::TokenizerConfig::Standard,
+                                    config.with_positions,
+                                )
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    };
+                if let Err(e) = built {
                     warn!(
                         "Failed to build physical JSON FTS index '{}' on '{}': {}",
                         config.name, table, e
                     );
+                    refused = Some(e);
                     BuildOutcome::Failed
                 } else {
                     info!("JSON FTS index '{}' created", config.name);
@@ -2250,11 +2395,22 @@ impl IndexManager {
         };
         let row_count = self.built_row_count(&config.label, outcome).await;
         config.metadata = outcome.into_metadata(row_count);
+        let on = [config.column.as_str()];
+        let refused = refused.map(|e| {
+            refused_build(
+                "JSON full-text",
+                &config.name,
+                &config.label,
+                &on,
+                "searches read",
+                e,
+            )
+        });
 
         self.record_index(IndexDefinition::JsonFullText(config))
             .await?;
 
-        Ok(rewrote)
+        Ok(IndexBuild { rewrote, refused })
     }
 
     /// Rewrites the label's flushed rows with the JSON full-text index's
@@ -2387,42 +2543,30 @@ impl IndexManager {
             .await
     }
 
-    /// Remove an index both physically from the Lance dataset and from the schema.
+    /// Drops the index `name`: `DROP INDEX` and `uni.schema.dropIndex`.
+    ///
+    /// What storage holds of it goes first, every part of an index built as
+    /// several, and the catalog entry only once all of it is gone. A failure or
+    /// a crash in between leaves the index declared: the next open or a rebuild
+    /// builds what is missing, or the drop is asked for again.
+    ///
+    /// # Errors
+    ///
+    /// No index has the name (`UniError::IndexNotFound`); the session is on a
+    /// fork; a part could not be dropped or the catalog not saved, and the
+    /// index is still declared.
     #[cfg(feature = "lance-backend")]
     #[instrument(skip(self), level = "info")]
     pub async fn drop_index(&self, name: &str) -> Result<()> {
+        self.refuse_ddl_on_fork()?;
         info!("Dropping index '{}'", name);
 
-        let idx_def = self
-            .schema_manager
-            .get_index(name)
-            .ok_or_else(|| anyhow!("Index '{}' not found in schema", name))?;
-
-        // Drop the physical index through the backend. Best-effort: the index
-        // may never have been physically built (e.g. created before any flush),
-        // so a failure here is non-fatal.
-        let label = idx_def.label();
-        let table = table_names::vertex_table_name(label);
-        // A keyed index is built as one Lance index per key column.
-        let physical = match &idx_def {
-            IndexDefinition::Scalar(cfg) => cfg.physical_index_names(),
-            _ => vec![name.to_string()],
-        };
-        if let Some(backend) = self.backend.as_ref() {
-            for physical_name in &physical {
-                if let Err(e) = backend.drop_index(&table, physical_name).await {
-                    warn!(
-                        "Physical index drop for '{}' returned error (non-fatal): {}",
-                        physical_name, e
-                    );
-                } else {
-                    info!(
-                        "Physical index '{}' dropped from '{}'",
-                        physical_name, table
-                    );
-                }
+        let idx_def = self.schema_manager.get_index(name).ok_or_else(|| {
+            uni_common::UniError::IndexNotFound {
+                index: name.to_string(),
             }
-        }
+        })?;
+        self.drop_stored_parts(&idx_def).await?;
 
         // The catalog half is one draft, published only once saved: a failed
         // save leaves the index recorded (its artifact is rebuilt), never
@@ -2476,6 +2620,160 @@ impl IndexManager {
         Ok(())
     }
 
+    /// Drops what the table of its label holds of `def`: nothing if it was never
+    /// built, one storage index for each key column of a keyed index and for
+    /// each property of a full-text index over several.
+    #[cfg(feature = "lance-backend")]
+    async fn drop_stored_parts(&self, def: &IndexDefinition) -> Result<()> {
+        use uni_common::core::schema::IndexStatus;
+        let mut parts = def.physical_index_names();
+        // Another index has the name in a catalog of an earlier release.
+        parts.retain(|part| self.held_by_another(def, part).is_none());
+        let table = table_names::vertex_table_name(def.label());
+        let Some(backend) = self.backend.as_ref().filter(|_| !parts.is_empty()) else {
+            return Ok(());
+        };
+        if !backend.table_exists(&table).await? {
+            return Ok(());
+        }
+        let stored = backend.list_indexes(&table).await?;
+        parts.retain(|part| stored.iter().any(|index| index.name == *part));
+        for (dropped, part) in parts.iter().enumerate() {
+            let Err(e) = backend.drop_index(&table, part).await else {
+                info!("Physical index '{part}' dropped from '{table}'");
+                continue;
+            };
+            if dropped > 0 {
+                let recorded = match self
+                    .schema_manager
+                    .update_index_metadata(def.name(), |meta| meta.status = IndexStatus::Stale)
+                {
+                    Ok(()) => self.schema_manager.save().await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = recorded {
+                    warn!(index = def.name(), error = %e, "could not record the index STALE");
+                }
+            }
+            let what = format!(
+                "index '{}' could not be dropped and is still declared: {e:#}",
+                def.name()
+            );
+            return Err(e.context(what));
+        }
+        Ok(())
+    }
+
+    /// Refuses index DDL in a forked session, whose catalog is a merged view of
+    /// primary's that is never saved.
+    ///
+    /// # Errors
+    ///
+    /// This manager serves a fork.
+    pub fn refuse_ddl_on_fork(&self) -> Result<()> {
+        if self.forked {
+            return Err(anyhow!(
+                "index DDL is not supported on a forked session; declare the index on \
+                 primary (live forks are widened), or build a fork-local index with \
+                 Session::build_fork_local_index"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Drops what storage still holds of dropped indexes and one of `new` could
+    /// be taken for: an index under a name one of `new` is built as, or on a
+    /// column of one, that belongs to no recorded index.
+    ///
+    /// Releases up to 7.0.1 left it behind (`uni.schema.dropIndex` dropped the
+    /// catalog entry alone), and so does a crash between a build and its
+    /// record. A text index left with another analyzer was then searched, or
+    /// kept the new one from being built. Called before an index is recorded;
+    /// one of `new` that is recorded already is skipped. A fork drops nothing.
+    ///
+    /// # Errors
+    ///
+    /// The table's indexes could not be listed, or one could not be dropped.
+    #[cfg(feature = "lance-backend")]
+    pub async fn clear_leftovers(&self, new: &[IndexDefinition]) -> Result<()> {
+        let Some(backend) = self.backend.as_ref().filter(|_| !self.forked) else {
+            return Ok(());
+        };
+        let schema = self.schema_manager.schema();
+        for def in new {
+            if schema.indexes.iter().any(|known| same_index(known, def)) {
+                continue;
+            }
+            let mut def = def.clone();
+            if let IndexDefinition::Scalar(config) = &mut def {
+                // For the key it is built on; a refusal is the declaration's to
+                // report.
+                let _ = schema.resolve_scalar_index(config);
+            }
+            let names = def.physical_index_names();
+            let table = table_names::vertex_table_name(def.label());
+            if names.is_empty() || !backend.table_exists(&table).await? {
+                continue;
+            }
+            let mut columns: Vec<String> = def.properties().iter().map(|p| (*p).into()).collect();
+            columns.extend(table_parts(&def).into_iter().map(|(column, _)| column));
+            let all = backend.list_indexes(&table).await?;
+            for stored in &all {
+                let is_named = names.contains(&stored.name);
+                let could_be_taken = is_named || stored.columns.iter().any(|c| columns.contains(c));
+                // A scalar index is known by its columns: an earlier release
+                // may have stored it under another name. That one stays.
+                let serves_a_scalar = !is_named
+                    && schema.indexes.iter().any(|index| {
+                        let IndexDefinition::Scalar(config) = index else {
+                            return false;
+                        };
+                        let own = index.physical_index_names();
+                        index.label() == def.label()
+                            && config.physical_columns() == stored.columns
+                            && !all.iter().any(|other| own.contains(&other.name))
+                    });
+                let is_owned = schema
+                    .indexes
+                    .iter()
+                    .any(|i| i.label() == def.label() && i.name() == stored.name)
+                    || schema
+                        .physical_index_owner(def.label(), &stored.name)
+                        .is_some();
+                if !could_be_taken || is_owned || serves_a_scalar || is_on_engine_column(stored) {
+                    continue;
+                }
+                info!(
+                    index = %stored.name,
+                    table = %table,
+                    "dropping what storage still holds of a dropped index"
+                );
+                backend.drop_index(&table, &stored.name).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends a create that recorded its index: restores the label's other
+    /// indexes if the build rewrote the table, whatever became of this one, and
+    /// returns why this one was refused.
+    #[cfg(feature = "lance-backend")]
+    async fn finish_create(&self, label: &str, name: String, build: IndexBuild) -> Result<()> {
+        let restored = if build.rewrote {
+            let skip = HashSet::from([name]);
+            first_fault(
+                self.restore_label_indexes(label, &HashSet::new(), &skip, false, IndexKinds::ALL)
+                    .await,
+            )
+        } else {
+            Ok(())
+        };
+        match build.refused {
+            Some(e) => Err(e),
+            None => restored,
+        }
+    }
+
     /// Rebuild all indexes registered for `label` from scratch.
     ///
     /// In three phases, because a table rewrite drops every Lance index on
@@ -2493,7 +2791,7 @@ impl IndexManager {
     ///
     /// # Errors
     ///
-    /// The first index that could not be built, a refused vector index
+    /// The first index that could not be built, a refused one
     /// included; every other index has been built all the same. Callers that
     /// only restore indexes on the way, or that need to know which failed, use
     /// [`Self::rebuild_indexes_for_label_kinds`].
@@ -2557,7 +2855,7 @@ impl IndexManager {
     /// # Errors
     ///
     /// The first index that could not be restored, once every other one has
-    /// been. A vector index the storage engine refuses is not an error here:
+    /// been. An index the storage engine refuses is not an error here:
     /// it is recorded `Stale` and logged, and must not keep a label from being
     /// compacted.
     #[cfg(feature = "lance-backend")]
@@ -2713,8 +3011,8 @@ impl IndexManager {
         }
         for index in declared {
             let name = index.name().to_string();
-            // `Ok(Some(_))`: the storage engine refused the build, which
-            // `create_vector_index_inner` has recorded.
+            // `Ok(Some(_))`: the storage engine refused the build, which is
+            // recorded.
             let result = match index {
                 IndexDefinition::Vector(cfg) => self
                     .create_vector_index_inner(cfg, Fill::Filled)
@@ -2728,13 +3026,13 @@ impl IndexManager {
                     };
                     self.create_scalar_index_inner(cfg, fill)
                         .await
-                        .map(|_| None)
+                        .map(|build| build.refused)
                 }
-                IndexDefinition::FullText(cfg) => self.create_fts_index(cfg).await.map(|()| None),
+                IndexDefinition::FullText(cfg) => self.create_fts_index_inner(cfg, None).await,
                 IndexDefinition::JsonFullText(cfg) => self
                     .create_json_fts_index_inner(cfg, Fill::Filled)
                     .await
-                    .map(|_| None),
+                    .map(|build| build.refused),
                 IndexDefinition::Inverted(cfg) if all_kinds => {
                     self.create_inverted_index(cfg).await.map(|()| None)
                 }
@@ -3078,12 +3376,13 @@ fn searched_exactly(schema: &uni_common::core::schema::Schema, config: &VectorIn
 /// the catalog had been published, left the batch's labels behind and the
 /// index recorded `ONLINE` with no artifact on disk.
 ///
-/// Checks: the label is declared; the name is free or the index's own; a vector index is on a declared
-/// `VECTOR(N)` property with `N > 0`, its metric and algorithm have an ANN
-/// backend (an L1 index needs none: it is searched exactly), its PQ
-/// sub-vectors divide the dimension, an IVF_RQ index's dimension is a
-/// multiple of 8, and the property's name is none the build uses itself; a
-/// full-text index's analyzer is valid.
+/// Checks: the label is declared; the name is free or the index's own; a vector
+/// index is on a declared `VECTOR(N)` property with `N > 0`, its metric and
+/// algorithm have an ANN backend (an L1 index needs none: it is searched
+/// exactly), its PQ sub-vectors divide the dimension, an IVF_RQ index's
+/// dimension is a multiple of 8, and the property's name is none the build uses
+/// itself; a full-text index's analyzer is valid; the properties can take the
+/// index, and a vector index's has none already.
 ///
 /// # Errors
 ///
@@ -3117,7 +3416,10 @@ pub fn check_index_declaration(
             )
         }),
         _ => Ok(()),
-    }
+    }?;
+    // Last: what is wrong with the index itself says more than that the
+    // property has one already.
+    check_index_properties(schema, def)
 }
 
 /// Refuses the name of another index, or one kept for the storage engine's own.
@@ -3132,6 +3434,22 @@ fn check_index_name(
 ) -> Result<()> {
     match schema.index_name_clash(def) {
         Some(clash) => Err(anyhow!("Cannot create index '{}': {clash}", def.name())),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a new index over properties it cannot be built on or that have one
+/// already ([`Schema::new_index_refusal`](uni_common::core::schema::Schema::new_index_refusal)).
+///
+/// One the catalog records is let through: a rebuild, a flush and the open of
+/// an existing store build it again.
+#[cfg(feature = "lance-backend")]
+fn check_index_properties(
+    schema: &uni_common::core::schema::Schema,
+    def: &IndexDefinition,
+) -> Result<()> {
+    match schema.new_index_refusal(def) {
+        Some(reason) => Err(anyhow!("Cannot create index '{}': {reason}", def.name())),
         None => Ok(()),
     }
 }
@@ -3265,6 +3583,122 @@ fn key_column_array(
                 .collect::<Vec<_>>(),
         )),
         other => return Err(anyhow!("no key column of type {other:?}")),
+    })
+}
+
+/// Prepares `def` to be recorded before it is built: an inverted or a sparse
+/// index as `Building`.
+///
+/// Dropping one leaves its postings, a table named after the label and the
+/// property, and a later index would read them, without the rows written in
+/// between. `Building` keeps the planner off an inverted index until its build
+/// has replaced them, and has the next open build either one after a crash. The
+/// parts of the other kinds are cleared instead
+/// ([`IndexManager::clear_leftovers`]).
+#[cfg(feature = "lance-backend")]
+pub fn mark_unbuilt(def: &mut IndexDefinition) {
+    if matches!(
+        def,
+        IndexDefinition::Inverted(_) | IndexDefinition::Sparse(_)
+    ) {
+        def.metadata_mut().status = uni_common::core::schema::IndexStatus::Building;
+    }
+}
+
+/// The storage engine's indexes that a vector, full-text or JSON full-text
+/// index is built as in the table of its label: `(column, name)`. Empty for the
+/// other kinds.
+#[cfg(feature = "lance-backend")]
+fn table_parts(def: &IndexDefinition) -> Vec<(String, String)> {
+    match def {
+        IndexDefinition::Vector(config) => vec![(ann_column(config), config.name.clone())],
+        IndexDefinition::FullText(config) => config
+            .physical_indexes()
+            .into_iter()
+            .map(|(property, name)| (property.to_string(), name))
+            .collect(),
+        IndexDefinition::JsonFullText(config) => {
+            vec![(config.derived_column(), config.name.clone())]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `stored` has the index `name` on `column`. The name alone may be
+/// that of a dropped index on another column.
+#[cfg(feature = "lance-backend")]
+fn is_stored(stored: &[crate::backend::types::IndexInfo], column: &str, name: &str) -> bool {
+    stored
+        .iter()
+        .any(|index| index.name == name && index.columns.iter().any(|c| c == column))
+}
+
+/// Whether `stored` is on a column the engine indexes itself in every table.
+#[cfg(feature = "lance-backend")]
+fn is_on_engine_column(stored: &crate::backend::types::IndexInfo) -> bool {
+    let is_engine = |column: &String| matches!(column.as_str(), "_vid" | "_uid" | "ext_id");
+    stored.columns.iter().any(is_engine)
+}
+
+/// Drops the index `name` of `table` if it is on another column than `column`:
+/// a dropped index of the name left it, and the storage engine builds none over
+/// it.
+#[cfg(feature = "lance-backend")]
+async fn drop_misplaced(
+    backend: &dyn StorageBackend,
+    table: &str,
+    name: &str,
+    column: &str,
+) -> Result<()> {
+    let stored = backend.list_indexes(table).await?;
+    let misplaced = stored.iter().any(|index| {
+        index.name == name
+            && !index.columns.iter().any(|c| c == column)
+            && !is_on_engine_column(index)
+    });
+    if misplaced {
+        info!("dropping index '{name}' of '{table}', which is not on '{column}'");
+        backend.drop_index(table, name).await?;
+    }
+    Ok(())
+}
+
+/// The error of the statement that asked for an index the storage engine
+/// refused to build, with `cause` as its source. `how` says what happens
+/// without the index.
+#[cfg(feature = "lance-backend")]
+fn refused_build(
+    kind: &str,
+    name: &str,
+    label: &str,
+    properties: &[&str],
+    how: &str,
+    cause: anyhow::Error,
+) -> anyhow::Error {
+    let what = format!(
+        "{kind} index '{name}' on {label}.{} could not be built and is recorded STALE; {how} \
+         every row until a rebuild succeeds: {cause:#}",
+        properties.join(", ")
+    );
+    cause.context(what)
+}
+
+/// [`refused_build`] of a scalar index, if there is a cause.
+#[cfg(feature = "lance-backend")]
+fn refused_scalar(
+    config: &ScalarIndexConfig,
+    cause: Option<anyhow::Error>,
+) -> Option<anyhow::Error> {
+    let on: Vec<&str> = config.properties.iter().map(String::as_str).collect();
+    cause.map(|e| {
+        refused_build(
+            "scalar",
+            &config.name,
+            &config.label,
+            &on,
+            "lookups read",
+            e,
+        )
     })
 }
 

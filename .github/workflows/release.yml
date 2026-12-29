@@ -281,7 +281,6 @@ jobs:
           publish_crate uni-cypher
           publish_crate uni-locy
           publish_crate uni-plugin
-          publish_crate uni-plugin-apoc-core
           # Versioned dev-dependency of uni-plugin-pyo3 and uni-plugin-wasm:
           # `cargo publish` keeps versioned dev-deps in the manifest, so it must
           # be on crates.io before those two crates can be packaged.
@@ -299,6 +298,8 @@ jobs:
           publish_crate uni-plugin-wasm-rt
           publish_crate uni-sidecar
           publish_crate uni-query-functions
+          # Its bitwise procedures are functions of uni-query-functions.
+          publish_crate uni-plugin-apoc-core
           publish_crate uni-plugin-custom
           publish_crate uni-plugin-extism
           publish_crate uni-plugin-wasm

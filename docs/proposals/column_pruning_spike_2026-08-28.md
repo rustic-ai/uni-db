@@ -1,5 +1,7 @@
 # Column pruning — what is left, and whether a general pass is the answer
 
+> **State on 2026-12-29:** Research, closed. It advised against a general pass in 4.0.0. 7.0.0 added a narrower one, which drops unread columns where rows are multiplied (`planner/required.rs`).
+
 *Spike for #184. Written before further code, per the remediation plan.*
 
 ## Why this document is not what #184 asks for

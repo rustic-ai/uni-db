@@ -1,5 +1,7 @@
 # Vacuous-fixture test audit (#205)
 
+> **State on 2026-12-29:** Carried out in 4.0.0.
+
 **Date:** 2026-09-07
 **Issue:** [#205](https://github.com/rustic-ai/uni-db/issues/205) — "Audit for
 vacuously-passing tests: the IC14 test never executed the code it covered"

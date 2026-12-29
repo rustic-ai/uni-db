@@ -1,7 +1,7 @@
 /// Rewrite rule trait and supporting types
 use crate::rewrite::context::RewriteContext;
 use crate::rewrite::error::RewriteError;
-use uni_cypher::ast::Expr;
+use uni_cypher::ast::{CypherLiteral, Expr};
 
 /// Trait for implementing query rewrite rules
 ///
@@ -145,7 +145,7 @@ impl ArgConstraints {
                 continue; // Arity check already failed
             }
 
-            if !matches!(args[idx], Expr::Literal(_)) {
+            if !matches!(args[idx], Expr::Literal(CypherLiteral::String(_))) {
                 return Err(RewriteError::ExpectedStringLiteral { arg_index: idx });
             }
         }
@@ -197,8 +197,6 @@ mod tests {
 
     #[test]
     fn test_arg_constraints_validate() {
-        use uni_cypher::ast::CypherLiteral;
-
         let constraints = ArgConstraints {
             arity: Arity::Exact(3),
             literal_args: vec![1],
@@ -224,5 +222,16 @@ mod tests {
             Expr::Variable("x".into()),
         ];
         assert!(constraints.validate(&non_literal).is_err());
+
+        // A literal that is no string
+        let number = vec![
+            Expr::Variable("e".into()),
+            Expr::Literal(CypherLiteral::Integer(1)),
+            Expr::Variable("x".into()),
+        ];
+        assert_eq!(
+            constraints.validate(&number),
+            Err(RewriteError::ExpectedStringLiteral { arg_index: 1 })
+        );
     }
 }

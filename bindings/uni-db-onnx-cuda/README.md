@@ -9,8 +9,10 @@ Requires:
 
 If you don't have these, install plain `uni-db-onnx` instead — same Python API, runs on CPU.
 
+Requires Python 3.12 or newer.
+
 ```
 pip install uni-db-onnx-cuda
 ```
 
-For the full wheel matrix (default-everything, slim, CUDA, Apple GPU/ANE), see the [migration guide](https://github.com/rustic-ai/uni-db/blob/main/docs/migrations/0.9.0-wheel-matrix-collapse.md).
+For the full wheel matrix (default-everything, slim, CUDA, Apple GPU/ANE), see [Wheel variants](https://rustic-ai.github.io/uni-db/getting-started/installation/#wheel-variants).

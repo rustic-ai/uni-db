@@ -24,6 +24,7 @@ Usage
 from __future__ import annotations
 
 import ast
+import re
 import subprocess
 import sys
 import tomllib
@@ -45,26 +46,60 @@ def workspace_version() -> str:
         return str(tomllib.load(fh)["workspace"]["package"]["version"])
 
 
-def first_line(node: ast.AST) -> str:
+#: Where one sentence ends and the next begins. An abbreviation is no end.
+SENTENCE_END = re.compile(r"(?<!e\.g)(?<!i\.e)(?<!vs)(?<=[.!?])\s+(?=[A-Z`\"'*(])")
+
+#: Methods that exist only in a wheel built with a feature of
+#: `bindings/uni-db/Cargo.toml`. The published wheels have none of these features.
+NEEDS_FEATURE = {
+    "load_wasm_component": "wasm-plugins",
+    "load_wasm_extism": "extism-plugins",
+}
+
+
+def first_sentence(node: ast.AST) -> str:
     """First sentence of a docstring, flattened to one line."""
     doc = ast.get_docstring(node)  # type: ignore[arg-type]
     if not doc:
         return ""
-    line = " ".join(doc.strip().splitlines()[0].split())
-    return line.replace("|", r"\|")
+    paragraph = " ".join(re.split(r"\n\s*\n", doc.strip())[0].split())
+    return SENTENCE_END.split(paragraph)[0].replace("|", r"\|")
+
+
+def description(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    """What the table says of a function."""
+    text = first_sentence(fn)
+    if feature := NEEDS_FEATURE.get(fn.name):
+        text += (
+            f" Not in the published wheels: build from source with `--features {feature}`."
+        )
+    return text.strip() or "—"
+
+
+def decorators(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    return {d.id for d in fn.decorator_list if isinstance(d, ast.Name)}
+
+
+def render_constructor(cls: str, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    """`Cls(args)` of a class's `__new__` or `__init__`."""
+    return f"{cls}{render_signature(fn).removeprefix(fn.name).split(' -> ')[0]}"
 
 
 def render_signature(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
-    """Reconstruct `name(args) -> ret` from the stub's AST."""
+    """Reconstruct `name(args) -> ret` from the stub's AST.
+
+    A property is read, not called, so it is rendered as `name: ret`.
+    """
+    if "property" in decorators(fn):
+        return f"{fn.name}: {ast.unparse(fn.returns)}" if fn.returns else fn.name
     try:
         args = ast.unparse(fn.args)
     except Exception:  # noqa: BLE001 - defensive; stub syntax is ours
         args = "..."
-    # `self` is noise in a method table.
-    for prefix in ("self, ", "self"):
-        if args.startswith(prefix):
-            args = args[len(prefix) :]
-            break
+    # What the method is called on is noise in a method table. The first argument
+    # of a static method is the caller's, whatever its name.
+    if "staticmethod" not in decorators(fn) or fn.name == "__new__":
+        args = re.sub(r"^(?:self|_?cls)(?:, /)?(?:, |$)", "", args)
     ret = f" -> {ast.unparse(fn.returns)}" if fn.returns else ""
     prefix = "async " if isinstance(fn, ast.AsyncFunctionDef) else ""
     return f"{prefix}{fn.name}({args}){ret}"
@@ -119,7 +154,7 @@ def module_symbols(tree: ast.Module) -> list[str]:
         out.append("| Signature | Description |")
         out.append("|---|---|")
         for fn in functions:
-            out.append(f"| `{render_signature(fn)}` | {first_line(fn) or '—'} |")
+            out.append(f"| `{render_signature(fn)}` | {description(fn)} |")
         out.append("")
     if constants:
         out.append("**Constants**\n")
@@ -162,7 +197,7 @@ def build() -> str:
         bases = ", ".join(ast.unparse(b) for b in cls.bases)
         heading = f"## `{cls.name}`" + (f" — extends `{bases}`" if bases else "")
         out.append(heading + "\n")
-        if summary := first_line(cls):
+        if summary := first_sentence(cls):
             out.append(summary + "\n")
 
         methods = [
@@ -170,20 +205,30 @@ def build() -> str:
             for n in cls.body
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and is_public(n.name)
         ]
-        if methods:
+        constructors = [
+            n
+            for n in cls.body
+            if isinstance(n, ast.FunctionDef) and n.name in {"__new__", "__init__"}
+        ]
+        if methods or constructors:
             out.append("| Signature | Description |")
             out.append("|---|---|")
-            for m in methods:
-                decorators = {
-                    d.id for d in m.decorator_list if isinstance(d, ast.Name)
-                }
-                mark = ""
-                if "staticmethod" in decorators:
-                    mark = " *(static)*"
-                elif "property" in decorators:
-                    mark = " *(property)*"
+            for c in constructors:
                 out.append(
-                    f"| `{render_signature(m)}`{mark} | {first_line(m) or '—'} |"
+                    f"| `{render_constructor(cls.name, c)}` *(constructor)* "
+                    f"| {description(c)} |"
+                )
+            for m in methods:
+                mark = ""
+                for decorator, text in (
+                    ("staticmethod", "static"),
+                    ("classmethod", "class method"),
+                    ("property", "property"),
+                ):
+                    if decorator in decorators(m):
+                        mark = f" *({text})*"
+                out.append(
+                    f"| `{render_signature(m)}`{mark} | {description(m)} |"
                 )
             out.append("")
 

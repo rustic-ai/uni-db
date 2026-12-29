@@ -537,19 +537,31 @@ async fn a_failing_index_does_not_block_compaction() -> Result<()> {
     let db = Uni::open(path).build().await?;
     declare_docs(&db).await?;
     add_docs(&db, 0..100).await?;
-    let session = db.session();
-    // `aaa` and `zzz`, so that one of them is optimized after `doc_emb`
-    // whichever way the names are ordered.
-    for index in ["aaa", "zzz"] {
-        session
-            .run(&format!(
-                "CREATE VECTOR INDEX {index} FOR (d:Doc) ON (d.emb) OPTIONS {{sub_vectors: 5}}"
-            ))
-            .await?;
-    }
-    session
+    db.session()
         .run("CREATE VECTOR INDEX doc_emb FOR (d:Doc) ON (d.emb)")
         .await?;
+    // `aaa` and `zzz`, so that one of them is optimized after `doc_emb`
+    // whichever way the names are ordered. Recorded past the checks of a
+    // declaration: earlier releases took several indexes on one property.
+    for index in ["aaa", "zzz"] {
+        db.schema_manager()
+            .add_index(IndexDefinition::Vector(VectorIndexConfig {
+                name: index.to_string(),
+                label: "Doc".to_string(),
+                property: "emb".to_string(),
+                index_type: VectorIndexType::IvfPq {
+                    num_partitions: 256,
+                    num_sub_vectors: 5,
+                    bits_per_subvector: 8,
+                },
+                metric: DistanceMetric::Cosine,
+                embedding_config: None,
+                metadata: IndexMetadata::default(),
+                default_refine_factor: None,
+            }))?;
+    }
+    db.schema_manager().save().await?;
+    db.indexes().rebuild("Doc", false).await?;
     plant_untrainable_artifact(&db, "doc_emb").await?;
     add_docs(&db, 100..500).await?;
 
@@ -572,7 +584,6 @@ async fn a_failing_index_does_not_block_compaction() -> Result<()> {
         .query("MATCH (d:Doc) RETURN count(d) AS n")
         .await?;
     assert_eq!(count.rows()[0].get::<i64>("n")?, 502);
-    drop(session);
     db.shutdown().await?;
 
     let db = Uni::open(path).build().await?;

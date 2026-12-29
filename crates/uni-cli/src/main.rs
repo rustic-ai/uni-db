@@ -102,15 +102,15 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum PluginCmd {
-    /// Install a plugin from a local file or URL.
+    /// Check that a plugin loads with the given grants
     ///
-    /// Dispatch by file extension / scheme:
-    ///   - `*.rhai`       → load via `Uni::load_rhai_plugin` (the only
-    ///     loader Phase 11 wires; the WASM / OCI / Extism Hub branches
-    ///     land in M12).
-    ///   - `*.wasm`       → not yet supported in this CLI (M12).
-    ///   - `oci://...`    → not yet supported (M12).
-    ///   - `extism://...` → not yet supported (M12).
+    /// Opens the database, loads the plugin into it under these grants and
+    /// limits, and says what it registered. Nothing is stored: a plugin is
+    /// loaded again by each process that opens the database, so an application
+    /// loads it itself, with the same grants.
+    ///
+    /// A `.rhai` script can be checked. A script that is granted `Filesystem`,
+    /// `Network`, `Kms` or `Secret` has the host functions of that grant.
     Install {
         /// Local path or URL to install from.
         source: String,
@@ -412,7 +412,53 @@ async fn open_db(path: &str, storage_options: &[(String, String)]) -> Result<uni
         .await?)
 }
 
-/// Dispatch `uni plugin install <source>` by extension / scheme.
+/// What `uni plugin install` prints of a plugin that loaded.
+#[cfg(feature = "rhai-plugins-cli")]
+fn load_report(outcome: &uni_plugin_rhai::LoadOutcome) -> String {
+    let mut lines = vec![format!(
+        "{} plugin `{}` v{} loads with these grants",
+        "ok:".green(),
+        outcome.plugin_id.as_str(),
+        outcome.version
+    )];
+    for (what, names) in [
+        ("scalars:   ", &outcome.scalars_registered),
+        ("aggregates:", &outcome.aggregates_registered),
+        ("procedures:", &outcome.procedures_registered),
+        ("algorithms:", &outcome.algorithms_registered),
+    ] {
+        if !names.is_empty() {
+            lines.push(format!("  {what} {}", names.join(", ")));
+        }
+    }
+    if !outcome.denied_capabilities.is_empty() {
+        let denied: Vec<&str> = outcome
+            .denied_capabilities
+            .iter()
+            .map(Capability::grant_name)
+            .collect();
+        lines.push(format!(
+            "{} not registered, because not granted: {}",
+            "warn:".yellow(),
+            denied.join(", ")
+        ));
+    }
+    lines.push(format!(
+        "{} nothing was stored; each process that opens the database loads the plugin again",
+        "note:".cyan()
+    ));
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+/// Loads the plugin at `source` into `db` and prints what it registered.
+///
+/// This is a check. The registrations end with the process.
+///
+/// # Errors
+///
+/// Returns an error if `source` is not a local `.rhai` file that can be read, or
+/// if the script does not load with `grants` and `limits`.
 async fn install_plugin(
     db: &uni_db::Uni,
     source: &str,
@@ -422,26 +468,14 @@ async fn install_plugin(
     let mut caps = parse_grants(grants);
     uni_plugin::limits::grant_limits(&mut caps, limits);
 
-    // Scheme dispatch — OCI / extism Hub / HTTP land in M12; CLI rejects
-    // them with a clear "not yet supported" message rather than silent
-    // failure. The order of the `http`/`https` prefixes is irrelevant
-    // because they share the same message.
-    const M12_SCHEMES: &[(&str, &str)] = &[
-        ("oci://", "OCI plugin installation lands in M12"),
-        ("extism://", "Extism Hub installation lands in M12"),
-        (
-            "https://",
-            "HTTP plugin fetch lands in M12 (download, signature pin)",
-        ),
-        (
-            "http://",
-            "HTTP plugin fetch lands in M12 (download, signature pin)",
-        ),
-    ];
-    for (prefix, message) in M12_SCHEMES {
-        if source.starts_with(prefix) {
-            anyhow::bail!("{} {message}", "not yet supported:".red());
-        }
+    if ["oci://", "extism://", "https://", "http://"]
+        .iter()
+        .any(|scheme| source.starts_with(scheme))
+    {
+        anyhow::bail!(
+            "{} a plugin is read from a local file; download it first",
+            "not supported:".red()
+        );
     }
 
     // Local file by extension.
@@ -457,35 +491,13 @@ async fn install_plugin(
             {
                 let script = std::fs::read_to_string(path)
                     .map_err(|e| anyhow::anyhow!("reading {source}: {e}"))?;
-                let loader = uni_plugin_rhai::RhaiLoader::new();
+                let mut loader = uni_plugin_rhai::RhaiLoader::new();
+                // Each is there for the script only if its capability is granted.
+                uni_plugin_rhai::host_fn_impls::register_default_host_fns(&mut loader);
                 let outcome = db
                     .load_rhai_plugin(&loader, &script, &caps)
                     .map_err(|e| anyhow::anyhow!("load_rhai_plugin: {e}"))?;
-                println!(
-                    "{} loaded plugin `{}` v{}",
-                    "ok:".green(),
-                    outcome.plugin_id.as_str(),
-                    outcome.version
-                );
-                if !outcome.scalars_registered.is_empty() {
-                    println!("  scalars:    {}", outcome.scalars_registered.join(", "));
-                }
-                if !outcome.aggregates_registered.is_empty() {
-                    println!("  aggregates: {}", outcome.aggregates_registered.join(", "));
-                }
-                if !outcome.procedures_registered.is_empty() {
-                    println!("  procedures: {}", outcome.procedures_registered.join(", "));
-                }
-                if !outcome.algorithms_registered.is_empty() {
-                    println!("  algorithms: {}", outcome.algorithms_registered.join(", "));
-                }
-                if !outcome.denied_capabilities.is_empty() {
-                    println!(
-                        "{} denied capabilities: {:?}",
-                        "warn:".yellow(),
-                        outcome.denied_capabilities
-                    );
-                }
+                print!("{}", load_report(&outcome));
                 Ok(())
             }
             #[cfg(not(feature = "rhai-plugins-cli"))]
@@ -498,8 +510,9 @@ async fn install_plugin(
             }
         }
         "wasm" => anyhow::bail!(
-            "{} WASM plugin installation via CLI lands in M12",
-            "not yet supported:".red()
+            "{} the command line checks `.rhai` scripts only; load a WebAssembly plugin \
+             from an application",
+            "not supported:".red()
         ),
         _ => anyhow::bail!("unknown plugin format for `{source}` (expected .rhai)"),
     }
@@ -637,6 +650,65 @@ mod plugin_limit_tests {
         for flag in ["--call-timeout-ms", "--fuel-per-call", "--max-call-depth"] {
             assert!(install(&[flag, "0"]).is_err(), "{flag}");
         }
+    }
+}
+
+#[cfg(all(test, feature = "rhai-plugins-cli"))]
+mod plugin_install_tests {
+    use super::*;
+
+    const READS: &str = r#"
+        fn uni_manifest() {
+            #{
+                id: "ai.example.reads",
+                version: "0.1.0",
+                scalar_fns: [#{ name: "read", args: ["string"], returns: "string" }],
+            }
+        }
+        fn read(path) { uni_fs_read(path) }
+    "#;
+
+    /// Writes [`READS`] to a file of its own in the temporary directory.
+    fn script(name: &str) -> PathBuf {
+        let file = std::env::temp_dir().join(format!("uni_{name}_{}.rhai", std::process::id()));
+        std::fs::write(&file, READS).unwrap();
+        file
+    }
+
+    /// The host functions a script calls are there under the grant, as in an
+    /// application, and only then.
+    #[tokio::test]
+    async fn host_functions_follow_the_grants() {
+        let file = script("grants");
+        let source = file.to_str().unwrap();
+        for (grants, reads) in [("ScalarFn", false), ("ScalarFn,Filesystem", true)] {
+            let db = uni_db::Uni::in_memory().build().await.unwrap();
+            install_plugin(&db, source, Some(grants), &uni_db::PluginLimits::default())
+                .await
+                .unwrap();
+            let read = db
+                .session()
+                .query_with("RETURN ai.example.reads.read($path) AS text")
+                .param("path", source)
+                .fetch_all()
+                .await;
+            assert_eq!(read.is_ok(), reads, "{grants}: {:?}", read.as_ref().err());
+            if let Ok(read) = read {
+                assert_eq!(read.rows()[0].get::<String>("text").unwrap(), READS);
+            }
+        }
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_report_says_that_nothing_is_stored() {
+        let db = uni_db::Uni::in_memory().build().await.unwrap();
+        let caps = parse_grants(Some("Procedure"));
+        let loader = uni_plugin_rhai::RhaiLoader::new();
+        let report = load_report(&db.load_rhai_plugin(&loader, READS, &caps).unwrap());
+        assert!(report.contains("ai.example.reads"), "{report}");
+        assert!(report.contains("not granted: ScalarFn"), "{report}");
+        assert!(report.contains("nothing was stored"), "{report}");
     }
 }
 

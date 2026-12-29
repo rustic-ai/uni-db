@@ -51,7 +51,7 @@ impl AsyncRuleRegistry {
         let registry = self.registry.clone();
         let persister = self.persister.clone();
         let plugins = self.plugins.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let facade = match &persister {
                 Some(persister) => ::uni_db::RuleRegistry::with_persister(&registry, persister),
                 None => ::uni_db::RuleRegistry::new(&registry),
@@ -72,7 +72,7 @@ impl AsyncRuleRegistry {
         let registry = self.registry.clone();
         let persister = self.persister.clone();
         let plugins = self.plugins.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let facade = match &persister {
                 Some(persister) => ::uni_db::RuleRegistry::with_persister(&registry, persister),
                 None => ::uni_db::RuleRegistry::new(&registry),
@@ -93,7 +93,7 @@ impl AsyncRuleRegistry {
         let registry = self.registry.clone();
         let persister = self.persister.clone();
         let plugins = self.plugins.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let facade = match &persister {
                 Some(persister) => ::uni_db::RuleRegistry::with_persister(&registry, persister),
                 None => ::uni_db::RuleRegistry::new(&registry),
@@ -150,7 +150,7 @@ impl AsyncDatabase {
     /// Open or create a database at the given path.
     #[staticmethod]
     fn open<'py>(py: Python<'py>, path: String) -> PyResult<Bound<'py, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let uni = Uni::open(&path)
                 .build()
                 .await
@@ -164,7 +164,7 @@ impl AsyncDatabase {
     /// Create a temporary in-memory database.
     #[staticmethod]
     fn temporary<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let uni = Uni::temporary()
                 .build()
                 .await
@@ -184,7 +184,7 @@ impl AsyncDatabase {
     /// Create a new database. Fails if it already exists.
     #[staticmethod]
     fn create<'py>(py: Python<'py>, path: String) -> PyResult<Bound<'py, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let uni = Uni::create(&path)
                 .build()
                 .await
@@ -198,7 +198,7 @@ impl AsyncDatabase {
     /// Open an existing database. Fails if it does not exist.
     #[staticmethod]
     fn open_existing<'py>(py: Python<'py>, path: String) -> PyResult<Bound<'py, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let uni = Uni::open_existing(&path)
                 .build()
                 .await
@@ -240,7 +240,7 @@ impl AsyncDatabase {
             grants,
             limits.as_ref(),
         )?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             // Wire a fresh GraphCompute registry so guest `algorithm` entries can
             // register; harmless for scalar-only plugins.
             let loader = uni_plugin_wasm::WasmLoader::new().with_graph(std::sync::Arc::new(
@@ -286,7 +286,7 @@ impl AsyncDatabase {
             grants,
             limits.as_ref(),
         )?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let mut loader = uni_plugin_extism::ExtismLoader::new();
             uni_plugin_extism::register_default_host_svc(&mut loader);
             // Wire a fresh GraphCompute registry so guest `algorithm` entries can
@@ -340,7 +340,7 @@ impl AsyncDatabase {
             limits.as_ref(),
         )?;
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let mut loader = uni_plugin_rhai::RhaiLoader::new();
             uni_plugin_rhai::host_fn_impls::register_default_host_fns(&mut loader);
             // `load_rhai_plugin` is synchronous (script parsing only, no I/O),
@@ -373,9 +373,7 @@ impl AsyncDatabase {
     /// in install order, as `(plugin_id, generation, state)` tuples.
     fn plugins<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            Ok(crate::core::plugins_core(&inner))
-        })
+        crate::completion::future_into_py(py, async move { Ok(crate::core::plugins_core(&inner)) })
     }
 
     /// Async counterpart of the sync [`Uni.remove_plugin`]: unload the
@@ -386,7 +384,7 @@ impl AsyncDatabase {
         plugin_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             // The drain wait may block; keep it off the runtime's workers.
             tokio::task::spawn_blocking(move || crate::core::remove_plugin_core(&inner, &plugin_id))
                 .await
@@ -401,7 +399,7 @@ impl AsyncDatabase {
 
     fn __aenter__<'py>(slf: Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let obj: Py<PyAny> = slf.into_any().unbind();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(obj) })
+        crate::completion::future_into_py(py, async move { Ok(obj) })
     }
 
     #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
@@ -421,7 +419,7 @@ impl AsyncDatabase {
         // As the sync facade: a shutdown failure is raised when the block
         // succeeded, and logged when it is already raising.
         let raising = _exc_type.is_some();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             match inner.shutdown_in_place().await {
                 Err(e) if !raising => Err(crate::exceptions::uni_error_to_pyerr(e)),
                 Err(e) => {
@@ -456,7 +454,7 @@ impl AsyncDatabase {
     /// Flush all uncommitted changes to persistent storage.
     fn flush<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             core::flush_core(&inner)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -470,7 +468,7 @@ impl AsyncDatabase {
     /// Check if a label exists.
     fn label_exists<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             core::label_exists_core(&inner, &name)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -480,7 +478,7 @@ impl AsyncDatabase {
     /// Check if an edge type exists.
     fn edge_type_exists<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             core::edge_type_exists_core(&inner, &name)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -490,7 +488,7 @@ impl AsyncDatabase {
     /// List all label names.
     fn list_labels<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             core::list_labels_core(&inner)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -500,7 +498,7 @@ impl AsyncDatabase {
     /// List all edge type names.
     fn list_edge_types<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             core::list_edge_types_core(&inner)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -510,7 +508,7 @@ impl AsyncDatabase {
     /// Get detailed information about a label.
     fn get_label_info<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let info = core::get_label_info_core(&inner, &name)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)?;
@@ -526,7 +524,7 @@ impl AsyncDatabase {
         name: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let info = core::get_edge_type_info_core(&inner, &name)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)?;
@@ -538,7 +536,7 @@ impl AsyncDatabase {
     /// Load schema from a JSON file.
     fn load_schema<'py>(&self, py: Python<'py>, path: String) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             core::load_schema_core(&inner, &path)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -548,7 +546,7 @@ impl AsyncDatabase {
     /// Save schema to a JSON file.
     fn save_schema<'py>(&self, py: Python<'py>, path: String) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             core::save_schema_core(&inner, &path)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -563,7 +561,7 @@ impl AsyncDatabase {
         load_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             inner
                 .bulk_load_applied(&load_id)
                 .await
@@ -638,7 +636,7 @@ impl AsyncDatabase {
     /// stopped and the store was released.
     fn shutdown<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             // Same correction as the sync facade: flushing is not shutting down.
             db.shutdown_in_place()
                 .await
@@ -669,7 +667,7 @@ impl AsyncDatabase {
     /// Create a point-in-time snapshot. Returns the snapshot ID.
     fn create_snapshot<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             core::create_snapshot_core(&db, &name)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -679,7 +677,7 @@ impl AsyncDatabase {
     /// List all available snapshots.
     fn list_snapshots<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let manifests = core::list_snapshots_core(&db)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)?;
@@ -699,7 +697,7 @@ impl AsyncDatabase {
         snapshot_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             core::restore_snapshot_core(&db, &snapshot_id)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -714,7 +712,7 @@ impl AsyncDatabase {
         snapshot_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             core::delete_snapshot_core(&db, &snapshot_id)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -735,7 +733,7 @@ impl AsyncDatabase {
     /// share this limitation.
     fn list_forks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let forks = db.list_forks().await;
             Ok(forks
                 .into_iter()
@@ -747,7 +745,7 @@ impl AsyncDatabase {
     /// Look up a single fork by name. Returns `None` if absent.
     fn fork_info<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             match db.fork_info(&name).await {
                 Ok(info) => Ok(Some(crate::types::PyForkInfo::from_rust(info))),
                 Err(uni_common::UniError::ForkNotFound { .. }) => Ok(None),
@@ -769,7 +767,7 @@ impl AsyncDatabase {
         name: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let checks = db
                 .check_forks(name.as_deref())
                 .await
@@ -784,7 +782,7 @@ impl AsyncDatabase {
     /// Drop a fork.
     fn drop_fork<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             db.drop_fork(&name)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -794,7 +792,7 @@ impl AsyncDatabase {
     /// Drop a fork and every descendant in its subtree.
     fn drop_fork_cascade<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             db.drop_fork_cascade(&name)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -809,7 +807,7 @@ impl AsyncDatabase {
         tag: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             db.tag_fork(&fork_name, &tag)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -824,7 +822,7 @@ impl AsyncDatabase {
         tag: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             db.untag_fork(&fork_name, &tag)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -838,7 +836,7 @@ impl AsyncDatabase {
         fork_name: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             db.list_fork_tags(&fork_name)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -852,7 +850,7 @@ impl AsyncDatabase {
         fork_name: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             db.diff_fork_primary(&fork_name)
                 .await
                 .map(crate::types::PyForkDiff::from_rust)
@@ -868,7 +866,7 @@ impl AsyncDatabase {
         b: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             db.diff_forks(&a, &b)
                 .await
                 .map(crate::types::PyForkDiff::from_rust)
@@ -886,7 +884,7 @@ impl AsyncDatabase {
         let db = self.inner.clone();
         let rust_patterns: Vec<uni_db::PromotePattern> =
             patterns.into_iter().map(|p| p.inner).collect();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             db.promote_from_fork(&fork_name, &rust_patterns)
                 .await
                 .map(crate::types::PyPromoteReport::from_rust)
@@ -908,7 +906,7 @@ impl AsyncDatabase {
         let db = self.inner.clone();
         let rust_patterns: Vec<uni_db::PromotePattern> =
             patterns.into_iter().map(|p| p.inner).collect();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             db.promote_from_fork_with_options(&fork_name, &rust_patterns, &options.inner)
                 .await
                 .map(crate::types::PyPromoteReport::from_rust)
@@ -967,7 +965,7 @@ impl AsyncDatabase {
             grants,
             limits.as_ref(),
         )?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             Python::attach(|py| {
                 let loader =
                     uni_plugin_pyo3::PythonPluginLoader::with_default_plugin_id(&module_name);
@@ -1020,7 +1018,7 @@ impl AsyncXervo {
         texts: Vec<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             core::xervo_embed_core(&db, &alias, texts)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -1043,7 +1041,7 @@ impl AsyncXervo {
         let db = self.inner.clone();
         // Extract messages while the GIL is held, before entering the async block.
         let msg_pairs = crate::convert::extract_messages(py, messages)?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let result =
                 core::xervo_generate_core(&db, &alias, msg_pairs, max_tokens, temperature, top_p)
                     .await
@@ -1065,7 +1063,7 @@ impl AsyncXervo {
     ) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
         let msg_pairs = vec![("user".to_string(), prompt)];
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let result =
                 core::xervo_generate_core(&db, &alias, msg_pairs, max_tokens, temperature, top_p)
                     .await
@@ -1106,7 +1104,7 @@ impl AsyncXervo {
             top_per_pair,
             rel_offsets,
         )?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let rows = core::xervo_extract_facts_core(&db, input, options)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)?;
@@ -1140,7 +1138,7 @@ impl AsyncXervo {
             None,
             None,
         )?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let rows = core::xervo_extract_entities_core(&db, input, options)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)?;
@@ -1162,7 +1160,7 @@ impl AsyncXervo {
     ) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
         let (input, options) = crate::convert::nlp_analyze_args(py, &input, alias)?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let rows = core::xervo_analyze_words_core(&db, input, options)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)?;
@@ -1184,7 +1182,7 @@ impl AsyncXervo {
     ) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
         let (input, options) = crate::convert::nlp_analyze_args(py, &input, alias)?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let rows = core::xervo_analyze_sentences_core(&db, input, options)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)?;
@@ -1198,7 +1196,7 @@ impl AsyncXervo {
     /// Pre-load and cache specific model aliases so first inference is instant.
     fn prefetch<'py>(&self, py: Python<'py>, aliases: Vec<String>) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             core::xervo_prefetch_core(&db, aliases)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -1208,7 +1206,7 @@ impl AsyncXervo {
     /// Pre-load and cache every model in the Xervo catalog.
     fn prefetch_all<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             core::xervo_prefetch_all_core(&db)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -1231,7 +1229,7 @@ impl AsyncCompaction {
     /// Compact data for a label or edge type.
     fn compact<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             core::compact_core(&db, &name)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -1241,7 +1239,7 @@ impl AsyncCompaction {
     /// Wait for all background compaction to complete.
     fn wait<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             core::wait_for_compaction_core(&db)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -1287,7 +1285,7 @@ impl AsyncIndexes {
         background: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             core::rebuild_indexes_core(&db, &label, background)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -1297,7 +1295,7 @@ impl AsyncIndexes {
     /// Get status of all rebuild tasks.
     fn rebuild_status<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let tasks = core::index_rebuild_status_core(&db)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)?;
@@ -1313,7 +1311,7 @@ impl AsyncIndexes {
     /// Retry failed rebuild tasks. Returns task IDs scheduled for retry.
     fn retry_failed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let db = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             core::retry_index_rebuilds_core(&db)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)
@@ -1668,7 +1666,7 @@ impl AsyncDatabaseBuilder {
             }),
         };
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let uni = core::build_database_core(
                 &uri,
                 mode,
@@ -1733,7 +1731,7 @@ impl AsyncTransaction {
     ) -> PyResult<Bound<'py, PyAny>> {
         let rust_params = convert::convert_params(py, params)?;
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = active_tx(&guard)?;
             let result = if let Some(params) = rust_params {
@@ -1764,7 +1762,7 @@ impl AsyncTransaction {
     ) -> PyResult<Bound<'py, PyAny>> {
         let rust_params = convert::convert_params(py, params)?;
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = active_tx(&guard)?;
             let result = if let Some(params) = rust_params {
@@ -1799,7 +1797,7 @@ impl AsyncTransaction {
         let rust_params = convert::convert_params(py, params)?;
         let inner = self.inner.clone();
         // Locy future is !Send — use spawn_blocking
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let result = tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(async move {
                     let guard = inner.lock().await;
@@ -1812,11 +1810,11 @@ impl AsyncTransaction {
                         builder
                             .run()
                             .await
-                            .map_err(crate::exceptions::uni_error_to_pyerr)
+                            .map_err(crate::exceptions::locy_error_to_pyerr)
                     } else {
                         tx.locy(&program)
                             .await
-                            .map_err(crate::exceptions::uni_error_to_pyerr)
+                            .map_err(crate::exceptions::locy_error_to_pyerr)
                     }
                 })
             })
@@ -1846,7 +1844,7 @@ impl AsyncTransaction {
         PyDerivedFactSet::check(derived)?;
         let derived = derived.clone().unbind();
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = active_tx(&guard)?;
             let dfs = Python::attach(|py| PyDerivedFactSet::take(derived.bind(py)))?;
@@ -1870,7 +1868,7 @@ impl AsyncTransaction {
     /// Prepare a Cypher query for repeated execution within this transaction.
     fn prepare<'py>(&self, py: Python<'py>, cypher: String) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = active_tx(&guard)?;
             let prepared = tx
@@ -1886,13 +1884,13 @@ impl AsyncTransaction {
     /// Prepare a Locy program for repeated execution within this transaction.
     fn prepare_locy<'py>(&self, py: Python<'py>, program: String) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = active_tx(&guard)?;
             let prepared = tx
                 .prepare_locy(&program)
                 .await
-                .map_err(crate::exceptions::uni_error_to_pyerr)?;
+                .map_err(crate::exceptions::locy_error_to_pyerr)?;
             Ok(crate::types::PyPreparedLocy {
                 inner: std::sync::Arc::new(prepared),
             })
@@ -1915,7 +1913,7 @@ impl AsyncTransaction {
     /// which the in-flight operation being cancelled may still be holding.
     fn cancel<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let token = self.cancellation_token.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             token.cancel();
             Ok(())
         })
@@ -1927,7 +1925,7 @@ impl AsyncTransaction {
     /// cannot wait, it raises `RuntimeError` instead.
     fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let turn = Turn::of(&self.inner, STATEMENT_RUNNING)?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let mut guard = turn.take().await;
             let tx = guard.take().ok_or_else(|| {
                 crate::exceptions::UniTransactionAlreadyCompletedError::new_err(
@@ -1953,7 +1951,7 @@ impl AsyncTransaction {
     /// cannot wait, it raises `RuntimeError` instead.
     fn rollback<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let turn = Turn::of(&self.inner, STATEMENT_RUNNING)?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let mut guard = turn.take().await;
             let tx = guard.take().ok_or_else(|| {
                 crate::exceptions::UniTransactionAlreadyCompletedError::new_err(
@@ -1968,7 +1966,7 @@ impl AsyncTransaction {
     /// Get the transaction ID.
     fn id<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = active_tx(&guard)?;
             Ok(tx.id().to_string())
@@ -1978,7 +1976,7 @@ impl AsyncTransaction {
     /// Database version when this transaction was started.
     fn started_at_version<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = active_tx(&guard)?;
             Ok(tx.started_at_version())
@@ -1988,7 +1986,7 @@ impl AsyncTransaction {
     /// Check if the transaction has uncommitted changes.
     fn is_dirty<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = active_tx(&guard)?;
             Ok(tx.is_dirty())
@@ -1998,7 +1996,7 @@ impl AsyncTransaction {
     /// Check if the transaction has been completed (committed or rolled back).
     fn is_completed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             Ok(guard.is_none())
         })
@@ -2060,7 +2058,7 @@ impl AsyncTransaction {
     /// Returns the cloned token directly without taking the async lock.
     fn cancellation_token<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let token = self.cancellation_token.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             Ok(crate::types::PyCancellationToken { inner: token })
         })
     }
@@ -2083,7 +2081,7 @@ impl AsyncTransaction {
     /// Create a streaming appender for the given label (returns awaitable).
     fn appender<'py>(&self, py: Python<'py>, label: String) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = active_tx(&guard)?;
             let builder = tx.appender(&label);
@@ -2112,7 +2110,7 @@ impl AsyncTransaction {
     /// Async context manager support.
     fn __aenter__<'py>(slf: Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let obj: Py<PyAny> = slf.into_any().unbind();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(obj) })
+        crate::completion::future_into_py(py, async move { Ok(obj) })
     }
 
     /// Async context manager exit — rolls back if still active.
@@ -2131,7 +2129,7 @@ impl AsyncTransaction {
         let turn = Turn::of(&self.inner, STATEMENT_RUNNING)?;
         let inner = self.inner.clone();
         let token = self.cancellation_token.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             // Another task may still be running a statement on this
             // transaction. What it does is rolled back anyway, so stop it
             // instead of waiting for it to finish.
@@ -2230,7 +2228,7 @@ impl AsyncTxBulkWriterBuilder {
         let max_buffer_size_bytes = self.max_buffer_size_bytes;
         let on_progress = self.on_progress.as_ref().map(|cb| cb.clone_ref(py));
         let skip_before_triggers = self.skip_before_triggers;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = tx.lock().await;
             let tx_ref = active_tx(&guard)?;
             let mut builder = tx_ref
@@ -2307,7 +2305,7 @@ impl AsyncStreamingAppender {
             rust_props.insert(k, convert::py_object_to_value(py, &v)?);
         }
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             run_shared(inner, move |slot, runtime| {
                 let appender = crate::builders::active_appender(slot)?;
                 runtime
@@ -2331,7 +2329,7 @@ impl AsyncStreamingAppender {
         // before moving the (Send) batch into the blocking task.
         let record_batch = crate::builders::record_batch_from_pyarrow(batch)?;
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             run_shared(inner, move |slot, runtime| {
                 let appender = crate::builders::active_appender(slot)?;
                 runtime
@@ -2345,7 +2343,7 @@ impl AsyncStreamingAppender {
     /// Flush remaining rows and commit (returns awaitable).
     fn finish<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let stats = run_shared(inner, |slot, runtime| {
                 let appender = crate::builders::take_appender(slot)?;
                 runtime
@@ -2360,7 +2358,7 @@ impl AsyncStreamingAppender {
     /// Abort without committing (returns awaitable).
     fn abort<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             run_shared(inner, |slot, runtime| match slot.take() {
                 Some(appender) => runtime
                     .block_on(appender.abort())
@@ -2383,7 +2381,7 @@ impl AsyncStreamingAppender {
 
     fn __aenter__<'py>(slf: Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let obj: Py<PyAny> = slf.into_any().unbind();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(obj) })
+        crate::completion::future_into_py(py, async move { Ok(obj) })
     }
 
     /// Auto-abort on exception if not finished.
@@ -2396,7 +2394,7 @@ impl AsyncStreamingAppender {
         _exc_tb: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             run_shared(inner, |slot, runtime| match slot.take() {
                 Some(appender) => runtime
                     .block_on(appender.abort())
@@ -2474,7 +2472,7 @@ impl AsyncTxAppenderBuilder {
         let defer_scalar_indexes = self.defer_scalar_indexes;
         let max_buffer_size_bytes = self.max_buffer_size_bytes;
         let skip_before_triggers = self.skip_before_triggers;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = tx.lock().await;
             let tx_ref = active_tx(&guard)?;
             let mut builder = tx_ref
@@ -2773,7 +2771,7 @@ impl AsyncSession {
             grants,
             limits.as_ref(),
         )?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             if builder.entry_count() == 0 {
                 return Err(pyo3::exceptions::PyValueError::new_err(
                     "session.finalize_plugin: no pending decorators — call \
@@ -2813,7 +2811,7 @@ impl AsyncSession {
             grants,
             limits.as_ref(),
         )?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let loader = uni_plugin_pyo3::PythonPluginLoader::with_default_plugin_id(&module_name);
             let session = inner.lock().await;
             Python::attach(|py| {
@@ -2837,7 +2835,7 @@ impl AsyncSession {
     ) -> PyResult<Bound<'py, PyAny>> {
         let rust_params = convert::convert_params(py, params)?;
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let result = if let Some(params) = rust_params {
                 let mut builder = guard.query_with(&cypher);
@@ -2866,7 +2864,7 @@ impl AsyncSession {
     /// runs in a fresh transaction that is committed for you.
     fn run<'py>(&self, py: Python<'py>, cypher: String) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let result = guard
                 .run(cypher)
@@ -2881,7 +2879,7 @@ impl AsyncSession {
     fn tx<'py>(&self, py: Python<'py>, timeout: Option<f64>) -> PyResult<Bound<'py, PyAny>> {
         let timeout = timeout.map(convert::duration_from_seconds).transpose()?;
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = if let Some(timeout) = timeout {
                 guard.tx_with().timeout(timeout).start().await
@@ -2909,7 +2907,7 @@ impl AsyncSession {
     /// against a hypothetical change. Raises `ReadOnly` on a pinned session.
     fn scratch<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = guard
                 .scratch()
@@ -2982,7 +2980,7 @@ impl AsyncSession {
     /// Flush this session's writer to L1.
     fn flush<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             guard
                 .flush()
@@ -2994,7 +2992,7 @@ impl AsyncSession {
     /// `True` when this session was returned by a `fork()` call.
     fn is_forked<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             Ok(guard.is_forked())
         })
@@ -3003,7 +3001,7 @@ impl AsyncSession {
     /// Get the session ID.
     fn id<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             Ok(guard.id().to_string())
         })
@@ -3012,7 +3010,7 @@ impl AsyncSession {
     /// Get session capabilities.
     fn capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let caps = guard.capabilities();
             let write_lease = caps.write_lease.map(|wl| format!("{:?}", wl));
@@ -3037,7 +3035,7 @@ impl AsyncSession {
         let rust_params = convert::convert_params(py, params)?;
         let inner = self.inner.clone();
         // Locy future is !Send — use spawn_blocking
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let result = tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(async move {
                     let guard = inner.lock().await;
@@ -3054,7 +3052,7 @@ impl AsyncSession {
             })
             .await
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
             Python::attach(|py| convert::locy_result_to_py_class(py, result))
         })
     }
@@ -3072,7 +3070,7 @@ impl AsyncSession {
     /// Prepare a Cypher query for repeated execution (returns awaitable).
     fn prepare<'py>(&self, py: Python<'py>, cypher: String) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let prepared = guard
                 .prepare(&cypher)
@@ -3087,11 +3085,11 @@ impl AsyncSession {
     /// Compile a Locy program without executing it.
     fn compile_locy<'py>(&self, py: Python<'py>, program: String) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let compiled = guard
                 .compile_locy(&program)
-                .map_err(crate::exceptions::uni_error_to_pyerr)?;
+                .map_err(crate::exceptions::locy_error_to_pyerr)?;
             Ok(crate::types::PyCompiledProgram { inner: compiled })
         })
     }
@@ -3099,7 +3097,7 @@ impl AsyncSession {
     /// Get session metrics.
     fn metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let m = guard.metrics();
             Ok(crate::types::PySessionMetrics {
@@ -3125,7 +3123,7 @@ impl AsyncSession {
     /// that await them.
     fn cancel<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let cancel = self.cancel.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             cancel.cancel();
             Ok(())
         })
@@ -3139,7 +3137,7 @@ impl AsyncSession {
         load_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             guard
                 .bulk_load_applied(&load_id)
@@ -3155,7 +3153,7 @@ impl AsyncSession {
         snapshot_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             guard
                 .pin_to_version(&snapshot_id)
@@ -3171,7 +3169,7 @@ impl AsyncSession {
         epoch_secs: f64,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let ts = crate::temporal::instant_from_seconds(epoch_secs)?;
             let mut guard = inner.lock().await;
             guard
@@ -3184,7 +3182,7 @@ impl AsyncSession {
     /// Refresh session to latest database version (unpins if pinned).
     fn refresh<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             guard
                 .refresh()
@@ -3196,7 +3194,7 @@ impl AsyncSession {
     /// Check if this session is pinned to a specific version.
     fn is_pinned<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             Ok(guard.is_pinned())
         })
@@ -3205,12 +3203,12 @@ impl AsyncSession {
     /// Prepare a Locy program for repeated execution.
     fn prepare_locy<'py>(&self, py: Python<'py>, program: String) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let prepared = guard
                 .prepare_locy(&program)
                 .await
-                .map_err(crate::exceptions::uni_error_to_pyerr)?;
+                .map_err(crate::exceptions::locy_error_to_pyerr)?;
             Ok(crate::types::PyPreparedLocy {
                 inner: std::sync::Arc::new(prepared),
             })
@@ -3226,7 +3224,7 @@ impl AsyncSession {
         hook: Py<PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             guard.add_hook(name, crate::builders::PySessionHook { py_obj: hook });
             Ok(())
@@ -3237,7 +3235,7 @@ impl AsyncSession {
     #[allow(deprecated)]
     fn remove_hook<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             Ok(guard.remove_hook(&name))
         })
@@ -3247,7 +3245,7 @@ impl AsyncSession {
     #[allow(deprecated)]
     fn list_hooks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             Ok(guard.list_hooks())
         })
@@ -3257,7 +3255,7 @@ impl AsyncSession {
     #[allow(deprecated)]
     fn clear_hooks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             guard.clear_hooks();
             Ok(())
@@ -3267,7 +3265,7 @@ impl AsyncSession {
     /// Watch for commit notifications (returns an async CommitStream).
     fn watch<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let stream = guard.watch();
             Ok(AsyncCommitStream::new(stream))
@@ -3277,7 +3275,7 @@ impl AsyncSession {
     /// Create a WatchBuilder for configuring commit notification filters.
     fn watch_with<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let builder = guard.watch_with();
             Ok(crate::types::PyWatchBuilder {
@@ -3317,7 +3315,7 @@ impl AsyncSession {
     /// Get the session's cancellation token.
     fn cancellation_token<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let token = self.cancel.token();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             Ok(crate::types::PyCancellationToken { inner: token })
         })
     }
@@ -3325,7 +3323,7 @@ impl AsyncSession {
     /// Async context manager support.
     fn __aenter__<'py>(slf: Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let obj: Py<PyAny> = slf.into_any().unbind();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(obj) })
+        crate::completion::future_into_py(py, async move { Ok(obj) })
     }
 
     /// Async context manager exit — cancels in-progress operations.
@@ -3338,7 +3336,7 @@ impl AsyncSession {
         _exc_tb: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let cancel = self.cancel.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             cancel.cancel();
             Ok(false) // Don't suppress exceptions
         })
@@ -3352,11 +3350,11 @@ impl AsyncSession {
     ) -> PyResult<Bound<'py, PyAny>> {
         let config = convert::extract_locy_config_value(config)?;
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let compiled = guard
                 .compile_locy_with_config(&program, &config)
-                .map_err(crate::exceptions::uni_error_to_pyerr)?;
+                .map_err(crate::exceptions::locy_error_to_pyerr)?;
             Ok(crate::types::PyCompiledProgram { inner: compiled })
         })
     }
@@ -3370,7 +3368,7 @@ impl AsyncSession {
     ) -> PyResult<Bound<'py, PyAny>> {
         let kind = convert::parse_fork_index_kind(kind)?;
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             guard
                 .build_fork_local_index(&label, &column, kind)
@@ -3385,7 +3383,7 @@ impl AsyncSession {
         cypher: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let result = guard
                 .execute_with_retry(&cypher)
@@ -3397,7 +3395,7 @@ impl AsyncSession {
 
     fn replacement_scans_enabled<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             Ok(inner.lock().await.replacement_scans_enabled())
         })
     }
@@ -3407,7 +3405,7 @@ impl AsyncSession {
         enabled: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             inner.lock().await.set_replacement_scans(enabled);
             Ok(())
         })
@@ -3443,7 +3441,7 @@ impl AsyncCommitStream {
     fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let turn = self.reader.turn()?;
         let reader = self.reader.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             match reader.next(turn).await {
                 Some(n) => Ok(crate::types::PyCommitNotification::from(n)),
                 None => Err(PyErr::new::<pyo3::exceptions::PyStopAsyncIteration, _>("")),
@@ -3454,7 +3452,7 @@ impl AsyncCommitStream {
     /// Close the stream, releasing resources.
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let reader = self.reader.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             reader.close();
             Ok(())
         })
@@ -3492,7 +3490,7 @@ impl AsyncTransactionBuilder {
         let session = self.session.clone();
         let timeout = self.timeout;
         let isolation_level = self.isolation_level.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = session.lock().await;
             let mut builder = guard.tx_with();
             if let Some(t) = timeout {
@@ -3573,7 +3571,7 @@ impl AsyncBulkWriter {
             rust_props.push(map);
         }
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let vids = run_shared(inner, move |state, runtime| {
                 let writer = state.active_mut("bulk")?;
                 runtime
@@ -3605,7 +3603,7 @@ impl AsyncBulkWriter {
             ));
         }
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             run_shared(inner, move |state, runtime| {
                 let writer = state.active_mut("bulk")?;
                 runtime
@@ -3644,7 +3642,7 @@ impl AsyncBulkWriter {
     /// Commit all pending data and rebuild indexes.
     fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let stats = run_shared(inner, |state, runtime| {
                 let writer = state.take_for_commit()?;
                 runtime
@@ -3659,7 +3657,7 @@ impl AsyncBulkWriter {
     /// Abort bulk loading and discard uncommitted changes.
     fn abort<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             run_shared(inner, |state, runtime| match state.take_for_abort()? {
                 Some(writer) => runtime
                     .block_on(writer.abort())
@@ -3672,7 +3670,7 @@ impl AsyncBulkWriter {
 
     fn __aenter__<'py>(slf: Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let obj: Py<PyAny> = slf.into_any().unbind();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(obj) })
+        crate::completion::future_into_py(py, async move { Ok(obj) })
     }
 
     /// Auto-abort on exception if not committed.
@@ -3685,7 +3683,7 @@ impl AsyncBulkWriter {
         _exc_tb: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             run_shared(inner, |state, runtime| {
                 // A failed abort is not raised over the exception, if any,
                 // that ended the block.
@@ -3739,7 +3737,7 @@ impl AsyncQueryCursor {
     /// An awaitable for up to `n` rows; fewer only when there are no more.
     fn next_rows<'py>(&self, py: Python<'py>, n: usize) -> PyResult<Bound<'py, PyAny>> {
         let turn = self.turn()?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let rows = turn
                 .take()
                 .await
@@ -3756,7 +3754,7 @@ impl AsyncQueryCursor {
     /// Fetch a single row, or `None` if exhausted.
     fn fetch_one<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let turn = self.turn()?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let row = turn.take().await.next_row().await;
             match row.map_err(crate::exceptions::uni_error_to_pyerr)? {
                 Some(row) => Python::attach(|py| Ok(Some(convert::row_to_py(py, &row)?))),
@@ -3781,7 +3779,7 @@ impl AsyncQueryCursor {
     /// Waits for a call of another task that is reading.
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let turn = self.turn()?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             turn.take().await.close();
             Ok(())
         })
@@ -3793,7 +3791,7 @@ impl AsyncQueryCursor {
 
     fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let turn = self.turn()?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let row = turn.take().await.next_row().await;
             match row.map_err(crate::exceptions::uni_error_to_pyerr)? {
                 Some(row) => Python::attach(|py| convert::row_to_py(py, &row)),
@@ -3807,7 +3805,7 @@ impl AsyncQueryCursor {
     fn __aenter__<'py>(slf: PyRef<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         let py = slf.py();
         let obj: Py<PyAny> = slf.into_py_any(py)?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(obj) })
+        crate::completion::future_into_py(py, async move { Ok(obj) })
     }
 
     #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
@@ -3819,7 +3817,7 @@ impl AsyncQueryCursor {
         _exc_tb: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let turn = self.turn()?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             turn.take().await.close();
             Ok(false) // don't suppress exceptions
         })
@@ -3887,7 +3885,7 @@ impl AsyncSessionQueryBuilder {
         let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|ct| ct.inner.clone());
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let mut builder = guard.query_with(&cypher);
             for (k, v) in rust_params {
@@ -3918,7 +3916,7 @@ impl AsyncSessionQueryBuilder {
         let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|ct| ct.inner.clone());
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let mut builder = guard.query_with(&cypher);
             for (k, v) in rust_params {
@@ -3954,7 +3952,7 @@ impl AsyncSessionQueryBuilder {
         let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|ct| ct.inner.clone());
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let mut builder = guard.query_with(&cypher);
             for (k, v) in rust_params {
@@ -3996,7 +3994,7 @@ impl AsyncSessionQueryBuilder {
         let timeout = *timeout;
         let max_memory = *max_memory;
         let cancel_token = cancellation_token.as_ref().map(|t| t.inner.clone());
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let mut builder = guard.query_with(&cypher);
             for (k, v) in rust_params {
@@ -4031,7 +4029,7 @@ impl AsyncSessionQueryBuilder {
         let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|t| t.inner.clone());
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let mut builder = guard.query_with(&cypher);
             for (k, v) in rust_params {
@@ -4145,7 +4143,7 @@ impl AsyncSessionLocyBuilder {
         let locy_config = self.locy_config.clone();
         let cancel_token = self.cancellation_token.as_ref().map(|ct| ct.inner.clone());
         // Locy future is !Send — use spawn_blocking
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let result = tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(async move {
                     let guard = inner.lock().await;
@@ -4176,7 +4174,7 @@ impl AsyncSessionLocyBuilder {
             })
             .await
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
             Python::attach(|py| convert::locy_result_to_py_class(py, result))
         })
     }
@@ -4204,7 +4202,7 @@ impl AsyncSessionLocyBuilder {
         let locy_config = locy_config.clone();
         let cancel_token = cancellation_token.as_ref().map(|ct| ct.inner.clone());
         let max_memory = *max_memory;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let result = tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(async move {
                     let guard = inner.lock().await;
@@ -4232,7 +4230,7 @@ impl AsyncSessionLocyBuilder {
             })
             .await
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
             Ok(convert::locy_explain_to_py_class(result))
         })
     }
@@ -4251,7 +4249,7 @@ impl AsyncSessionLocyBuilder {
         let locy_config = self.locy_config.clone();
         let cancel_token = self.cancellation_token.as_ref().map(|ct| ct.inner.clone());
         // Locy future is !Send — use spawn_blocking
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let (result, profile) = tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(async move {
                     let guard = inner.lock().await;
@@ -4282,7 +4280,7 @@ impl AsyncSessionLocyBuilder {
             })
             .await
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
             Python::attach(|py| {
                 let locy_result = convert::locy_result_to_py_class(py, result)?;
                 let profile_output = convert::locy_profile_to_py_class(profile);
@@ -4347,7 +4345,7 @@ impl AsyncTxQueryBuilder {
         let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|t| t.inner.clone());
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = active_tx(&guard)?;
             let mut builder = tx.query_with(&cypher);
@@ -4383,7 +4381,7 @@ impl AsyncTxQueryBuilder {
         let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|t| t.inner.clone());
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = active_tx(&guard)?;
             let mut builder = tx.query_with(&cypher);
@@ -4415,7 +4413,7 @@ impl AsyncTxQueryBuilder {
         let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|t| t.inner.clone());
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = active_tx(&guard)?;
             let mut builder = tx.query_with(&cypher);
@@ -4452,7 +4450,7 @@ impl AsyncTxQueryBuilder {
         let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|t| t.inner.clone());
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = active_tx(&guard)?;
             let mut builder = tx.query_with(&cypher);
@@ -4487,7 +4485,7 @@ impl AsyncTxQueryBuilder {
         let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|t| t.inner.clone());
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = active_tx(&guard)?;
             let mut builder = tx.query_with(&cypher);
@@ -4595,7 +4593,7 @@ impl AsyncTxExecuteBuilder {
         let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|t| t.inner.clone());
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = active_tx(&guard)?;
             let mut builder = tx.execute_with(&cypher);
@@ -4625,7 +4623,7 @@ impl AsyncTxExecuteBuilder {
         let timeout = self.timeout;
         let max_memory = self.max_memory;
         let cancel_token = self.cancellation_token.as_ref().map(|t| t.inner.clone());
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = active_tx(&guard)?;
             let mut builder = tx.execute_with(&cypher);
@@ -4730,7 +4728,7 @@ impl AsyncTxLocyBuilder {
         let locy_config = self.locy_config.clone();
         let cancel_token = self.cancellation_token.as_ref().map(|ct| ct.inner.clone());
         // Locy future is !Send — use spawn_blocking
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let result = tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(async move {
                     let guard = inner.lock().await;
@@ -4760,7 +4758,7 @@ impl AsyncTxLocyBuilder {
                     builder
                         .run()
                         .await
-                        .map_err(crate::exceptions::uni_error_to_pyerr)
+                        .map_err(crate::exceptions::locy_error_to_pyerr)
                 })
             })
             .await
@@ -4782,7 +4780,7 @@ impl AsyncTxLocyBuilder {
         let locy_config = self.locy_config.clone();
         let cancel_token = self.cancellation_token.as_ref().map(|ct| ct.inner.clone());
         // Locy future is !Send — use spawn_blocking
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let (result, profile) = tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(async move {
                     let guard = inner.lock().await;
@@ -4812,7 +4810,7 @@ impl AsyncTxLocyBuilder {
                     builder
                         .profile()
                         .await
-                        .map_err(crate::exceptions::uni_error_to_pyerr)
+                        .map_err(crate::exceptions::locy_error_to_pyerr)
                 })
             })
             .await
@@ -4878,7 +4876,7 @@ impl AsyncApplyBuilder {
         let derived = self.derived.clone_ref(py);
         let allow_stale = self.allow_stale;
         let max_version_gap = self.max_version_gap;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = active_tx(&guard)?;
             let dfs = Python::attach(|py| PyDerivedFactSet::take(derived.bind(py)))?;
@@ -4996,7 +4994,7 @@ impl AsyncSchemaBuilder {
         let properties = self.pending_properties.clone();
         let indexes = self.pending_indexes.clone();
         let constraints = self.pending_constraints.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             core::apply_schema_core(
                 &inner,
                 &labels,
@@ -5310,7 +5308,7 @@ impl AsyncForkBuilder {
         let name = self.name.clone();
         let must_create = self.must_create;
         let ttl = self.ttl;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let mut b = parent.fork(name);
             if must_create {
                 b = b.new_();
@@ -5380,7 +5378,7 @@ impl AsyncForkSchemaBuilder {
     fn apply<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let parent = self.parent.clone();
         let pending = self.pending.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             if pending.is_empty() {
                 return Ok(());
             }

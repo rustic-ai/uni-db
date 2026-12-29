@@ -1,6 +1,7 @@
 # RFC: Close six defect classes in code, in the compiler and in the test framework
 
-- **Status:** Proposed
+> **State on 2026-12-29:** Phases 1 to 4 shipped in 7.0.0. Phase 5, mutation testing, is not set up; #364 waits for DataFusion.
+
 - **Date:** 2026-12-19
 - **Baseline:** `984c1b691`
 - **Issues:** #360 #361 #362 #363 #364 #365 #366 #367 #368 #369, plus the 14 further class members confirmed while verifying them (§2).

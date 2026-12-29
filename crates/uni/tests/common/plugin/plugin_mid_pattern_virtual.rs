@@ -813,3 +813,325 @@ async fn a_shortest_path_refuses_a_type_a_plugin_serves() -> anyhow::Result<()> 
     }
     Ok(())
 }
+
+/// `(n:A|B)` reads the nodes of every label it names, a plugin's too, in either
+/// order and beside an undeclared one. It left out the plugin's nodes.
+#[tokio::test]
+async fn any_of_several_labels_may_be_a_plugins() -> anyhow::Result<()> {
+    let every = &["External1", "External2", "Native1", "Native2", "Native3"];
+    let which = "RETURN labels(n)[0] + n.id AS o";
+    let patterns = [
+        "MATCH (n:External|Native)",
+        "MATCH (n:Native|External)",
+        "MATCH (n:Nothing|External|Native)",
+        "MATCH (n) WHERE n:External OR n:Native",
+        "MATCH (n:External|Native) WITH n",
+    ]
+    .map(|pattern| format!("{pattern} {which}"));
+    for query in &patterns {
+        answers(&[(query.as_str(), &every[..])]).await?;
+    }
+    answers(&[
+        (
+            "MATCH (n) WHERE n:External RETURN n.foo AS o",
+            &["alpha", "beta"],
+        ),
+        (
+            "OPTIONAL MATCH (n) WHERE n:External RETURN n.foo AS o",
+            &["alpha", "beta"],
+        ),
+        (
+            "MATCH (n:External|Native {id: 1}) RETURN labels(n)[0] + n.id AS o",
+            &["External1", "Native1"],
+        ),
+        (
+            "MATCH (n:External|Native) WHERE n.id > 1 RETURN labels(n)[0] + n.id AS o",
+            &["External2", "Native2", "Native3"],
+        ),
+        (
+            "MATCH (n:External|Native) WHERE n.foo = 'beta' RETURN n.foo + n.id AS o",
+            &["beta2"],
+        ),
+        (
+            "MATCH (n:External|Native) RETURN '' + count(n) AS o",
+            &["5"],
+        ),
+        // Whole nodes, each with the properties of its own label.
+        (
+            "MATCH (n:External|Native) WITH n \
+             RETURN labels(n)[0] + size(keys(n)) + properties(n).id AS o",
+            &[
+                "External21",
+                "External22",
+                "Native11",
+                "Native12",
+                "Native13",
+            ],
+        ),
+        // The ids are those the label alone gives.
+        (
+            "MATCH (e:External) MATCH (n:External|Native) WHERE id(n) = id(e) \
+             RETURN e.foo + ':' + n.foo AS o",
+            &["alpha:alpha", "beta:beta"],
+        ),
+        // One side an id, the other a value that holds one.
+        (
+            "MATCH (e:External) WITH id(e) AS i MATCH (n:External) WHERE id(n) = i \
+             RETURN n.foo AS o",
+            &["alpha", "beta"],
+        ),
+        (
+            "MATCH (e:External) WITH collect(id(e)) AS ids MATCH (n:External) \
+             WHERE id(n) IN ids RETURN n.foo AS o",
+            &["alpha", "beta"],
+        ),
+        (
+            "MATCH (e:External) WITH e, id(e) AS i WHERE id(e) = i AND i < 0 RETURN e.foo AS o",
+            &["alpha", "beta"],
+        ),
+    ])
+    .await
+}
+
+/// The same labels in the other places of a pattern.
+#[tokio::test]
+async fn any_of_several_labels_holds_wherever_a_node_is_named() -> anyhow::Result<()> {
+    answers(&[
+        // Under `OPTIONAL MATCH`, with and without a match.
+        (
+            "UNWIND [1, 3, 9] AS i OPTIONAL MATCH (n:External|Native {id: i}) \
+             RETURN i + ':' + coalesce(labels(n)[0], '-') AS o",
+            &["1:External", "1:Native", "3:Native", "9:-"],
+        ),
+        // In the body of a subquery.
+        (
+            "MATCH (a:Native) RETURN a.id + ':' + \
+             COUNT { MATCH (n:External|Native) WHERE n.id = a.id } AS o",
+            &["1:2", "2:2", "3:1"],
+        ),
+        (
+            "MATCH (a:Native) WHERE EXISTS { MATCH (n:External|Nothing) WHERE n.id = a.id } \
+             RETURN '' + a.id AS o",
+            &["1", "2"],
+        ),
+        // At either end of a step, and in a condition on one.
+        (
+            "MATCH (a:Native)-[:VirtualRel]->(n:External|Native) \
+             RETURN a.id + ':' + labels(n)[0] + n.id AS o",
+            &["1:Native3", "2:External1", "3:Native3"],
+        ),
+        (
+            "MATCH (n:External|Native)<-[:VirtualRel]-(a:Native) \
+             RETURN a.id + ':' + labels(n)[0] + n.id AS o",
+            &["1:Native3", "2:External1", "3:Native3"],
+        ),
+        (
+            "MATCH (a:Native)-[:VirtualRel]->(n) WHERE n:External OR n:Nothing \
+             RETURN a.id + ':' + n.foo AS o",
+            &["2:alpha"],
+        ),
+        (
+            "MATCH (a:Native) WHERE (a)-[:VirtualRel]->(:External|Nothing) RETURN '' + a.id AS o",
+            &["2"],
+        ),
+        (
+            "MATCH (a:Native) OPTIONAL MATCH (a)-[:VirtualRel]->(n:External|Nothing) \
+             RETURN a.id + ':' + coalesce(n.foo, '-') AS o",
+            &["1:-", "2:alpha", "3:-"],
+        ),
+    ])
+    .await
+}
+
+/// `WHERE n:A OR n:B` of an `OPTIONAL MATCH` reads what `(n:A|B)` does, with one
+/// NULL row for an entering row that has no match. It left out the plugin's
+/// nodes.
+#[tokio::test]
+async fn an_optional_match_takes_its_labels_from_its_where() -> anyhow::Result<()> {
+    let every = &["External1", "External2", "Native1", "Native2", "Native3"][..];
+    let per_row = "RETURN i + ':' + coalesce(labels(n)[0], '-') AS o";
+    let of_each = format!(
+        "UNWIND [1, 3, 9] AS i OPTIONAL MATCH (n) \
+         WHERE (n:External OR n:Native) AND n.id = i {per_row}"
+    );
+    let of_one =
+        format!("UNWIND [1, 3] AS i OPTIONAL MATCH (n) WHERE n:External AND n.id = i {per_row}");
+    let of_none =
+        format!("UNWIND [1, 3] AS i OPTIONAL MATCH (n) WHERE n:Nil OR n:Nothing {per_row}");
+    answers(&[
+        (
+            "OPTIONAL MATCH (n) WHERE n:External OR n:Native RETURN labels(n)[0] + n.id AS o",
+            every,
+        ),
+        // A label without nodes adds no NULL row to those of the others.
+        (
+            "OPTIONAL MATCH (n) WHERE n:Nothing OR n:External \
+             RETURN coalesce(n.foo, '-') AS o",
+            &["alpha", "beta"],
+        ),
+        (
+            "OPTIONAL MATCH (n) WHERE n:Native OR n:Nothing RETURN labels(n)[0] + n.id AS o",
+            &["Native1", "Native2", "Native3"],
+        ),
+        (
+            of_each.as_str(),
+            &["1:External", "1:Native", "3:Native", "9:-"],
+        ),
+        (of_one.as_str(), &["1:External", "3:-"]),
+        (of_none.as_str(), &["1:-", "3:-"]),
+        // The rows that enter are all kept, each beside every match.
+        (
+            "MATCH (a:Native) OPTIONAL MATCH (n) WHERE n:External OR n:Nothing \
+             RETURN a.id + ':' + n.foo AS o",
+            &[
+                "1:alpha", "1:beta", "2:alpha", "2:beta", "3:alpha", "3:beta",
+            ],
+        ),
+        // At the start of a step.
+        (
+            "OPTIONAL MATCH (n)-[:VirtualRel]->(m) WHERE n:Native OR n:Nothing \
+             RETURN n.id + ':' + m.id AS o",
+            &["1:3", "2:1", "3:3"],
+        ),
+        // The `WHERE` of a later clause drops rows, and names no label to read.
+        (
+            "OPTIONAL MATCH (n) MATCH (a:Native {id: 1}) WHERE n:External OR n:Native \
+             RETURN labels(n)[0] + n.id AS o",
+            &["Native1", "Native2", "Native3"],
+        ),
+    ])
+    .await
+}
+
+/// A plugin's label in a larger condition over `(n)` tests stored nodes, none of
+/// which has it, and the statement says so. It was silent.
+#[tokio::test]
+async fn a_test_for_a_plugins_label_on_stored_nodes_is_reported() -> anyhow::Result<()> {
+    let stored = &["1", "2", "3"][..];
+    let (db, _catalog) = mixed_graph(true).await?;
+    // The query, its answer, and the test that the warning names, if there is one.
+    let cases: &[(&str, &[&str], Option<&str>)] = &[
+        (
+            "MATCH (n) WHERE n:External AND n.id = 1 OR n:Native RETURN '' + n.id AS o",
+            stored,
+            Some("n:External"),
+        ),
+        (
+            "MATCH (n) WHERE NOT n:External RETURN '' + n.id AS o",
+            stored,
+            Some("n:External"),
+        ),
+        (
+            "MATCH (n) RETURN CASE WHEN n:External THEN 'plugin' ELSE '' + n.id END AS o",
+            stored,
+            Some("n:External"),
+        ),
+        (
+            "OPTIONAL MATCH (n) WHERE n:External OR n.id = 2 RETURN '' + n.id AS o",
+            &["2"],
+            Some("n:External"),
+        ),
+        // Where a projection or a page stands between the scan and the test.
+        (
+            "MATCH (n) WITH n AS m, count(*) AS c WHERE m:External OR c = 1 \
+             RETURN '' + m.id AS o",
+            stored,
+            Some("m:External"),
+        ),
+        (
+            "MATCH (n) WITH n LIMIT 9 WHERE n:External RETURN '' + n.id AS o",
+            &[],
+            Some("n:External"),
+        ),
+        // In the body of a subquery, over its own node.
+        (
+            "MATCH (a:Native) WHERE EXISTS { MATCH (n) WHERE n.id = a.id AND NOT n:External } \
+             RETURN '' + a.id AS o",
+            stored,
+            Some("n:External"),
+        ),
+        // A conjunct that names the labels is read as the pattern would be, and
+        // then the rest tests the plugin's nodes too.
+        (
+            "MATCH (n) WHERE (n:External OR n:Native) AND NOT n:External \
+             RETURN '' + n.id AS o",
+            stored,
+            None,
+        ),
+        (
+            "MATCH (n) WHERE n:External AND n.id = 1 RETURN n.foo AS o",
+            &["alpha"],
+            None,
+        ),
+        // The label is in the pattern, or the node is the end of a step.
+        (
+            "MATCH (n:External|Native) WHERE n:External AND n.id = 1 OR n.id = 3 \
+             RETURN labels(n)[0] + n.id AS o",
+            &["External1", "Native3"],
+            None,
+        ),
+        (
+            "MATCH (:Native)-[:VirtualRel]->(n) WHERE n:External OR n.id = 9 \
+             RETURN n.foo AS o",
+            &["alpha"],
+            None,
+        ),
+        // A stored label, and one that nothing has.
+        (
+            "MATCH (n) WHERE n:Native AND n.id = 1 OR n:Nothing RETURN '' + n.id AS o",
+            &["1"],
+            None,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    // The second run takes the plan of the first.
+    for run in ["first", "second"] {
+        for (query, want, test) in cases {
+            let read = db.session().query(query).await?;
+            let mut got = read
+                .rows()
+                .iter()
+                .map(|row| row.get::<String>("o"))
+                .collect::<Result<Vec<_>, _>>()?;
+            got.sort();
+            let warnings: Vec<String> = read.warnings().iter().map(ToString::to_string).collect();
+            let named = match test {
+                Some(test) => {
+                    warnings.len() == 1
+                        && warnings[0].contains(&format!("`{test}` holds for no row"))
+                        && warnings[0].contains(&format!("`({test})`"))
+                }
+                None => warnings.is_empty(),
+            };
+            if got != *want || !named {
+                wrong.push(format!("{run} run of {query}\n  {got:?}\n  {warnings:?}"));
+            }
+        }
+    }
+    anyhow::ensure!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A pattern that names no label reads the stored nodes.
+#[tokio::test]
+async fn a_node_without_a_label_is_a_stored_one() -> anyhow::Result<()> {
+    answers(&[(
+        "MATCH (n) RETURN labels(n)[0] + n.id AS o",
+        &["Native1", "Native2", "Native3"],
+    )])
+    .await
+}
+
+/// A plugin's node cannot be written, also where a stored one could be.
+#[tokio::test]
+async fn a_write_to_any_of_several_labels_refuses_a_plugins_node() -> anyhow::Result<()> {
+    let (db, _catalog) = mixed_graph(false).await?;
+    let tx = db.session().tx().await?;
+    let written = tx.execute("MATCH (n:External|Native) SET n.id = 7").await;
+    let refused = match written {
+        Ok(_) => anyhow::bail!("a plugin's node was written"),
+        Err(e) => e.to_string(),
+    };
+    anyhow::ensure!(refused.contains("External"), "{refused}");
+    Ok(())
+}

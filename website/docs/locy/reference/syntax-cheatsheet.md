@@ -18,7 +18,12 @@ YIELD KEY a, KEY b, value AS alias, prob_expr AS PROB
 // OR, for graph mutation rules (edge props are inline maps, no SET):
 DERIVE (src)-[:TYPE {prop: expr}]->(dst)
 DERIVE (src)-[:TYPE]->(NEW n:Label)   // creates one node per matched row
+DERIVE MERGE a, b                     // a MERGED_WITH edge from a to b; both nodes stay
 ```
+
+A name that is a reserved word (`RULE`, `ALONG`, `PREV`, `FOLD`, `BEST`, `DERIVE`, `ASSUME`,
+`ABDUCE`, `QUERY`, `MODEL`) goes in backticks. Comments are `//` and `/* */`; statements have no
+separator.
 
 A `NEW` node's properties (`NEW n:Label {k: v}`) are evaluated against the
 matched row and stored with it, alongside an internal `_skolem_id`. One `NEW`
@@ -27,9 +32,26 @@ node is created per matched row.
 A `DERIVE` clause takes no `FOLD`, `REQUIRE`, `BEST BY` or `PRIORITY` that differs
 between clauses: put them in a `YIELD` rule and derive from it with `IS`.
 
-The second `WHERE` (after `FOLD`) filters on aggregated values — equivalent to SQL's `HAVING`. It can reference FOLD output columns and KEY columns.
+The second `WHERE` (after `FOLD`) filters on aggregated values — equivalent to SQL's `HAVING`. It can reference FOLD output columns and KEY columns, a property of a node KEY included (`WHERE total > a.budget`).
 
 `REQUIRE` takes the same kind of condition but belongs to the rule's *definition*: in a recursive rule it is applied to every iteration, so it constrains what the rule derives, where the post-FOLD `WHERE` only filters the converged answer. It must be one-way — a lower bound over a non-decreasing fold (`MSUM`, `MAX`/`MMAX`, `COUNT`/`MCOUNT`, `MNOR`) or an upper bound over a non-increasing one (`MIN`/`MMIN`, `MPROD`) — or the compiler rejects it. The direction comes from the aggregate registry, so a plugin aggregate that declares one can carry a `REQUIRE` too.
+
+### Conditions of a WHERE
+
+<!-- doc-check: skip reason="a list of forms, not a rule" -->
+```locy
+x IS r                    x IS NOT r                NOT x IS r
+x IS r TO y               x IS NOT r TO y           NOT x IS r TO y
+(x, y, v) IS r            (x, y) IS NOT r           NOT (x, y) IS r
+(x, y) IS r TO z          (x, y) IS NOT r TO z      NOT (x, y) IS r TO z
+ns.generator(a, 3) -> (i, j)        // a plugin's generator: one row per tuple
+a.score > $min                      // any Cypher expression
+a.tenant = $session.tenant          // a session value
+```
+
+Separate conditions with `,` or `AND`. `OR` cannot join `IS` references: write two clauses.
+See [Rule References](../language-guide.md#rule-references) and
+[Generators](../language-guide.md#generators).
 
 ### FOLD Aggregators
 
@@ -105,8 +127,9 @@ ABDUCE [NOT] name [WHERE ...]
 
 <!-- doc-check: skip reason="grammar notation, not a model declaration" -->
 ```locy
+[@independent]                      // the inputs are independent; no shared-input warnings
 CREATE MODEL name AS
-  INPUT (binding [: Label])
+  INPUT (binding [: Label]) (, (binding [: Label]))*
   [FEATURES feature_expr (, feature_expr)*]
   [FEATURES (subject, column) FROM source_rule]
   OUTPUT (PROB | SCORE) result_name

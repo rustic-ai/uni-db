@@ -843,6 +843,22 @@ pub fn create_index_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(IndexUdf::new())
 }
 
+/// The property `key` of an entity that is a map holding its properties apart.
+///
+/// A key a schemaless entity's row does not name is one of its `_all_props`, or
+/// of a serialised one's `properties`. `None` for any other value, and for a
+/// map that names the key itself.
+fn contained_property(value: &Value, key: &str) -> Option<Value> {
+    let Value::Map(map) = value else {
+        return None;
+    };
+    if map.contains_key(key) {
+        return None;
+    }
+    let props = uni_common::value::entity_property_container(map)?;
+    Some(props.get(key).cloned().unwrap_or(Value::Null))
+}
+
 #[derive(Debug)]
 struct IndexUdf {
     signature: Signature,
@@ -883,13 +899,10 @@ impl ScalarUDFImpl for IndexUdf {
 
             let container = &val_args[0];
             let index = &val_args[1];
-            // A key a schemaless entity's row does not name is one of its
-            // `_all_props`, or of a serialised one's `properties`.
-            if let (Value::Map(map), Some(key)) = (container, index.as_str())
-                && !map.contains_key(key)
-                && let Some(props) = uni_common::value::entity_property_container(map)
+            if let Some(key) = index.as_str()
+                && let Some(value) = contained_property(container, key)
             {
-                return Ok(props.get(key).cloned().unwrap_or(Value::Null));
+                return Ok(value);
             }
             let part = crate::row_eval::node::index(&Cow::Borrowed(container), index)
                 .map_err(to_datafusion_err)?;
@@ -1952,6 +1965,9 @@ impl ScalarUDFImpl for TemporalPropertyUdf {
                 }
             };
 
+            if let Some(value) = contained_property(&val_args[0], &component) {
+                return Ok(value);
+            }
             if crate::datetime::is_duration_accessor(&component) {
                 let part =
                     crate::row_eval::node::property(&Cow::Borrowed(&val_args[0]), &component)

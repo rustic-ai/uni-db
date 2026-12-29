@@ -40,8 +40,8 @@ Result from a Locy ABDUCE command.
 
 | Signature | Description |
 |---|---|
-| `command_type() -> str` *(property)* | — |
-| `modifications() -> list[dict[str, Any]]` *(property)* | — |
+| `command_type: str` *(property)* | — |
+| `modifications: list[dict[str, Any]]` *(property)* | — |
 | `__getitem__(key: str) -> Any` | — |
 
 ---
@@ -132,10 +132,10 @@ Result from a Locy ASSUME command.
 
 | Signature | Description |
 |---|---|
-| `command_type() -> str` *(property)* | — |
-| `results() -> list[QueryCommandResult | AssumeCommandResult | ExplainCommandResult | AbduceCommandResult | DeriveCommandResult | CypherCommandResult]` *(property)* | — |
-| `derived() -> dict[str, list[dict[str, Any]]]` *(property)* | — |
-| `rows() -> list[dict[str, Any]]` *(property)* | — |
+| `command_type: str` *(property)* | — |
+| `results: list[QueryCommandResult | AssumeCommandResult | ExplainCommandResult | AbduceCommandResult | DeriveCommandResult | CypherCommandResult]` *(property)* | — |
+| `derived: dict[str, list[dict[str, Any]]]` *(property)* | — |
+| `rows: list[dict[str, Any]]` *(property)* | — |
 | `__getitem__(key: str) -> Any` | — |
 
 ---
@@ -159,7 +159,7 @@ Async bulk writer for high-throughput data ingestion.
 
 | Signature | Description |
 |---|---|
-| `load_id() -> str` *(property)* | The load's id; still readable after ``commit`` or ``abort``. |
+| `load_id: str` *(property)* | The load's id; still readable after ``commit`` or ``abort``. |
 | `async insert_vertices(label: str, vertices: list[dict[str, Any]]) -> list[int]` | Stage ``vertices`` of ``label``; returns their vertex ids. |
 | `async insert_edges(edge_type: str, edges: list[tuple[int, int, dict[str, Any]]]) -> None` | — |
 | `stats() -> BulkStats` | — |
@@ -207,7 +207,7 @@ Async builder for defining an edge type.
 
 ## `AsyncForkBuilder`
 
-Async builder returned by `AsyncSession.fork(name)`. Drive via `await .build()`.
+Async builder returned by `AsyncSession.fork(name)`.
 
 | Signature | Description |
 |---|---|
@@ -219,7 +219,7 @@ Async builder returned by `AsyncSession.fork(name)`. Drive via `await .build()`.
 
 ## `AsyncForkSchemaBuilder`
 
-Async builder returned by `AsyncSession.fork_schema()`. Drive via `await .apply()`.
+Async builder returned by `AsyncSession.fork_schema()`.
 
 | Signature | Description |
 |---|---|
@@ -251,7 +251,7 @@ Async builder for defining a vertex label.
 | `property(name: str, data_type: str | DataType, *, description: str | None=None) -> AsyncLabelBuilder` | — |
 | `property_nullable(name: str, data_type: str | DataType, *, description: str | None=None) -> AsyncLabelBuilder` | — |
 | `vector(name: str, dimensions: int) -> AsyncLabelBuilder` | — |
-| `index(property: str, index_type: str | dict[str, Any]) -> AsyncLabelBuilder` | Add an index. ``index_type`` is a name (``"btree"``, ``"vector"``, |
+| `index(property: str, index_type: str | dict[str, Any]) -> AsyncLabelBuilder` | Add an index. |
 | `unique(properties: str | builtins.list[str]) -> AsyncLabelBuilder` | Declare a UNIQUE constraint over one property or a list of properties. |
 | `done() -> AsyncSchemaBuilder` | — |
 | `async apply() -> None` | — |
@@ -264,7 +264,7 @@ Async streaming cursor for large result sets.
 
 | Signature | Description |
 |---|---|
-| `columns() -> list[str]` *(property)* | — |
+| `columns: list[str]` *(property)* | — |
 | `async fetch_one() -> Row | None` | — |
 | `async fetch_many(n: int) -> list[Row]` | — |
 | `async fetch_all() -> list[Row]` | — |
@@ -318,13 +318,13 @@ An async query session with scoped variables.
 | `async prepare(cypher: str) -> PreparedQuery` | — |
 | `async prepare_locy(program: str) -> PreparedLocy` | — |
 | `async tx(timeout: float | None=None) -> AsyncTransaction` | — |
-| `async scratch() -> AsyncTransaction` | Begin a scratch transaction: like ``tx()``, but ``commit()`` is |
+| `async scratch() -> AsyncTransaction` | Begin a scratch transaction: like ``tx()``, but ``commit()`` is refused, so its writes are always discarded. |
 | `tx_with() -> AsyncTransactionBuilder` | — |
 | `fork(name: str) -> AsyncForkBuilder` | — |
 | `fork_schema() -> AsyncForkSchemaBuilder` | — |
 | `async is_forked() -> bool` | — |
 | `async flush() -> None` | — |
-| `async bulk_load_applied(load_id: str) -> bool` | Whether the bulk load ``load_id``, run through this session, reached its |
+| `async bulk_load_applied(load_id: str) -> bool` | Whether the bulk load ``load_id``, run through this session, reached its commit point. |
 | `async pin_to_version(snapshot_id: str) -> None` | — |
 | `async pin_to_timestamp(epoch_secs: float) -> None` | — |
 | `async refresh() -> None` | — |
@@ -335,7 +335,7 @@ An async query session with scoped variables.
 | `async clear_hooks() -> None` | — |
 | `async watch() -> AsyncCommitStream` | — |
 | `async watch_with() -> WatchBuilder` | — |
-| `async cancel() -> None` | Cancel the statements in flight, without waiting for them; they |
+| `async cancel() -> None` | Cancel the statements in flight, without waiting for them; they raise ``UniCancelledError`` where they are awaited. |
 | `async cancellation_token() -> CancellationToken` | — |
 | `async id() -> str` | — |
 | `async capabilities() -> SessionCapabilities` | — |
@@ -482,7 +482,7 @@ Async builder for a StreamingAppender within a transaction.
 | Signature | Description |
 |---|---|
 | `batch_size(size: int) -> AsyncTxAppenderBuilder` | — |
-| `defer_vector_indexes(defer: bool) -> AsyncTxAppenderBuilder` | ``True``: the label's vector indexes are rebuilt by the background |
+| `defer_vector_indexes(defer: bool) -> AsyncTxAppenderBuilder` | ``True``: the label's vector indexes are rebuilt by the background index worker after ``finish``; unset or ``False``: before ``finish`` returns. |
 | `defer_scalar_indexes(defer: bool) -> AsyncTxAppenderBuilder` | As ``defer_vector_indexes``, for every non-vector index. |
 | `max_buffer_size_bytes(size: int) -> AsyncTxAppenderBuilder` | — |
 | `skip_before_triggers(skip: bool) -> AsyncTxAppenderBuilder` | — |
@@ -496,13 +496,13 @@ Async builder for configuring bulk data loading within a transaction.
 
 | Signature | Description |
 |---|---|
-| `defer_vector_indexes(defer: bool) -> AsyncTxBulkWriterBuilder` | ``True``: the loaded labels' vector, multi-vector and sparse-vector |
-| `defer_scalar_indexes(defer: bool) -> AsyncTxBulkWriterBuilder` | As ``defer_vector_indexes``, for every non-vector index (scalar, |
+| `defer_vector_indexes(defer: bool) -> AsyncTxBulkWriterBuilder` | ``True``: the loaded labels' vector, multi-vector and sparse-vector indexes are marked stale at commit and rebuilt by the background index worker. |
+| `defer_scalar_indexes(defer: bool) -> AsyncTxBulkWriterBuilder` | As ``defer_vector_indexes``, for every non-vector index (scalar, full-text, JSON full-text, inverted). |
 | `batch_size(size: int) -> AsyncTxBulkWriterBuilder` | — |
-| `async_indexes(async_: bool) -> AsyncTxBulkWriterBuilder` | Rebuild indexes in the background after commit: the default for |
+| `async_indexes(async_: bool) -> AsyncTxBulkWriterBuilder` | Rebuild indexes in the background after commit: the default for each index kind whose own ``defer_*_indexes`` flag is unset. |
 | `validate_constraints(validate: bool) -> AsyncTxBulkWriterBuilder` | — |
 | `max_buffer_size_bytes(size: int) -> AsyncTxBulkWriterBuilder` | — |
-| `on_progress(callback: Callable[[BulkProgress], None]) -> AsyncTxBulkWriterBuilder` | Call ``callback`` as the load progresses, from inside the insert or |
+| `on_progress(callback: Callable[[BulkProgress], None]) -> AsyncTxBulkWriterBuilder` | Call ``callback`` as the load progresses, from inside the insert or commit. |
 | `skip_before_triggers(skip: bool) -> AsyncTxBulkWriterBuilder` | — |
 | `async build() -> AsyncBulkWriter` | — |
 
@@ -575,8 +575,8 @@ The main asynchronous Uni database interface.
 | `session() -> AsyncSession` | — |
 | `session_template() -> AsyncSessionTemplateBuilder` | — |
 | `async load_rhai_plugin(script: str, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
-| `async load_wasm_component(wasm_bytes: bytes, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
-| `async load_wasm_extism(wasm_bytes: bytes, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
+| `async load_wasm_component(wasm_bytes: bytes, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | Not in the published wheels: build from source with `--features wasm-plugins`. |
+| `async load_wasm_extism(wasm_bytes: bytes, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | Not in the published wheels: build from source with `--features extism-plugins`. |
 | `async plugins() -> list[tuple[str, int, str]]` | Installed plugins in install order, as ``(plugin_id, generation, state)``. |
 | `async remove_plugin(plugin_id: str) -> None` | Unload the installed plugin ``plugin_id``. |
 | `schema() -> AsyncSchemaBuilder` | — |
@@ -593,7 +593,7 @@ The main asynchronous Uni database interface.
 | `xervo() -> AsyncXervo` | — |
 | `compaction() -> AsyncCompaction` | — |
 | `indexes() -> AsyncIndexes` | — |
-| `uri() -> str` *(property)* | — |
+| `uri: str` *(property)* | — |
 | `async flush() -> None` | — |
 | `async create_snapshot(name: str) -> str` | — |
 | `async list_snapshots() -> list[SnapshotInfo]` | — |
@@ -683,18 +683,19 @@ Bitemporal interval `[lo, hi)` (ms since epoch) with granularity/certainty.
 
 | Signature | Description |
 |---|---|
+| `Btic(literal: str)` *(constructor)* | — |
 | `from_raw(lo: int, hi: int, meta: int) -> Btic` *(static)* | — |
-| `lo() -> int` *(property)* | — |
-| `hi() -> int` *(property)* | — |
-| `meta() -> int` *(property)* | — |
-| `lo_granularity() -> str` *(property)* | — |
-| `hi_granularity() -> str` *(property)* | — |
-| `lo_certainty() -> str` *(property)* | — |
-| `hi_certainty() -> str` *(property)* | — |
-| `duration_ms() -> int | None` *(property)* | — |
-| `is_instant() -> bool` *(property)* | — |
-| `is_unbounded() -> bool` *(property)* | — |
-| `is_finite() -> bool` *(property)* | — |
+| `lo: int` *(property)* | — |
+| `hi: int` *(property)* | — |
+| `meta: int` *(property)* | — |
+| `lo_granularity: str` *(property)* | — |
+| `hi_granularity: str` *(property)* | — |
+| `lo_certainty: str` *(property)* | — |
+| `hi_certainty: str` *(property)* | — |
+| `duration_ms: int | None` *(property)* | — |
+| `is_instant: bool` *(property)* | — |
+| `is_unbounded: bool` *(property)* | — |
+| `is_finite: bool` *(property)* | — |
 | `contains_point(point_ms: int) -> bool` | — |
 | `overlaps(other: Btic) -> bool` | — |
 | `contains(other: Btic) -> bool` | — |
@@ -751,7 +752,7 @@ High-performance bulk data loader.
 
 | Signature | Description |
 |---|---|
-| `load_id() -> str` *(property)* | The load's id; still readable after ``commit`` or ``abort``. |
+| `load_id: str` *(property)* | The load's id; still readable after ``commit`` or ``abort``. |
 | `insert_vertices(label: str, vertices: list[dict[str, Any]]) -> list[int]` | Stage ``vertices`` of ``label``; returns their vertex ids. |
 | `insert_edges(edge_type: str, edges: list[tuple[int, int, dict[str, Any]]]) -> None` | — |
 | `stats() -> BulkStats` | — |
@@ -770,24 +771,25 @@ A duration with months, or one too long for a ``timedelta``.
 
 | Signature | Description |
 |---|---|
-| `of(cls, value: str | timedelta | CalendarDuration) -> Self` | — |
-| `fromisoformat(cls, duration_string: str, /) -> Self` | — |
+| `CalendarDuration(*, years: int=0, months: int=0, weeks: int=0, days: int=0, hours: int=0, minutes: int=0, seconds: int=0, nanoseconds: int=0)` *(constructor)* | — |
+| `of(value: str | timedelta | CalendarDuration) -> Self` *(class method)* | — |
+| `fromisoformat(duration_string: str, /) -> Self` *(class method)* | — |
 | `isoformat() -> str` | — |
-| `months() -> int` *(property)* | — |
-| `days() -> int` *(property)* | — |
-| `seconds() -> int` *(property)* | — |
-| `nanoseconds() -> int` *(property)* | — |
-| `parts() -> DurationParts` *(property)* | — |
+| `months: int` *(property)* | — |
+| `days: int` *(property)* | — |
+| `seconds: int` *(property)* | — |
+| `nanoseconds: int` *(property)* | — |
+| `parts: DurationParts` *(property)* | — |
 
 ---
 
 ## `Calibrator`
 
-Probability calibration function (e.g. Platt scaling) for Locy scores.
+Probability calibration function (e.g.
 
 | Signature | Description |
 |---|---|
-| `method() -> str` *(property)* | — |
+| `method: str` *(property)* | — |
 | `apply(raw: float) -> float` | — |
 | `apply_batch(raws: list[float]) -> list[float]` | — |
 
@@ -911,9 +913,9 @@ A compiled Locy program ready for evaluation.
 
 | Signature | Description |
 |---|---|
-| `num_strata() -> int` *(property)* | — |
-| `num_rules() -> int` *(property)* | — |
-| `rule_names() -> list[str]` *(property)* | — |
+| `num_strata: int` *(property)* | — |
+| `num_rules: int` *(property)* | — |
+| `rule_names: list[str]` *(property)* | — |
 
 ---
 
@@ -965,8 +967,8 @@ Result from a Locy CYPHER command.
 
 | Signature | Description |
 |---|---|
-| `command_type() -> str` *(property)* | — |
-| `rows() -> list[dict[str, Any]]` *(property)* | — |
+| `command_type: str` *(property)* | — |
+| `rows: list[dict[str, Any]]` *(property)* | — |
 | `__getitem__(key: str) -> Any` | — |
 
 ---
@@ -1041,13 +1043,14 @@ A ``datetime.datetime`` with nanoseconds.
 
 | Signature | Description |
 |---|---|
-| `of(cls, value: str | datetime) -> Self` | — |
-| `fromisoformat(cls, date_string: str, /) -> Self` | — |
-| `nanosecond() -> int` *(property)* | — |
+| `DateTime(year: int, month: int, day: int, hour: int=0, minute: int=0, second: int=0, microsecond: int=0, tzinfo: tzinfo | None=None, *, nanosecond: int=0, fold: int=0)` *(constructor)* | — |
+| `of(value: str | datetime) -> Self` *(class method)* | — |
+| `fromisoformat(date_string: str, /) -> Self` *(class method)* | — |
+| `nanosecond: int` *(property)* | — |
 | `replace(*args: Any, nanosecond: int | None=None, **changes: Any) -> Self` | — |
 | `time() -> Time` | — |
 | `timetz() -> Time` | — |
-| `combine(cls, date: _Date, time: _Time, tzinfo: tzinfo | Literal[True] | None=True) -> Self` | — |
+| `combine(date: _Date, time: _Time, tzinfo: tzinfo | Literal[True] | None=True) -> Self` *(class method)* | — |
 
 ---
 
@@ -1057,7 +1060,7 @@ Result from a Locy DERIVE command.
 
 | Signature | Description |
 |---|---|
-| `command_type() -> str` *(property)* | — |
+| `command_type: str` *(property)* | — |
 | `__getitem__(key: str) -> Any` | — |
 
 **Attributes**
@@ -1074,12 +1077,12 @@ Opaque wrapper around a Locy-derived fact set.
 
 | Signature | Description |
 |---|---|
-| `evaluated_at_version() -> int` *(property)* | — |
-| `vertex_count() -> int` *(property)* | — |
-| `edge_count() -> int` *(property)* | — |
-| `fact_count() -> int` *(property)* | — |
-| `vertices() -> dict[str, list[dict[str, Any]]]` *(property)* | — |
-| `edges() -> list[dict[str, Any]]` *(property)* | — |
+| `evaluated_at_version: int` *(property)* | — |
+| `vertex_count: int` *(property)* | — |
+| `edge_count: int` *(property)* | — |
+| `fact_count: int` *(property)* | — |
+| `vertices: dict[str, list[dict[str, Any]]]` *(property)* | — |
+| `edges: list[dict[str, Any]]` *(property)* | — |
 | `is_empty() -> bool` | — |
 
 ---
@@ -1121,11 +1124,12 @@ A ``timedelta`` that keeps nanoseconds, and its days apart from its hours.
 
 | Signature | Description |
 |---|---|
-| `of(cls, value: str | timedelta) -> Self` | — |
-| `fromisoformat(cls, duration_string: str, /) -> Self` | — |
+| `Duration(days: float=0, seconds: float=0, microseconds: float=0, milliseconds: float=0, minutes: float=0, hours: float=0, weeks: float=0, *, nanoseconds: float=0)` *(constructor)* | — |
+| `of(value: str | timedelta) -> Self` *(class method)* | — |
+| `fromisoformat(duration_string: str, /) -> Self` *(class method)* | — |
 | `isoformat() -> str` | — |
-| `parts() -> DurationParts` *(property)* | — |
-| `nanoseconds() -> int` *(property)* | — |
+| `parts: DurationParts` *(property)* | — |
+| `nanoseconds: int` *(property)* | — |
 
 ---
 
@@ -1150,12 +1154,12 @@ A graph edge (relationship) returned from a Cypher query.
 
 | Signature | Description |
 |---|---|
-| `id() -> Eid` *(property)* | — |
-| `element_id() -> Eid` *(property)* | — |
-| `type() -> str` *(property)* | — |
-| `start_id() -> Vid` *(property)* | — |
-| `end_id() -> Vid` *(property)* | — |
-| `properties() -> dict[str, Any]` *(property)* | — |
+| `id: Eid` *(property)* | — |
+| `element_id: Eid` *(property)* | — |
+| `type: str` *(property)* | — |
+| `start_id: Vid` *(property)* | — |
+| `end_id: Vid` *(property)* | — |
+| `properties: dict[str, Any]` *(property)* | — |
 | `get(key: str, default: Any=None) -> Any` | — |
 | `keys() -> list[str]` | — |
 | `values() -> list[Any]` | — |
@@ -1240,6 +1244,7 @@ Edge identifier (64-bit sequential ID).
 
 | Signature | Description |
 |---|---|
+| `Eid(id: int)` *(constructor)* | — |
 | `as_int() -> int` | — |
 
 ---
@@ -1271,8 +1276,8 @@ Result from a Locy EXPLAIN command.
 
 | Signature | Description |
 |---|---|
-| `command_type() -> str` *(property)* | — |
-| `tree() -> Any` *(property)* | — |
+| `command_type: str` *(property)* | — |
+| `tree: Any` *(property)* | — |
 | `__getitem__(key: str) -> Any` | — |
 
 ---
@@ -1354,7 +1359,7 @@ One fact from ``Xervo.extract_facts``: the rows of ``uni.nlp.extract``.
 
 ## `ForkBuilder`
 
-Sync builder returned by `Session.fork(name)`. Drive via `.build()`.
+Sync builder returned by `Session.fork(name)`.
 
 | Signature | Description |
 |---|---|
@@ -1366,7 +1371,7 @@ Sync builder returned by `Session.fork(name)`. Drive via `.build()`.
 
 ## `ForkCheck`
 
-What `check_forks` found for one fork. ``state`` is the worst of its tables.
+What `check_forks` found for one fork.
 
 **Attributes**
 
@@ -1429,7 +1434,7 @@ Registry record for a single fork.
 
 ## `ForkSchemaBuilder`
 
-Sync builder returned by `Session.fork_schema()`. Drive via `.apply()`.
+Sync builder returned by `Session.fork_schema()`.
 
 | Signature | Description |
 |---|---|
@@ -1483,7 +1488,7 @@ Result of a Xervo generation call.
 
 ## `HookContext`
 
-Context passed to session hooks before/after query execution.
+What a session's query hooks are told of a statement.
 
 **Attributes**
 
@@ -1492,6 +1497,8 @@ Context passed to session hooks before/after query execution.
 | `session_id` | `str` |
 | `query_text` | `str` |
 | `query_type` | `str` |
+| `params` | `dict[str, Any]` |
+| `outcome` | `str | None` |
 
 ---
 
@@ -1567,7 +1574,7 @@ Builder for defining a vertex label.
 | `property(name: str, data_type: str | DataType, *, description: str | None=None) -> LabelBuilder` | — |
 | `property_nullable(name: str, data_type: str | DataType, *, description: str | None=None) -> LabelBuilder` | — |
 | `vector(name: str, dimensions: int) -> LabelBuilder` | — |
-| `index(property: str, index_type: str | dict[str, Any]) -> LabelBuilder` | Add an index. ``index_type`` is a name (``"btree"``, ``"vector"``, |
+| `index(property: str, index_type: str | dict[str, Any]) -> LabelBuilder` | Add an index. |
 | `unique(properties: str | builtins.list[str]) -> LabelBuilder` | Declare a UNIQUE constraint over one property or a list of properties. |
 | `done() -> SchemaBuilder` | — |
 | `apply() -> None` | — |
@@ -1597,26 +1604,28 @@ Configuration for Locy program evaluation.
 
 | Signature | Description |
 |---|---|
-| `max_iterations() -> int` *(property)* | — |
-| `timeout_secs() -> float` *(property)* | — |
-| `max_explain_depth() -> int` *(property)* | — |
-| `max_slg_depth() -> int` *(property)* | — |
-| `max_abduce_candidates() -> int` *(property)* | — |
-| `max_abduce_results() -> int` *(property)* | — |
-| `max_derived_bytes() -> int` *(property)* | — |
-| `deterministic_best_by() -> bool` *(property)* | — |
-| `strict_probability_domain() -> bool` *(property)* | — |
-| `probability_epsilon() -> float` *(property)* | — |
-| `exact_probability() -> bool` *(property)* | — |
-| `max_bdd_variables() -> int` *(property)* | — |
-| `top_k_proofs() -> int` *(property)* | — |
-| `goal_directed() -> Literal['auto', 'off', 'on', 'shadow']` *(property)* | — |
-| `returned_rules() -> Literal['all', 'none'] | list[str]` *(property)* | — |
+| `LocyConfig(max_iterations: int | None=None, timeout_secs: float | None=None, allow_partial: bool | None=None, max_explain_depth: int | None=None, max_slg_depth: int | None=None, max_abduce_candidates: int | None=None, max_abduce_results: int | None=None, max_derived_bytes: int | None=None, deterministic_best_by: bool | None=None, strict_probability_domain: bool | None=None, probability_epsilon: float | None=None, exact_probability: bool | None=None, max_bdd_variables: int | None=None, top_k_proofs: int | None=None, goal_directed: str | None=None, semiring: str | dict[str, int] | None=None, neural_predicates_preview: bool | None=None, classifier_cache_max: int | None=None, returned_rules: str | list[str] | None=None)` *(constructor)* | — |
+| `max_iterations: int` *(property)* | — |
+| `timeout_secs: float | None` *(property)* | — |
+| `allow_partial: bool` *(property)* | — |
+| `max_explain_depth: int` *(property)* | — |
+| `max_slg_depth: int` *(property)* | — |
+| `max_abduce_candidates: int` *(property)* | — |
+| `max_abduce_results: int` *(property)* | — |
+| `max_derived_bytes: int` *(property)* | — |
+| `deterministic_best_by: bool` *(property)* | — |
+| `strict_probability_domain: bool` *(property)* | — |
+| `probability_epsilon: float` *(property)* | — |
+| `exact_probability: bool` *(property)* | — |
+| `max_bdd_variables: int` *(property)* | — |
+| `top_k_proofs: int` *(property)* | — |
+| `goal_directed: Literal['auto', 'off', 'on', 'shadow']` *(property)* | — |
+| `returned_rules: Literal['all', 'none'] | list[str]` *(property)* | — |
 | `classifier_aliases() -> list[str]` | — |
 | `register_classifier(alias: str, callable: Callable[..., Any], calibrator: Calibrator | None=None) -> None` | — |
-| `semiring() -> str | dict[str, int]` *(property)* | — |
-| `neural_predicates_preview() -> bool` *(property)* | — |
-| `classifier_cache_max() -> int` *(property)* | — |
+| `semiring: str | dict[str, int]` *(property)* | — |
+| `neural_predicates_preview: bool` *(property)* | — |
+| `classifier_cache_max: int` *(property)* | — |
 
 ---
 
@@ -1660,16 +1669,16 @@ Result of a Locy program evaluation.
 
 | Signature | Description |
 |---|---|
-| `derived() -> dict[str, list[dict[str, Any]]]` *(property)* | Every rule's facts, as they stood before the program's first command. |
+| `derived: dict[str, list[dict[str, Any]]]` *(property)* | Every rule's facts, as they stood before the program's first command. |
 | `async derived_async() -> dict[str, list[dict[str, Any]]]` | ``derived``, without blocking the event loop. |
 | `has_warning(code: str) -> bool` | Whether a runtime warning with this snake_case ``code`` was emitted. |
 | `warnings_list() -> Any` | — |
 | `derived_facts(rule: str) -> list[dict[str, Any]] | None` | — |
 | `rows() -> list[dict[str, Any]] | None` | — |
 | `columns() -> list[str] | None` | — |
-| `iterations() -> int` *(property)* | — |
-| `timed_out() -> bool` *(property)* | — |
-| `incomplete() -> dict[str, Any] | None` *(property)* | — |
+| `iterations: int` *(property)* | — |
+| `timed_out: bool` *(property)* | — |
+| `incomplete: dict[str, Any] | None` *(property)* | — |
 
 **Attributes**
 
@@ -1716,6 +1725,7 @@ A message in a conversation (role + text content).
 
 | Signature | Description |
 |---|---|
+| `Message(role: str, content: str)` *(constructor)* | — |
 | `user(text: str) -> Message` *(static)* | — |
 | `assistant(text: str) -> Message` *(static)* | — |
 | `system(text: str) -> Message` *(static)* | — |
@@ -1749,10 +1759,10 @@ A graph node returned from a Cypher query.
 
 | Signature | Description |
 |---|---|
-| `id() -> Vid` *(property)* | — |
-| `element_id() -> Vid` *(property)* | — |
-| `labels() -> list[str]` *(property)* | — |
-| `properties() -> dict[str, Any]` *(property)* | — |
+| `id: Vid` *(property)* | — |
+| `element_id: Vid` *(property)* | — |
+| `labels: list[str]` *(property)* | — |
+| `properties: dict[str, Any]` *(property)* | — |
 | `get(key: str, default: Any=None) -> Any` | — |
 | `keys() -> list[str]` | — |
 | `values() -> list[Any]` | — |
@@ -1781,10 +1791,10 @@ A graph path (alternating sequence of nodes and edges).
 
 | Signature | Description |
 |---|---|
-| `nodes() -> list[Node]` *(property)* | — |
-| `edges() -> list[Edge]` *(property)* | — |
-| `start() -> Node | None` *(property)* | — |
-| `end() -> Node | None` *(property)* | — |
+| `nodes: list[Node]` *(property)* | — |
+| `edges: list[Edge]` *(property)* | — |
+| `start: Node | None` *(property)* | — |
+| `end: Node | None` *(property)* | — |
 | `is_empty() -> bool` | — |
 | `__getitem__(idx: int) -> Node | Edge` | — |
 
@@ -1859,6 +1869,10 @@ Typed output from ``session.query_with(cypher).profile()``.
 
 Options for `Uni.promote_from_fork_with_options`.
 
+| Signature | Description |
+|---|---|
+| `PromoteOptions(upsert: bool=False, delete_promotion: bool=False, on_conflict: ConflictPolicy=...)` *(constructor)* | — |
+
 **Attributes**
 
 | Name | Type |
@@ -1874,8 +1888,8 @@ Selector for which rows `Uni.promote_from_fork` copies up.
 
 | Signature | Description |
 |---|---|
-| `label(cls, label: str, where_clause: str | None=None) -> PromotePattern` | — |
-| `edge_type(cls, edge_type: str, where_clause: str | None=None) -> PromotePattern` | — |
+| `label(label: str, where_clause: str | None=None) -> PromotePattern` *(class method)* | — |
+| `edge_type(edge_type: str, where_clause: str | None=None) -> PromotePattern` *(class method)* | — |
 
 **Attributes**
 
@@ -1944,8 +1958,8 @@ Result from a Locy QUERY command.
 
 | Signature | Description |
 |---|---|
-| `command_type() -> str` *(property)* | — |
-| `rows() -> list[dict[str, Any]]` *(property)* | — |
+| `command_type: str` *(property)* | — |
+| `rows: list[dict[str, Any]]` *(property)* | — |
 | `__getitem__(key: str) -> Any` | — |
 
 ---
@@ -1956,7 +1970,7 @@ Streaming cursor for large result sets.
 
 | Signature | Description |
 |---|---|
-| `columns() -> list[str]` *(property)* | — |
+| `columns: list[str]` *(property)* | — |
 | `fetch_one() -> Row | None` | — |
 | `fetch_many(n: int) -> list[Row]` | — |
 | `fetch_all() -> list[Row]` | — |
@@ -2010,7 +2024,7 @@ Rich query result with rows, metrics, warnings, and column names.
 
 | Signature | Description |
 |---|---|
-| `rows() -> list[Row]` *(property)* | — |
+| `rows: list[Row]` *(property)* | — |
 | `__getitem__(idx: int) -> Row` | — |
 | `__getitem__(idx: slice) -> list[Row]` | — |
 
@@ -2055,7 +2069,7 @@ A query result row with named columns.
 
 | Signature | Description |
 |---|---|
-| `columns() -> list[str]` *(property)* | — |
+| `columns: list[str]` *(property)* | — |
 | `get(column: str, default: Any=None) -> Any` | — |
 | `to_dict() -> dict[str, Any]` | — |
 | `__getitem__(key: str | int) -> Any` | — |
@@ -2110,11 +2124,11 @@ A read-only snapshot of the database schema.
 
 | Signature | Description |
 |---|---|
-| `version() -> int` *(property)* | — |
-| `label_names() -> list[str]` *(property)* | — |
-| `edge_type_names() -> list[str]` *(property)* | — |
-| `label_count() -> int` *(property)* | — |
-| `edge_type_count() -> int` *(property)* | — |
+| `version: int` *(property)* | — |
+| `label_names: list[str]` *(property)* | — |
+| `edge_type_names: list[str]` *(property)* | — |
+| `label_count: int` *(property)* | — |
+| `edge_type_count: int` *(property)* | — |
 | `label_info(name: str) -> LabelInfo | None` | — |
 
 ---
@@ -2150,13 +2164,13 @@ A query session with scoped variables.
 | `prepare(cypher: str) -> PreparedQuery` | — |
 | `prepare_locy(program: str) -> PreparedLocy` | — |
 | `tx() -> Transaction` | — |
-| `scratch() -> Transaction` | Begin a scratch transaction: like ``tx()``, but ``commit()`` is |
+| `scratch() -> Transaction` | Begin a scratch transaction: like ``tx()``, but ``commit()`` is refused, so its writes are always discarded. |
 | `tx_with() -> TransactionBuilder` | — |
 | `fork(name: str) -> ForkBuilder` | — |
 | `fork_schema() -> ForkSchemaBuilder` | — |
 | `is_forked() -> bool` | — |
 | `flush() -> None` | — |
-| `bulk_load_applied(load_id: str) -> bool` | Whether the bulk load ``load_id``, run through this session, reached its |
+| `bulk_load_applied(load_id: str) -> bool` | Whether the bulk load ``load_id``, run through this session, reached its commit point. |
 | `pin_to_version(snapshot_id: str) -> None` | — |
 | `pin_to_timestamp(epoch_secs: float) -> None` | — |
 | `refresh() -> None` | — |
@@ -2312,9 +2326,10 @@ Learned-sparse vector (term-id -> weight) for SPLADE/BGE-M3 retrieval.
 
 | Signature | Description |
 |---|---|
+| `SparseVector(indices: list[int], values: list[float])` *(constructor)* | — |
 | `from_dict(mapping: dict[int, float]) -> SparseVector` *(static)* | — |
-| `indices() -> list[int]` *(property)* | — |
-| `values() -> list[float]` *(property)* | — |
+| `indices: list[int]` *(property)* | — |
+| `values: list[float]` *(property)* | — |
 | `to_dict() -> dict[int, float]` | — |
 
 ---
@@ -2341,9 +2356,10 @@ A ``datetime.time`` with nanoseconds.
 
 | Signature | Description |
 |---|---|
-| `of(cls, value: str | time) -> Self` | — |
-| `fromisoformat(cls, time_string: str, /) -> Self` | — |
-| `nanosecond() -> int` *(property)* | — |
+| `Time(hour: int=0, minute: int=0, second: int=0, microsecond: int=0, tzinfo: tzinfo | None=None, *, nanosecond: int=0, fold: int=0)` *(constructor)* | — |
+| `of(value: str | time) -> Self` *(class method)* | — |
+| `fromisoformat(time_string: str, /) -> Self` *(class method)* | — |
+| `nanosecond: int` *(property)* | — |
 | `replace(*args: Any, nanosecond: int | None=None, **changes: Any) -> Self` | — |
 
 ---
@@ -2414,7 +2430,7 @@ Builder for configuring a StreamingAppender within a transaction.
 | Signature | Description |
 |---|---|
 | `batch_size(size: int) -> TxAppenderBuilder` | — |
-| `defer_vector_indexes(defer: bool) -> TxAppenderBuilder` | ``True``: the label's vector indexes are rebuilt by the background |
+| `defer_vector_indexes(defer: bool) -> TxAppenderBuilder` | ``True``: the label's vector indexes are rebuilt by the background index worker after ``finish``; unset or ``False``: before ``finish`` returns. |
 | `defer_scalar_indexes(defer: bool) -> TxAppenderBuilder` | As ``defer_vector_indexes``, for every non-vector index. |
 | `max_buffer_size_bytes(size: int) -> TxAppenderBuilder` | — |
 | `skip_before_triggers(skip: bool) -> TxAppenderBuilder` | — |
@@ -2428,13 +2444,13 @@ Builder for configuring bulk data loading within a transaction.
 
 | Signature | Description |
 |---|---|
-| `defer_vector_indexes(defer: bool) -> TxBulkWriterBuilder` | ``True``: the loaded labels' vector, multi-vector and sparse-vector |
-| `defer_scalar_indexes(defer: bool) -> TxBulkWriterBuilder` | As ``defer_vector_indexes``, for every non-vector index (scalar, |
+| `defer_vector_indexes(defer: bool) -> TxBulkWriterBuilder` | ``True``: the loaded labels' vector, multi-vector and sparse-vector indexes are marked stale at commit and rebuilt by the background index worker. |
+| `defer_scalar_indexes(defer: bool) -> TxBulkWriterBuilder` | As ``defer_vector_indexes``, for every non-vector index (scalar, full-text, JSON full-text, inverted). |
 | `batch_size(size: int) -> TxBulkWriterBuilder` | — |
-| `async_indexes(async_: bool) -> TxBulkWriterBuilder` | Rebuild indexes in the background after commit: the default for |
+| `async_indexes(async_: bool) -> TxBulkWriterBuilder` | Rebuild indexes in the background after commit: the default for each index kind whose own ``defer_*_indexes`` flag is unset. |
 | `validate_constraints(validate: bool) -> TxBulkWriterBuilder` | — |
 | `max_buffer_size_bytes(size: int) -> TxBulkWriterBuilder` | — |
-| `on_progress(callback: Callable[[BulkProgress], None]) -> TxBulkWriterBuilder` | Call ``callback`` as the load progresses, from inside the insert or |
+| `on_progress(callback: Callable[[BulkProgress], None]) -> TxBulkWriterBuilder` | Call ``callback`` as the load progresses, from inside the insert or commit. |
 | `skip_before_triggers(skip: bool) -> TxBulkWriterBuilder` | — |
 | `build() -> BulkWriter` | — |
 
@@ -2520,7 +2536,7 @@ The main synchronous Uni database interface.
 | `xervo() -> Xervo` | — |
 | `compaction() -> Compaction` | — |
 | `indexes() -> Indexes` | — |
-| `uri() -> str` *(property)* | — |
+| `uri: str` *(property)* | — |
 | `flush() -> None` | — |
 | `create_snapshot(name: str) -> str` | — |
 | `list_snapshots() -> list[SnapshotInfo]` | — |
@@ -2543,8 +2559,8 @@ The main synchronous Uni database interface.
 | `write_lease() -> WriteLease | None` | — |
 | `shutdown() -> None` | — |
 | `load_rhai_plugin(script: str, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
-| `load_wasm_component(wasm_bytes: bytes, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
-| `load_wasm_extism(wasm_bytes: bytes, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | — |
+| `load_wasm_component(wasm_bytes: bytes, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | Not in the published wheels: build from source with `--features wasm-plugins`. |
+| `load_wasm_extism(wasm_bytes: bytes, grants: list[str] | None=None, limits: dict[str, Any] | None=None) -> dict[str, Any]` | Not in the published wheels: build from source with `--features extism-plugins`. |
 | `__enter__() -> Uni` | — |
 | `__exit__(exc_type: type[BaseException] | None=None, exc_val: BaseException | None=None, exc_tb: Any=None) -> bool` | — |
 | `recovery_trigger_skips() -> list[dict[str, Any]]` | Triggers that did not fire for the commits this open recovered from the WAL. |
@@ -2956,6 +2972,7 @@ Universal content-addressed identifier (SHA3-256, multibase-encoded).
 
 | Signature | Description |
 |---|---|
+| `UniId(multibase: str)` *(constructor)* | — |
 | `to_multibase() -> str` | — |
 | `as_bytes() -> bytes` | — |
 
@@ -2999,11 +3016,11 @@ Label not found in schema.
 
 ## `UniLockTimeoutError` — extends `UniError`
 
-Timed out waiting for a FOR UPDATE row lock. Retriable.
+Timed out waiting for a FOR UPDATE row lock.
 
 ---
 
-## `UniLocyCompileError` — extends `UniError`
+## `UniLocyCompileError` — extends `UniQueryError`
 
 Locy program compilation error.
 
@@ -3029,7 +3046,7 @@ Locy evaluation stopped early (timeout or iteration/depth limit).
 
 ---
 
-## `UniLocyRuntimeError` — extends `UniError`
+## `UniLocyRuntimeError` — extends `UniQueryError`
 
 Locy program runtime error.
 
@@ -3043,7 +3060,7 @@ A query or Locy program was refused for exceeding a memory budget.
 
 ## `UniModelCalibrationNotRegisteredError` — extends `UniQueryError`
 
-A Locy model declares ``CALIBRATION <method>`` (not ``none``) but the
+A Locy model declares ``CALIBRATION <method>`` (not ``none``) but the classifier registered under its name carries no calibrator of that method (or none is registered).
 
 **Attributes**
 
@@ -3137,7 +3154,7 @@ A call into a guest plugin went over a limit and was stopped.
 
 ## `UniPropertyChangeBlockedError` — extends `UniError`
 
-`ALTER ... RENAME PROPERTY` or `DROP PROPERTY` refused.
+`ALTER ...
 
 **Attributes**
 
@@ -3388,7 +3405,7 @@ A tagged Uni value — opt-in wrapper for explicit type discrimination.
 | `vector(v: builtins.list[builtins.float]) -> Value` *(static)* | — |
 | `binary_vector(v: builtins.bytes) -> Value` *(static)* | — |
 | `btic(literal: str) -> Value` *(static)* | — |
-| `type_name() -> str` *(property)* | — |
+| `type_name: str` *(property)* | — |
 | `is_null() -> builtins.bool` | — |
 | `is_bool() -> builtins.bool` | — |
 | `is_int() -> builtins.bool` | — |
@@ -3441,6 +3458,7 @@ Vertex identifier (64-bit sequential ID).
 
 | Signature | Description |
 |---|---|
+| `Vid(id: int)` *(constructor)* | — |
 | `as_int() -> int` | — |
 
 ---
@@ -3466,12 +3484,13 @@ A date whose year no ``datetime.date`` has: before 1 or after 9999.
 
 | Signature | Description |
 |---|---|
-| `of(cls, value: str | date | WideDate) -> Self` | — |
-| `fromisoformat(cls, date_string: str, /) -> Self` | — |
-| `fromordinal(cls, ordinal: int, /) -> Self` | — |
-| `year() -> int` *(property)* | — |
-| `month() -> int` *(property)* | — |
-| `day() -> int` *(property)* | — |
+| `WideDate(year: int, month: int, day: int)` *(constructor)* | — |
+| `of(value: str | date | WideDate) -> Self` *(class method)* | — |
+| `fromisoformat(date_string: str, /) -> Self` *(class method)* | — |
+| `fromordinal(ordinal: int, /) -> Self` *(class method)* | — |
+| `year: int` *(property)* | — |
+| `month: int` *(property)* | — |
+| `day: int` *(property)* | — |
 | `toordinal() -> int` | — |
 | `isoformat() -> str` | — |
 
@@ -3515,7 +3534,8 @@ The offset of a named zone, where this Python has no rules for it.
 
 | Signature | Description |
 |---|---|
-| `key() -> str` *(property)* | — |
+| `ZoneOffset(key: str, offset: timedelta)` *(constructor)* | — |
+| `key: str` *(property)* | — |
 | `utcoffset(dt: datetime | None, /) -> timedelta` | — |
 | `dst(dt: datetime | None, /) -> None` | — |
 | `tzname(dt: datetime | None, /) -> str` | — |

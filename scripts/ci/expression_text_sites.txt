@@ -6,7 +6,7 @@
 # The owner is `shown`, and the reason says where. Different expressions can
 # have one such text, so nothing is compared, looked up or named by it.
 
-crates/uni-locy/src/compiler/typecheck.rs | to_string_repr | 2 | shown | errors about rules whose clauses differ
+crates/uni-locy/src/compiler/typecheck.rs | to_string_repr | 6 | shown | errors about rules whose clauses differ
 crates/uni-query/src/query/df_graph/locy_program.rs | to_string_repr | 1 | shown | the argument of a FOLD, which no caller reads
 crates/uni-query/src/query/df_graph/unwind.rs | to_string_repr | 1 | shown | the operator's line in EXPLAIN
 crates/uni-query/src/query/df_planner.rs | to_string_repr | 1 | shown | an error about a declared column type

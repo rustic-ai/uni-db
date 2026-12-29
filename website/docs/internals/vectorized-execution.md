@@ -1,40 +1,10 @@
 # Vectorized Execution Engine
 
-!!! note "Design Model"
-    This document describes the **design model** behind Uni's query execution. The principles — batch processing, late materialization, SIMD kernels, and morsel-driven parallelism — are accurate. There are no selection vectors: a filter copies the selected rows into a new batch. The actual implementation delegates to **Apache DataFusion's ExecutionPlan** infrastructure, so the concrete Rust struct and enum names shown here (e.g., `VectorizedBatch`, `ScanOperator`) are **conceptual illustrations**, not literal code.
+Uni executes a query in batches of rows, not row by row. The engine is Apache DataFusion: a plan is a tree of `ExecutionPlan`s that pass streams of Arrow `RecordBatch`es to each other. Uni adds operators where DataFusion has none: graph scans, traversals, vector and text search, and the Locy fixpoint (`crates/uni-query/src/query/df_graph/`).
 
-Uni's query engine uses **vectorized execution** inspired by systems like DuckDB, Velox, and KuzuDB. Instead of the traditional tuple-at-a-time (Volcano) model, the engine processes data in batches (vectors), achieving significant performance gains through reduced interpretation overhead and improved CPU cache utilization.
+## Why Batches?
 
-## Why Vectorized Execution?
-
-Traditional row-at-a-time execution has severe performance limitations:
-
-```
-Traditional Volcano Model:
-┌──────────────────────────────────────────────────────────────────────────────┐
-│   for each row:                                                              │
-│     • Virtual function call to get next tuple                                │
-│     • Interpret each operator                                                │
-│     • Branch mispredictions per tuple                                        │
-│     • Poor cache locality                                                    │
-│     • ~100 cycles overhead per tuple                                         │
-└──────────────────────────────────────────────────────────────────────────────┘
-
-Vectorized Model:
-┌──────────────────────────────────────────────────────────────────────────────┐
-│   for each batch (default 8192 rows):                                        │
-│     • Single virtual function call                                           │
-│     • Amortized interpretation                                               │
-│     • Predictable branches                                                   │
-│     • Cache-friendly columnar access                                         │
-│     • ~5-10 cycles overhead per tuple                                        │
-└──────────────────────────────────────────────────────────────────────────────┘
-```
-
-**Performance Gains:**
-- **10-100x** reduction in interpretation overhead
-- **2-4x** improvement from SIMD utilization
-- **2-3x** improvement from cache locality
+A row-at-a-time engine calls every operator once per row. Over a batch, an operator is called once for some thousands of rows, its loop runs over a contiguous column of one type, and the compiler can use SIMD instructions for it.
 
 ---
 
@@ -88,120 +58,30 @@ flowchart LR
     Scan --> Filter --> Traverse --> Project --> Results
 ```
 
-### Scan Operator
+### Scan
 
-Reads data from Lance datasets in batches:
+`GraphScanExec` reads the vertices of a label. It asks Lance for the columns the query reads and passes on the predicates Lance can evaluate, then merges the rows that are not flushed yet from L0: the newest version of a vertex wins, and a deleted one is left out.
+
+### Filter
+
+DataFusion's `FilterExec` evaluates the predicate over the batch and copies the selected rows. Comparisons of native columns run in Arrow's compute kernels. A comparison of a property that is not declared, or of values of different types, goes through Uni's own functions (`_cypher_equal`, `_cypher_lt`, ...), which follow openCypher.
+
+### Traverse
+
+`GraphTraverseExec` expands a batch of source vertices. It takes a lease on the adjacency of the edge types, looks up the neighbors of each source, and records which input row each output row came from:
 
 ```rust
-pub struct ScanOperator {
-    /// Lance dataset reader
-    dataset: Arc<Dataset>,
-
-    /// Columns to read
-    projection: Vec<String>,
-
-    /// Pushed-down predicates
-    filter: Option<Expr>,
-
-    /// Batch configuration
-    batch_size: usize,
-}
-
-impl ScanOperator {
-    async fn next_batch(&mut self) -> Option<VectorizedBatch> {
-        // Lance handles predicate pushdown natively
-        let batch = self.dataset
-            .scan()
-            .filter(self.filter.clone())
-            .project(&self.projection)
-            .batch_size(self.batch_size)
-            .next_batch()
-            .await?;
-
-        Some(VectorizedBatch::new(batch))
+// The idea, not the literal code
+for (row, vid) in sources.iter().enumerate() {
+    for (neighbor, eid) in adjacency.get_neighbors(vid, edge_type, direction, &lease) {
+        targets.push(neighbor);
+        edges.push(eid);
+        input_rows.push(row);
     }
 }
 ```
 
-**Optimizations:**
-- **Predicate Pushdown**: Filters pushed to Lance skip entire row groups
-- **Column Pruning**: Only requested columns loaded from disk
-- **Batch Prefetching**: Next batch loaded while current processes
-
-### Filter Operator
-
-Evaluates predicates using SIMD-accelerated Arrow compute kernels:
-
-```rust
-pub struct FilterOperator {
-    /// Child operator
-    child: Box<dyn PhysicalOperator>,
-
-    /// Predicate expression
-    predicate: PhysicalExpr,
-}
-
-impl FilterOperator {
-    fn filter_batch(&self, batch: VectorizedBatch) -> VectorizedBatch {
-        // Evaluate predicate to boolean array
-        let mask = self.predicate.evaluate(&batch.data);
-
-        // Copy the selected rows into a new batch
-        VectorizedBatch::new(filter_record_batch(&batch.data, &mask))
-    }
-}
-```
-
-**SIMD Acceleration:**
-
-| Operation | Implementation | Speedup |
-|-----------|----------------|---------|
-| `=`, `<>` | `arrow::compute::eq/neq` | 8-16x |
-| `<`, `>`, `<=`, `>=` | `arrow::compute::lt/gt/...` | 8-16x |
-| `AND`, `OR` | `arrow::compute::and/or` | 16-32x |
-| `IS NULL` | `arrow::compute::is_null` | 16-32x |
-
-### Traverse Operator
-
-The heart of graph query execution—batch adjacency lookups:
-
-```rust
-pub struct TraverseOperator {
-    /// Child operator (source vertices)
-    child: Box<dyn PhysicalOperator>,
-
-    /// Edge type to traverse
-    edge_type: EdgeTypeId,
-
-    /// Direction (outgoing, incoming, both)
-    direction: Direction,
-
-    /// CSR adjacency (AdjacencyManager)
-    adjacency: Arc<AdjacencyManager>,
-}
-
-impl TraverseOperator {
-    fn traverse_batch(&self, batch: VectorizedBatch) -> VectorizedBatch {
-        // Extract source VIDs
-        let src_vids = batch.column::<VidArray>("_vid");
-
-        // Look up neighbors for every source vertex, remembering which
-        // input row produced each output row
-        let mut dst_vids = Vec::new();
-        let mut src_indices = Vec::new();
-        for (idx, vid) in src_vids.iter().enumerate() {
-            // `self.leases`: the CSR leases taken when the edge type was warmed
-            for (dst, _eid) in self.adjacency.get_neighbors(vid, self.edge_type, self.direction, &self.leases) {
-                dst_vids.push(dst);
-                src_indices.push(idx as u32);
-            }
-        }
-
-        // Build expanded batch: each (src, dst) pair becomes a row
-        self.build_expanded_batch(batch, dst_vids, src_indices)
-    }
-}
-```
+The input columns are then copied by `input_rows`, and the properties of the targets and relationships are loaded for the rows found. A column that no later operator reads is dropped before rows are multiplied.
 
 **Expansion Semantics:**
 
@@ -218,84 +98,9 @@ Input Batch:               After Traverse:
                            └─────┴─────────┴─────┴─────────┘
 ```
 
-### Project Operator
+### Project and Aggregate
 
-Computes output expressions:
-
-```rust
-pub struct ProjectOperator {
-    /// Child operator
-    child: Box<dyn PhysicalOperator>,
-
-    /// Output expressions
-    projections: Vec<(PhysicalExpr, String)>,
-}
-
-impl ProjectOperator {
-    fn project_batch(&self, batch: VectorizedBatch) -> VectorizedBatch {
-        let columns: Vec<ArrayRef> = self.projections
-            .iter()
-            .map(|(expr, _)| expr.evaluate(&batch.data))
-            .collect();
-
-        let schema = Schema::new(
-            self.projections.iter()
-                .map(|(_, name)| Field::new(name, ...))
-                .collect()
-        );
-
-        VectorizedBatch::new(RecordBatch::try_new(schema, columns))
-    }
-}
-```
-
-### Aggregate Operator
-
-Hash-based aggregation with vectorized execution:
-
-```rust
-pub struct HashAggregateOperator {
-    /// Group-by expressions
-    group_by: Vec<PhysicalExpr>,
-
-    /// Aggregate functions
-    aggregates: Vec<AggregateExpr>,
-
-    /// Hash table for grouping
-    hash_table: HashMap<GroupKey, AccumulatorState>,
-}
-
-impl HashAggregateOperator {
-    fn aggregate_batch(&mut self, batch: VectorizedBatch) {
-        // Compute group keys for all rows
-        let keys = self.compute_group_keys(&batch);
-
-        // Vectorized hash computation
-        let hashes = self.hash_keys(&keys);
-
-        // Update accumulators in batch
-        for (row_idx, hash) in hashes.iter().enumerate() {
-            let state = self.hash_table
-                .entry(keys[row_idx].clone())
-                .or_insert_with(|| self.init_accumulators());
-
-            self.update_accumulators(state, &batch, row_idx);
-        }
-    }
-}
-```
-
-**Supported Aggregates:**
-
-| Function | Accumulator | Vectorized |
-|----------|-------------|------------|
-| `COUNT(*)` | Counter | Yes |
-| `COUNT(x)` | Non-null counter | Yes |
-| `SUM(x)` | Running sum | Yes |
-| `AVG(x)` | Sum + count | Yes |
-| `MIN(x)` | Running min | Yes |
-| `MAX(x)` | Running max | Yes |
-| `COLLECT(x)` | List builder | Yes |
+`ProjectionExec` and `AggregateExec` are DataFusion's. Aggregates whose rules differ in Cypher (`sum` that continues as a float when an integer overflows, `min` and `max` over mixed types, `collect`) are Uni's own aggregate functions.
 
 ---
 
@@ -400,248 +205,35 @@ let _lease = adjacency
 
 ---
 
-## Morsel-Driven Parallelism
+## Parallelism
 
-Uni uses morsel-driven parallelism for multi-core utilization.
+The plan of one statement is one stream of batches: Uni's planner adds no step that splits a stream between threads. `UniConfig::parallelism` is given to DataFusion as its number of target partitions, and does not split a scan. What runs in parallel is
 
-### Parallel Execution Model
+- statements of different sessions and transactions,
+- the reading and decoding of columns in Lance,
+- the loops of the graph algorithms that divide their work.
 
-```mermaid
-flowchart TB
-    Source["Source Data"]
-    Split["Split Morsels"]
+An operator either passes batches on or reads all of its input first:
 
-    subgraph Queue["Morsel Queue"]
-        M1["M1"]
-        M2["M2"]
-        M3["M3"]
-        M4["M4"]
-        M5["M5"]
-        M6["M6"]
-        M7["M7"]
-        M8["M8"]
-    end
+| Operator | Streams? |
+|----------|----------|
+| Scan, filter, projection, traversal | Yes, batch by batch |
+| Limit | Yes; it stops its input when it has enough rows |
+| Sort, aggregate, distinct | No: they read their whole input first |
 
-    subgraph Workers["Worker Threads"]
-        W1["W1"]
-        W2["W2"]
-        W3["W3"]
-        W4["W4"]
-    end
-
-    Merge["Merge Results"]
-
-    Source --> Split --> Queue
-    M1 & M5 --> W1
-    M2 & M6 --> W2
-    M3 & M7 --> W3
-    M4 & M8 --> W4
-    Workers --> Merge
-```
-
-### Pipeline Breakers
-
-Some operators require all input before producing output:
-
-| Operator | Type | Reason |
-|----------|------|--------|
-| Scan, Filter, Project | Pipeline | Streaming, no buffering |
-| Traverse | Pipeline | Per-batch expansion |
-| Sort | Breaker | Needs all data for global sort |
-| Aggregate | Breaker | Needs all groups |
-| Limit | Pipeline | Early termination |
-
-### Exchange Operators
-
-For parallel pipelines, exchange operators redistribute data:
-
-```rust
-pub enum Exchange {
-    /// Round-robin distribution
-    RoundRobin { parallelism: usize },
-
-    /// Hash-based partitioning (for joins/aggregates)
-    Hash { key_columns: Vec<usize>, parallelism: usize },
-
-    /// Merge multiple streams
-    Merge { input_streams: usize },
-}
-```
-
----
-
-## Late Materialization
-
-A key optimization to reduce I/O for wide tables.
-
-### Materialization Strategy
-
-```
-Query: MATCH (p:Paper) WHERE p.year > 2020 RETURN p.title, p.abstract
-
-Traditional (Early Materialization):
-┌─────────────────────────────────────────────────────────────────────────────┐
-│ Scan ALL columns → Filter → Project                                         │
-│ I/O: title + abstract + year + embedding + ... (all columns)               │
-└─────────────────────────────────────────────────────────────────────────────┘
-
-Late Materialization:
-┌─────────────────────────────────────────────────────────────────────────────┐
-│ 1. Scan(_vid, year) → Filter(year > 2020) → [1000 → 50 rows]              │
-│ 2. Materialize(title, abstract) for 50 surviving VIDs                      │
-│ 3. Project                                                                  │
-│ I/O: year (1000 rows) + title,abstract (50 rows) = 95% reduction          │
-└─────────────────────────────────────────────────────────────────────────────┘
-```
-
-### Implementation
-
-```rust
-pub struct LateMaterializeOperator {
-    /// Child produces VIDs and filter columns
-    child: Box<dyn PhysicalOperator>,
-
-    /// Columns to materialize late
-    late_columns: Vec<String>,
-
-    /// Property manager for lookups
-    prop_manager: Arc<PropertyManager>,
-}
-
-impl LateMaterializeOperator {
-    async fn materialize(&self, batch: VectorizedBatch) -> VectorizedBatch {
-        // Get surviving VIDs
-        let vids = batch.selected_vids();
-
-        // Batch-load properties for these VIDs only
-        let properties = self.prop_manager
-            .batch_load(&vids, &self.late_columns)
-            .await;
-
-        // Join properties back to batch
-        batch.append_columns(properties)
-    }
-}
-```
-
-### When to Use
-
-| Scenario | Materialization | Rationale |
-|----------|-----------------|-----------|
-| High selectivity filter | Late | Few rows survive |
-| Low selectivity filter | Early | Most rows survive, avoid second scan |
-| LIMIT without ORDER BY | Late | Only materialize LIMIT rows |
-| Aggregation only | Avoid | Don't load unused columns |
+A sort under a `LIMIT` keeps only the rows the limit can return.
 
 ---
 
 ## Expression Evaluation
 
-### Physical Expression Types
-
-```rust
-pub enum PhysicalExpr {
-    /// Column reference
-    Column { index: usize, name: String },
-
-    /// Literal value
-    Literal { value: ScalarValue },
-
-    /// Binary operation
-    BinaryExpr { left: Box<Self>, op: BinaryOp, right: Box<Self> },
-
-    /// Function call
-    Function { name: String, args: Vec<Self> },
-
-    /// CASE expression
-    Case { when_then: Vec<(Self, Self)>, else_expr: Option<Box<Self>> },
-}
-
-impl PhysicalExpr {
-    pub fn evaluate(&self, batch: &RecordBatch) -> ArrayRef {
-        match self {
-            PhysicalExpr::Column { index, .. } => {
-                batch.column(*index).clone()
-            }
-            PhysicalExpr::BinaryExpr { left, op, right } => {
-                let l = left.evaluate(batch);
-                let r = right.evaluate(batch);
-                apply_binary_op(&l, op, &r)  // SIMD kernels
-            }
-            // ...
-        }
-    }
-}
-```
-
-### Vectorized Kernels
-
-```rust
-fn apply_binary_op(left: &ArrayRef, op: &BinaryOp, right: &ArrayRef) -> ArrayRef {
-    match op {
-        BinaryOp::Eq => arrow::compute::eq(left, right),
-        BinaryOp::Lt => arrow::compute::lt(left, right),
-        BinaryOp::Add => arrow::compute::add(left, right),
-        BinaryOp::And => arrow::compute::and(
-            left.as_boolean(),
-            right.as_boolean()
-        ),
-        // ... SIMD-accelerated for all operations
-    }
-}
-```
+An expression becomes a DataFusion `PhysicalExpr` that takes a `RecordBatch` and returns a column. `CypherPhysicalExprCompiler` builds it: arithmetic and comparisons of native types use DataFusion's expressions, Cypher functions are user-defined functions with a loop over the batch, and list expressions, subqueries and pattern expressions are expressions of their own. No optimizer pass of DataFusion runs.
 
 ---
 
 ## Memory Management
 
-### Batch Memory Lifecycle
-
-```rust
-pub struct MemoryPool {
-    /// Current allocated bytes
-    allocated: AtomicUsize,
-
-    /// Maximum allowed bytes
-    limit: usize,
-
-    /// Spill directory for overflow
-    spill_dir: PathBuf,
-}
-
-impl MemoryPool {
-    pub fn allocate(&self, size: usize) -> Result<MemoryReservation> {
-        let current = self.allocated.fetch_add(size, Ordering::SeqCst);
-
-        if current + size > self.limit {
-            self.allocated.fetch_sub(size, Ordering::SeqCst);
-            return Err(MemoryExhausted);
-        }
-
-        Ok(MemoryReservation { pool: self, size })
-    }
-}
-```
-
-### Spilling
-
-When memory is exhausted, operators spill to disk:
-
-```rust
-impl HashAggregateOperator {
-    fn handle_memory_pressure(&mut self) {
-        // Partition hash table
-        let partitions = self.hash_table.partition(16);
-
-        // Spill cold partitions to disk
-        for (idx, partition) in partitions.iter().enumerate() {
-            if !partition.is_hot() {
-                self.spill_to_disk(idx, partition);
-            }
-        }
-    }
-}
-```
+A query draws on a DataFusion memory pool of `UniConfig::max_query_memory` bytes (default 1 GB; 0 means no limit). An operator that has to hold rows reserves the bytes first. When the pool is empty, a sort or an aggregate writes to temporary files if it can; otherwise the query fails with an error that names the limit. PROFILE reports the peak of a query (`ProfileOutput::peak_memory_bytes`).
 
 ---
 
@@ -651,12 +243,7 @@ impl HashAggregateOperator {
 
 The engine's batch size is `UniConfig::execution_batch_size` (default `None`, DataFusion's 8192). `UniConfig::batch_size` is only the page size a query cursor returns.
 
-| Scenario | Recommended Size | Rationale |
-|----------|------------------|-----------|
-| Simple scans | 8192 | Maximize throughput |
-| Complex expressions | 2048 | Fit intermediate results in L2 |
-| High selectivity | 4096 | Balance filtering overhead |
-| Aggregations | 4096 | Good hash table locality |
+A smaller batch lowers the memory of plans that multiply rows; a larger one lowers the overhead per batch. Measure with your own queries before you change it.
 
 ### Parallelism Configuration
 

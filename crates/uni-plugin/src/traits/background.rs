@@ -3,8 +3,7 @@
 //! Scheduled / periodic / fire-and-forget execution analogous to APOC's
 //! `apoc.periodic.*` family. Jobs run on a host-owned scheduler; this
 //! trait describes the job interface, not the scheduler itself. The
-//! host-side scheduler (`uni/src/scheduler.rs`) is delivered as part of
-//! M11.
+//! host-side scheduler is `crates/uni-plugin-host/src/scheduler.rs`.
 
 // Rust guideline compliant
 
@@ -86,9 +85,13 @@ pub enum Schedule {
     Once(std::time::SystemTime),
     /// Repeat every `period` (uniform spacing).
     Periodic(Duration),
-    /// Cron-style schedule (`"0 */15 * * * *"`).
+    /// Cron-style schedule of six fields, seconds first
+    /// (`"0 */15 * * * *"`), and a year as an optional seventh.
     Cron(SmolStr),
-    /// Only via explicit `uni.plugin.runJob('id')`.
+    /// Run once, as soon as the scheduler takes the job, and not again.
+    ///
+    /// Schedule the job once more to run it once more
+    /// (`uni.periodic.schedule(job, 'manual', '')`).
     Manual,
 }
 
@@ -255,7 +258,7 @@ pub trait JobHost: Send + Sync + std::any::Any + std::fmt::Debug {
     /// Execute a write-mode Cypher statement against the host.
     ///
     /// The built-in `uni.system.ttl_sweep` job calls this with a
-    /// `MATCH (n) WHERE n.__ttl < timestamp() DETACH DELETE n` body.
+    /// statement that deletes the nodes whose `__ttl` has passed.
     /// The default impl returns an error so test hosts that don't
     /// wire write-mode Cypher can still load.
     ///

@@ -120,6 +120,8 @@ pub(crate) struct Reads {
     properties: HashMap<String, HashSet<String>>,
     /// An expression calls a function whose answer is not fixed.
     unrepeatable: bool,
+    /// The variable and the label of each `n:Label` test.
+    pub(super) label_tests: Vec<(String, String)>,
 }
 
 impl Reads {
@@ -256,6 +258,12 @@ impl Visitor for Reads {
                 return;
             }
             Expr::PatternComprehension { pattern, .. } => self.pattern(pattern),
+            Expr::LabelCheck { expr, labels } => {
+                if let Expr::Variable(name) = &**expr {
+                    let tests = labels.iter().map(|label| (name.clone(), label.clone()));
+                    self.label_tests.extend(tests);
+                }
+            }
             _ => {}
         }
         walk_expr(self, expr);
@@ -308,7 +316,7 @@ impl Reads {
 /// Exhaustive: a variant that reads a name without saying so here would have it
 /// dropped below it.
 #[deny(clippy::wildcard_enum_match_arm)]
-fn reads_of_node(plan: &LogicalPlan, reads: &mut Reads) {
+pub(super) fn reads_of_node(plan: &LogicalPlan, reads: &mut Reads) {
     match plan {
         LogicalPlan::Scan { filter, .. }
         | LogicalPlan::FusedIndexScan { filter, .. }

@@ -108,6 +108,12 @@ pub use uni_plugin_host::commit_result::{CommitResult, RulePromotionError};
 /// is acquired briefly per-mutation and once at commit for WAL + merge.
 /// Multiple transactions can coexist; isolation is provided by private L0 buffers.
 ///
+/// # Session parameters
+///
+/// A statement of the transaction reads the parameters of its session as
+/// `$session.<key>`, with the values set when the statement starts, not when
+/// the transaction began ([`Session::params`]).
+///
 /// # Drop Behavior
 ///
 /// If dropped without calling `commit()` or `rollback()`, the private L0 is
@@ -150,8 +156,8 @@ pub struct Transaction {
     cancellation_token: CancellationToken,
     /// Hooks inherited from the session.
     hooks: Vec<Arc<dyn crate::api::hooks::SessionHook>>, // Flattened from session's HashMap
-    /// The session's observer: this transaction's statements report to the
-    /// session's hooks and counters.
+    /// The session's observer: this transaction's statements read the session's
+    /// parameters, and report to its hooks and counters.
     pub(crate) observer: StatementObserver,
     /// The session's plugin context, captured at begin: its plugin registry
     /// (resolved first) and the instance registry, which every statement of
@@ -511,7 +517,7 @@ impl Transaction {
         token: Option<CancellationToken>,
         overrides: QueryOverrides,
     ) -> Result<QueryResult> {
-        let observation = self.start_statement(cypher, kind, &params).await?;
+        let (observation, params) = self.start_statement(cypher, kind, params).await?;
         let run = self.statement_run(cypher, kind, params, token, overrides);
         let result = self.with_plugin_scope(self.db.run_text(run)).await;
         observation.finish(result)
@@ -526,7 +532,7 @@ impl Transaction {
         token: Option<CancellationToken>,
         overrides: QueryOverrides,
     ) -> Result<(QueryResult, ProfileOutput)> {
-        let observation = self.start_statement(cypher, kind, &params).await?;
+        let (observation, params) = self.start_statement(cypher, kind, params).await?;
         let run = self.statement_run(cypher, kind, params, token, overrides);
         let result = self.with_plugin_scope(self.db.profile_text(run)).await;
         observation.finish(result)
@@ -536,23 +542,27 @@ impl Transaction {
     ///
     /// In this order: the transaction still takes statements, the policies
     /// allow it, the before hooks let it through, and the row locks its `FOR
-    /// UPDATE` asks for are held. The returned observation reports its end.
+    /// UPDATE` asks for are held. The returned observation reports its end; the
+    /// returned parameters are `params` with the session's, for the statement
+    /// to run with.
     ///
     /// # Errors
     ///
     /// The refusal of any of them; [`UniError::LockTimeout`] for a row lock
-    /// not acquired.
+    /// not acquired, and [`UniError::InvalidArgument`] for a `session` among
+    /// `params` that hides the session's.
     async fn start_statement(
         &self,
         cypher: &str,
         kind: QueryType,
-        params: &HashMap<String, Value>,
-    ) -> Result<Observation> {
+        params: HashMap<String, Value>,
+    ) -> Result<(Observation, HashMap<String, Value>)> {
         self.check_completed()?;
         self.authorize(cypher)?;
-        let observation = self.observer.start(cypher, kind, params)?;
-        match self.gate.lock_for_update(cypher, params).await {
-            Ok(()) => Ok(observation),
+        let params = self.observer.bind_params(params)?;
+        let observation = self.observer.start(cypher, kind, &params)?;
+        match self.gate.lock_for_update(cypher, &params).await {
+            Ok(()) => Ok((observation, params)),
             Err(e) => Err(observation.fail(e)),
         }
     }
@@ -1768,11 +1778,11 @@ impl Transaction {
                         match rebuilt {
                             Ok(r) if preserved_all(&r) => *session_reg = r,
                             _ => {
+                                let stack = tx_reg.stack();
                                 for (name, rule) in &tx_reg.rules {
-                                    session_reg
-                                        .rules
-                                        .entry(name.clone())
-                                        .or_insert_with(|| rule.clone());
+                                    session_reg.rules.entry(name.clone()).or_insert_with(|| {
+                                        uni_query::deep_stack::run(stack, || rule.clone())
+                                    });
                                 }
                                 for (module, rules) in &tx_reg.modules {
                                     session_reg
@@ -2398,16 +2408,16 @@ impl<'a> TxQueryBuilder<'a> {
     async fn cursor_inner(self) -> Result<QueryCursor> {
         let overrides = self.overrides();
         let kind = QueryType::Cypher;
-        let observation = self
+        let (observation, params) = self
             .tx
-            .start_statement(&self.cypher, kind, &self.params)
+            .start_statement(&self.cypher, kind, self.params)
             .await?;
         // The limits and the token travel with the stream, which outlives this
         // call; so does the plugin scope the cursor is built in.
         let run = self.tx.statement_run(
             &self.cypher,
             kind,
-            self.params,
+            params,
             self.cancellation_token,
             overrides,
         );

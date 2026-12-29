@@ -19,7 +19,10 @@ from ._core import (
     _SessionCore,
     _TransactionCore,
     _Work,
+    edge_changes,
+    new_edge,
     raise_first,
+    refuse_uid_lookup,
     run_after,
 )
 from ._identifiers import bind_properties, validate_identifier
@@ -282,13 +285,19 @@ class UniSession(_SessionCore):
         Args:
             model: The model type to retrieve.
             vid: Vertex ID to look up.
-            uid: Unique ID to look up.
+            uid: Refused: a node cannot be looked up by its content id.
             **kwargs: Property equality filters.
 
         Returns:
             The model instance or None if not found. Relationships declared
             ``eager=True`` are loaded on it (one level).
+
+        Raises:
+            QueryError: ``uid`` is given.
         """
+        if uid is not None:
+            refuse_uid_lookup(model)
+
         # Check identity map first
         if vid is not None:
             cached = self._identity_map.get((model.__label__, vid))
@@ -302,9 +311,6 @@ class UniSession(_SessionCore):
         if vid is not None:
             cypher = f"MATCH (n:{label}) WHERE id(n) = $vid RETURN {_NODE_RETURN}"
             params["vid"] = vid
-        elif uid is not None:
-            cypher = f"MATCH (n:{label}) WHERE n._uid = $uid RETURN {_NODE_RETURN}"
-            params["uid"] = uid
         elif kwargs:
             # Validate property names
             for k in kwargs:
@@ -313,7 +319,7 @@ class UniSession(_SessionCore):
             cypher = f"MATCH (n:{label}) WHERE {' AND '.join(conditions)} RETURN {_NODE_RETURN} LIMIT 1"
             params.update(kwargs)
         else:
-            raise ValueError("Must provide vid, uid, or property filters")
+            raise ValueError("Must provide vid or property filters")
 
         results = self._db_session.query(cypher, params)
         if not results:
@@ -505,22 +511,27 @@ class UniSession(_SessionCore):
         properties: dict[str, Any] | UniEdge | None,
         edge_models: dict[str, type[UniEdge]],
     ) -> tuple[list[tuple[str, str]], dict[str, Any]]:
-        """Validate edge property keys and bind their values.
+        """Validate the properties of a new edge and bind their values.
 
-        Every key must be a plain identifier; a dict's keys must also be
-        fields of the edge model registered for ``edge_type``, when one is.
+        Every key must be a plain identifier; a dict is taken as the edge model
+        registered for ``edge_type`` has it, when one is (see ``new_edge``).
         Values are bound under generated names (``$p0``, ...), apart from the
         statement's own ``$src`` / ``$dst``.
         """
-        model: type[UniEdge] | None = None
-        if isinstance(properties, UniEdge):
-            props = properties.to_properties()
-        else:
-            props = dict(properties) if properties else {}
-            model = edge_models.get(edge_type)
+        edge = new_edge(edge_type, properties, edge_models)
+        props = edge.to_properties() if isinstance(edge, UniEdge) else edge
         for key in props:
-            _validate_property(key, model)
+            _validate_property(key)
         return bind_properties(props)
+
+    @staticmethod
+    def _edge_change_params(
+        edge_type: str,
+        properties: dict[str, Any],
+        edge_models: dict[str, type[UniEdge]],
+    ) -> tuple[list[tuple[str, str]], dict[str, Any]]:
+        """As ``_edge_property_params``, for a change of stored edges."""
+        return bind_properties(edge_changes(edge_type, properties, edge_models))
 
     @staticmethod
     def _create_edge_cypher(
@@ -568,7 +579,16 @@ class UniSession(_SessionCore):
         target: UniNode,
         properties: dict[str, Any] | UniEdge | None = None,
     ) -> None:
-        """Create an edge between two nodes."""
+        """Create an edge between two nodes, in a transaction of its own.
+
+        A dict of ``properties`` is checked against the edge model registered
+        for ``edge_type``, when one is, and gets its defaults.
+
+        Raises:
+            CypherInjectionError: a key is no plain identifier, or no field of
+                the model.
+            pydantic.ValidationError: the model refuses the values.
+        """
         src_vid, dst_vid, src_label, dst_label = self._validate_edge_endpoints(
             source, target, edge_type
         )
@@ -608,11 +628,22 @@ class UniSession(_SessionCore):
         target: UniNode,
         properties: dict[str, Any],
     ) -> int:
-        """Update properties on edges between two nodes. Returns the number of updated edges."""
+        """Update properties on edges between two nodes. Returns the number of updated edges.
+
+        Each value is checked against its field of the edge model registered
+        for ``edge_type``, when one is. Properties not named keep their stored
+        values: no defaults are filled in, and validators of the whole model do
+        not run.
+
+        Raises:
+            CypherInjectionError: a key is no plain identifier, or no field of
+                the model.
+            pydantic.ValidationError: a field refuses its value.
+        """
         src_vid, dst_vid, src_label, dst_label = self._validate_edge_endpoints(
             source, target, edge_type
         )
-        pairs, prop_params = self._edge_property_params(
+        pairs, prop_params = self._edge_change_params(
             edge_type, properties, self._schema_gen._edge_models
         )
         cypher = self._update_edge_cypher(src_label, edge_type, dst_label, pairs)
@@ -783,7 +814,7 @@ class UniSession(_SessionCore):
         source: UniNode,
         edge_type: str,
         target: UniNode,
-        properties: UniEdge | None,
+        properties: dict[str, Any] | UniEdge,
         tx: uni_db.Transaction,
     ) -> None:
         """Create an edge within a transaction."""

@@ -98,3 +98,20 @@ async fn label_disjunction_on_traversal_target_refused_in_quantified_pattern() -
     assert!(err.to_string().contains("at most one label"), "{err}");
     Ok(())
 }
+
+/// The end of a shortest path had to have every label the pattern named.
+#[tokio::test]
+async fn label_disjunction_on_the_end_of_a_shortest_path_admits_each_label() -> Result<()> {
+    let db = open().await?;
+    for query in [
+        "MATCH p = shortestPath((n:Person)-[:R*]->(m:Robot|C)) RETURN m.id",
+        "MATCH p = allShortestPaths((n:Person)-[:R*]->(m:Robot|C)) RETURN m.id",
+    ] {
+        assert_eq!(
+            ids(&db, query).await?,
+            vec!["[Int(2)]".to_string(), "[Int(3)]".to_string()],
+            "{query}"
+        );
+    }
+    Ok(())
+}

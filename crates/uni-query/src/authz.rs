@@ -1124,11 +1124,16 @@ impl CallWalk<'_> {
     /// statement of the caller's when it runs, where one that does not parse
     /// fails.
     fn inner_query(&mut self, text: &Value) {
-        let Some(query) = text.as_str().and_then(|t| uni_cypher::parse(t).ok()) else {
+        let named = text.as_str().and_then(|text| {
+            deep_stack::run(deep_stack::bytes_for_statement(text), || {
+                let query = uni_cypher::parse(text).ok()?;
+                Some(self.judge.fields_of(&query))
+            })
+        });
+        let Some(named) = named else {
             self.shown.all_listed = false;
             return;
         };
-        let named = self.judge.fields_of(&query);
         self.shown.all_listed &= named.is_complete();
         let named = named.rest_judged_as_it_runs();
         // Its operations are its own, not the call's.

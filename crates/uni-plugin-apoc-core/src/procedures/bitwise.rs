@@ -10,19 +10,25 @@
 //! hardcoded match in `crates/uni-query/src/query/df_graph/procedure_call.rs`
 //! to `ProcedurePlugin` registrations. Each procedure yields one row with
 //! a single `result` column.
+//!
+//! The functions of the same names (`RETURN uni.bitwise.and(6, 3)`) are the
+//! implementation, so that a call means what the function means: a null
+//! argument gives null, and a shift by less than 0 or more than 63 is refused.
 
 use std::sync::OnceLock;
 
+use arrow_array::Array;
 use arrow_schema::{DataType, Field};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::ColumnarValue;
+use uni_common::Value;
 use uni_plugin::traits::procedure::{
     NamedArgType, ProcedureContext, ProcedureMode, ProcedurePlugin, ProcedureSignature,
 };
 use uni_plugin::traits::scalar::ArgType;
 use uni_plugin::{FnError, PluginError, PluginRegistrar, QName, SideEffects};
 
-use super::support::{self, ApocProc, FloatToInt, batch_err, int_result};
+use super::support::{self, ApocProc, FloatToInt, batch_err, nullable_int_result};
 
 /// Register `uni.bitwise.*` procedures into `r`.
 ///
@@ -42,7 +48,7 @@ fn unary_sig(docs: &str) -> ProcedureSignature {
             default: None,
             doc: "Integer input.".to_owned(),
         }],
-        yields: vec![Field::new("result", DataType::Int64, false)],
+        yields: vec![Field::new("result", DataType::Int64, true)],
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
@@ -69,7 +75,7 @@ fn binary_sig(docs: &str) -> ProcedureSignature {
                 doc: "Second integer.".to_owned(),
             },
         ],
-        yields: vec![Field::new("result", DataType::Int64, false)],
+        yields: vec![Field::new("result", DataType::Int64, true)],
         reads: uni_plugin::traits::procedure::GraphReads::Nothing,
         mode: ProcedureMode::Read,
         side_effects: SideEffects::ReadOnly,
@@ -90,6 +96,18 @@ enum BitwiseProc {
 }
 
 impl BitwiseProc {
+    /// The function that computes this variant.
+    fn function(self) -> &'static str {
+        match self {
+            Self::And => "uni.bitwise.and",
+            Self::Or => "uni.bitwise.or",
+            Self::Xor => "uni.bitwise.xor",
+            Self::Not => "uni.bitwise.not",
+            Self::ShiftLeft => "uni.bitwise.shiftLeft",
+            Self::ShiftRight => "uni.bitwise.shiftRight",
+        }
+    }
+
     /// Canonical docstring per variant. The previous `register_into`
     /// strings were more descriptive than the `OnceLock` fallbacks
     /// ("Bitwise AND." vs "Bitwise AND of two integers."); we keep the
@@ -150,17 +168,21 @@ impl ProcedurePlugin for BitwiseProc {
         _ctx: ProcedureContext<'_>,
         args: &[ColumnarValue],
     ) -> Result<SendableRecordBatchStream, FnError> {
-        let extract = |idx| support::extract_i64(args, idx, "bitwise", FloatToInt::Reject, true);
-        let result = match self {
-            Self::Not => !extract(0)?,
-            Self::And => extract(0)? & extract(1)?,
-            Self::Or => extract(0)? | extract(1)?,
-            Self::Xor => extract(0)? ^ extract(1)?,
-            Self::ShiftLeft => extract(0)?.wrapping_shl((extract(1)? & 63) as u32),
-            Self::ShiftRight => extract(0)?.wrapping_shr((extract(1)? & 63) as u32),
-        };
+        let given = (0..args.len())
+            .map(|idx| match &args[idx] {
+                ColumnarValue::Scalar(value) if value.is_null() => Ok(Value::Null),
+                ColumnarValue::Array(column) if column.len() == 1 && column.is_null(0) => {
+                    Ok(Value::Null)
+                }
+                _ => support::extract_i64(args, idx, "bitwise", FloatToInt::Reject, true)
+                    .map(Value::Int),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let result =
+            uni_query_functions::expr_eval::eval_scalar_function(self.function(), &given, None)
+                .map_err(|e| FnError::new(FnError::CODE_TYPE_COERCION, e.to_string()))?;
 
-        let (schema, array) = int_result(result);
+        let (schema, array) = nullable_int_result(result.as_i64());
         support::one_row_stream(schema, array, batch_err::BITWISE, "bitwise")
     }
 }
@@ -226,9 +248,28 @@ mod tests {
         assert_eq!(invoke_one(BitwiseProc::ShiftRight, vec![16, 2]).await, 4);
     }
 
+    #[test]
+    fn a_shift_out_of_range_is_refused() {
+        for proc in [BitwiseProc::ShiftLeft, BitwiseProc::ShiftRight] {
+            for amount in [64, 65, -1] {
+                let args = [1, amount].map(|v| ColumnarValue::Scalar(ScalarValue::Int64(Some(v))));
+                let Err(err) = proc.invoke(ProcedureContext::default(), &args) else {
+                    panic!("{proc:?} by {amount} was accepted");
+                };
+                assert!(err.to_string().contains("between 0 and 63"), "{err}");
+            }
+        }
+    }
+
     #[tokio::test]
-    async fn shift_masks_by_63() {
-        // Wrapping shift with mask matches Rust semantics for i64.
-        assert_eq!(invoke_one(BitwiseProc::ShiftLeft, vec![1, 65]).await, 2);
+    async fn a_null_argument_gives_null() {
+        for null in [ScalarValue::Int64(None), ScalarValue::Null] {
+            let args = [null, ScalarValue::Int64(Some(1))].map(ColumnarValue::Scalar);
+            let mut stream = BitwiseProc::And
+                .invoke(ProcedureContext::default(), &args)
+                .unwrap();
+            let batch = stream.next().await.unwrap().unwrap();
+            assert!(batch.column(0).is_null(0));
+        }
     }
 }

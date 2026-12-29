@@ -348,7 +348,7 @@ create_exception!(
 create_exception!(
     _uni_db,
     UniLocyCompileError,
-    UniError,
+    UniQueryError,
     "Locy program compilation error."
 );
 // Fork lifecycle (Phase 4b)
@@ -468,7 +468,7 @@ create_exception!(
 create_exception!(
     _uni_db,
     UniLocyRuntimeError,
-    UniError,
+    UniQueryError,
     "Locy program runtime error."
 );
 
@@ -598,6 +598,8 @@ pub fn uni_error_to_pyerr(e: uni_common::UniError) -> PyErr {
         NotFound { .. } => UniNotFoundError::new_err(msg),
         Schema { .. } => UniSchemaError::new_err(msg),
         Parse { .. } => UniParseError::new_err(msg),
+        // Wherever a program is compiled: a run, a rule's registration, an open.
+        Query { .. } if uni_db::locy::is_compile_error(&e) => UniLocyCompileError::new_err(msg),
         Query { .. } => UniQueryError::new_err(msg),
         Transaction { .. } => UniTransactionError::new_err(msg),
         TransactionConflict { .. } => UniTransactionConflictError::new_err(msg),
@@ -1016,14 +1018,20 @@ pub fn anyhow_to_pyerr(e: anyhow::Error) -> PyErr {
     }
 }
 
-/// Convert a Locy compile error into a Python exception.
-pub fn locy_compile_error_to_pyerr(e: uni_locy::LocyCompileError) -> PyErr {
-    UniLocyCompileError::new_err(e.to_string())
-}
-
-/// Convert a Locy runtime error into a Python exception.
-pub fn locy_runtime_error_to_pyerr(e: uni_locy::LocyError) -> PyErr {
-    UniLocyRuntimeError::new_err(e.to_string())
+/// Convert the error of a Locy call into a Python exception.
+///
+/// Every call that compiles or runs a program ends here. A failed program is
+/// `UniError::Query` in Rust, as a failed Cypher statement is; which of the two
+/// it was is known only by the call. That includes the refusal of a statement
+/// a session's program or an `ASSUME` body cannot contain. All other errors
+/// (a limit, a missing parameter, a constraint) keep their own type.
+pub fn locy_error_to_pyerr(e: uni_common::UniError) -> PyErr {
+    match e {
+        uni_common::UniError::Query { .. } if !uni_db::locy::is_compile_error(&e) => {
+            UniLocyRuntimeError::new_err(e.to_string())
+        }
+        other => uni_error_to_pyerr(other),
+    }
 }
 
 // ============================================================================

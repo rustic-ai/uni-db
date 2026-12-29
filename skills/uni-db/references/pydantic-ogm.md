@@ -52,11 +52,11 @@ Base class for graph vertices. Extends Pydantic `BaseModel`.
 | Instance Property | Type |
 |---|---|
 | `vid` | `int \| None` -- DB-assigned vertex ID |
-| `uid` | `str \| None` -- Content-addressed identifier |
+| `uid` | `str \| None` -- content id passed to `from_properties`; not filled in by the session, no lookup by it |
 | `is_persisted` | `bool` |
 | `is_dirty` | `bool` |
 
-```python
+```pyi
 # Class methods
 @classmethod get_property_fields(cls) -> dict[str, FieldInfo]
 @classmethod get_relationship_fields(cls) -> dict[str, RelationshipConfig]
@@ -85,7 +85,7 @@ Base class for graph edges with properties.
 | `dst_vid` | `int \| None` |
 | `is_persisted` | `bool` |
 
-```python
+```pyi
 # Class methods
 @classmethod get_from_labels(cls) -> list[str]
 @classmethod get_to_labels(cls) -> list[str]
@@ -101,7 +101,7 @@ def to_properties(self) -> dict[str, Any]
 
 ## 4. Field Configuration
 
-```python
+```pyi
 def Field(
     default=..., *, default_factory=None, alias=None, title=None,
     description=None, examples=None, exclude=False, json_schema_extra=None,
@@ -126,7 +126,7 @@ def Field(
 
 ### Type Aliases
 
-```python
+```pyi
 IndexType  = Literal["btree", "hash", "bitmap", "inverted", "fulltext", "vector", "sparse"]
 Direction  = Literal["outgoing", "incoming", "both"]
 VectorMetric = Literal["l2", "cosine", "dot"]
@@ -138,7 +138,7 @@ VectorMetric = Literal["l2", "cosine", "dot"]
 
 ## 5. Relationships
 
-```python
+```pyi
 def Relationship(
     edge_type: str, *,
     direction: Direction = "outgoing",
@@ -161,6 +161,14 @@ is not registered raises `NotRegisteredError`.
 
 **Example:**
 
+<!-- doc-run: fresh -->
+<!-- doc-run: setup
+from uni_pydantic import Relationship, UniEdge, UniNode
+
+class FriendshipEdge(UniEdge):
+    __edge_type__ = "FRIEND_OF"
+    since: int
+-->
 ```python
 class Person(UniNode):
     follows: list["Person"] = Relationship("FOLLOWS")                          # outgoing
@@ -178,7 +186,7 @@ class Person(UniNode):
 
 Fixed-dimension vectors for embeddings. Validated at assignment time.
 
-```python
+```pyi
 class Vector(Generic[N]):
     def __init__(self, values: list[float]) -> None
     @property values -> list[float]
@@ -187,6 +195,9 @@ class Vector(Generic[N]):
 
 **Usage:**
 
+<!-- doc-run: setup
+from uni_pydantic import Field, Vector
+-->
 ```python
 class Document(UniNode):
     embedding: Vector[1536]                            # Required, auto-indexed
@@ -202,7 +213,7 @@ At runtime the field holds a `Vector` instance (a list is converted on validatio
 
 ### UniSession (Sync)
 
-```python
+```pyi
 class UniSession:
     def __init__(self, db: uni_db.Uni) -> None
     def __enter__(self) -> UniSession
@@ -221,7 +232,7 @@ class UniSession:
     def add(self, entity: UniNode) -> None
     def add_all(self, entities: Sequence[UniNode]) -> None
     def delete(self, entity: UniNode) -> None
-    def get(self, model: type[NodeT], vid=None, uid=None, **kwargs) -> NodeT | None
+    def get(self, model: type[NodeT], vid=None, uid=None, **kwargs) -> NodeT | None   # by vid or fields; uid= raises QueryError
     def refresh(self, entity: UniNode) -> None
 
     # Commit / Rollback
@@ -239,7 +250,8 @@ class UniSession:
     def update_edge(self, source, edge_type: str, target, properties: dict) -> int
     def get_edge(self, source, edge_type: str, target, edge_model=None) -> list
     # edge_type, labels and property keys must be plain identifiers (CypherInjectionError);
-    # with a registered edge model, dict keys must be its fields. Values are bound parameters.
+    # with a registered edge model, dict keys must be its fields; create_edge validates the dict
+    # and fills in the defaults, update_edge checks only the named fields. Values are bound parameters.
 
     # Bulk
     def bulk_add(self, entities: Sequence[UniNode]) -> list[int]
@@ -257,7 +269,7 @@ class UniSession:
     def load_schema(self, path: str) -> None
 ```
 
-**Key behaviors:** `add()` stages only; `commit()` persists creates + auto-detected updates + deletes in ONE transaction (all or nothing; `before_*` hooks run first, `after_*` hooks only after it commits; on failure the error is re-raised and the pending changes are kept for a retry; an error of an `after_*` hook is raised after all of them ran, with the data stored). `get(Model, vid=..., email=...)` looks up by VID, UID, or keyword property. `bulk_add()` uses `tx.bulk_writer()` for throughput (auto-embedding runs, so an `embedding` index config needs a Xervo runtime or a supplied vector). `cypher(query, result_type=Person)` hydrates raw Cypher results.
+**Key behaviors:** `add()` stages only; `commit()` persists creates + auto-detected updates + deletes in ONE transaction (all or nothing; `before_*` hooks run first, `after_*` hooks only after it commits; on failure the error is re-raised and the pending changes are kept for a retry; an error of an `after_*` hook is raised after all of them ran, with the data stored). `get(Model, vid=..., email=...)` looks up by VID or keyword property. `bulk_add()` uses `tx.bulk_writer()` for throughput (auto-embedding runs, so an `embedding` index config needs a Xervo runtime or a supplied vector). `cypher(query, result_type=Person)` hydrates raw Cypher results.
 
 ### AsyncUniSession
 
@@ -271,13 +283,14 @@ Same API as `UniSession` (`begin()`, `update_edge()` and `get_edge()` included, 
 
 ### UniTransaction (Sync)
 
-```python
+```pyi
 class UniTransaction:
     def __init__(self, session: UniSession) -> None
     def __enter__(self) -> UniTransaction
     def __exit__(...) -> None       # auto-commits on success, rolls back on exception
     def add(self, entity: UniNode) -> None
-    def create_edge(self, source, edge_type: str, target, properties=None, **kwargs) -> None
+    def create_edge(self, source, edge_type: str, target, properties=None) -> None
+    # properties: a dict or a UniEdge instance; keyword arguments (since=...) raise TypeError
     def commit(self) -> None
     def rollback(self) -> None
 ```
@@ -288,12 +301,52 @@ Same methods; `add` and `create_edge` are sync (staging only); `commit` and `rol
 
 **Example:**
 
+<!-- doc-run: fresh -->
+<!-- doc-run: setup
+from datetime import date
+
+from uni_db import Uni
+from uni_pydantic import (
+    Field, Relationship, SparseVector, UniEdge, UniNode, UniSession, Vector,
+)
+
+class Person(UniNode):
+    name: str = Field(index="btree")
+    age: int | None = None
+    email: str = Field(unique=True, index="btree")
+    friends: list["Person"] = Relationship("FRIEND_OF", direction="both")
+
+class Knows(UniEdge):
+    __edge_type__ = "FRIEND_OF"
+    __from__ = Person
+    __to__ = Person
+    since: date
+
+class Document(UniNode):
+    title: str
+    content: str = Field(index="fulltext")
+    embedding: Vector[4]
+    splade: SparseVector[30522] = Field(index="sparse")
+
+db = Uni.temporary()
+session = UniSession(db)
+session.register(Person, Knows, Document)
+session.sync_schema()
+session.add(Document(
+    title="Report", content="The quarterly revenue grew.",
+    embedding=[0.1, 0.2, 0.3, 0.4], splade=SparseVector.from_dict({1: 1.0, 7: 0.5}),
+))
+session.commit()
+hits = session.query(Document).vector_search(Document.embedding, [0.1, 0.2, 0.3, 0.4]).all()
+-->
 ```python
 with session.transaction() as tx:
-    alice, bob = Person(name="Alice"), Person(name="Bob")
+    alice = Person(name="Alice", email="alice@example.org")
+    bob = Person(name="Bob", email="bob@example.org")
     tx.add(alice)
     tx.add(bob)
-    tx.create_edge(alice, "FRIEND_OF", bob)  # nodes added to this tx are accepted
+    # nodes added to this tx are accepted; `since` is a required field of Knows
+    tx.create_edge(alice, "FRIEND_OF", bob, Knows(since=date.today()))
 # auto-commits on exit; rolls back on exception
 ```
 
@@ -310,7 +363,7 @@ Immutable, type-safe query builder. Each method returns a new instance.
 
 ### Builder Methods (sync, return new builder)
 
-```python
+```pyi
 class QueryBuilder(Generic[NodeT]):
     def filter(self, expr: FilterExpr) -> QueryBuilder[NodeT]
     def filter_by(self, **kwargs) -> QueryBuilder[NodeT]
@@ -325,7 +378,7 @@ class QueryBuilder(Generic[NodeT]):
     def sparse_search(self, prop, query, k=10,
                       threshold=None, pre_filter=None) -> QueryBuilder[NodeT]
     def hybrid_search(self, *, vector=None, fts=None, sparse=None,
-                      query_text=None, k=10, method="rrf",
+                      query_text=None, k=10, method=None,
                       weights=None, alpha=None, rrf_k=None,
                       over_fetch=None, filter=None) -> QueryBuilder[NodeT]
     def timeout(self, seconds: float) -> QueryBuilder[NodeT]
@@ -336,7 +389,7 @@ class QueryBuilder(Generic[NodeT]):
 `hybrid_search` wraps the engine's `uni.search` (three-way fused dense + FTS + sparse); each of
 `vector` / `fts` accepts a `(property, query)` tuple or a bare property (`PropertyProxy` | `str`,
 which auto-embeds from the shared text), and `sparse` is a `(property, query)` tuple. Supply at
-least one source. A single `query_text` (from `fts`'s text or the `query_text=` kwarg) drives both
+least one source. `method=None` is the engine's default, `'rrf'`. A single `query_text` (from `fts`'s text or the `query_text=` kwarg) drives both
 FTS and dense auto-embed. `method="weighted"` takes `weights=[vector, fts, sparse]` (3-way) or
 `alpha=` (2-way). See [vector-hybrid-search.md](vector-hybrid-search.md) §5 for the fusion engine.
 
@@ -384,7 +437,8 @@ Builder methods are identical (sync). Terminal methods are `async`.
 
 ```python
 # Assumes the Person model from §1, plus a Document model with
-# `embedding: Vector[4]`, `content: str` and `splade: SparseVector[30522]`.
+# `embedding: Vector[4]`, `content: str = Field(index="fulltext")` and
+# `splade: SparseVector[30522] = Field(index="sparse")`, with some documents stored.
 from uni_pydantic import SparseVector
 
 query_vec = [0.1, 0.2, 0.3, 0.4]
@@ -458,7 +512,7 @@ Each operator returns a `FilterExpr(property_name, op, value)` for use with `.fi
 
 ## 11. Schema Generation
 
-```python
+```pyi
 class SchemaGenerator:
     def __init__(self) -> None
     def register_node(self, model: type[UniNode]) -> None
@@ -505,6 +559,10 @@ Utility: `get_hooks(model, hook_type) -> list[Callable]`, `run_hooks(entity, hoo
 **Example:**
 
 ```python
+from datetime import datetime
+
+from uni_pydantic import UniNode, before_create, before_delete, before_load
+
 class User(UniNode):
     name: str
     created_at: datetime | None = None
@@ -559,7 +617,7 @@ Utilities: `python_type_to_uni(type_hint, *, nullable=False) -> (str, bool)`, `u
 
 ### UniDatabase (Sync)
 
-```python
+```pyi
 class UniDatabase:
     @classmethod def open(cls, path: str) -> UniDatabase
     @classmethod def create(cls, path: str) -> UniDatabase
@@ -573,7 +631,7 @@ class UniDatabase:
 
 ### AsyncUniDatabase
 
-```python
+```pyi
 class AsyncUniDatabase:
     @classmethod def open(cls, path: str) -> AsyncUniDatabase
     @classmethod def temporary(cls) -> AsyncUniDatabase
@@ -586,6 +644,8 @@ class AsyncUniDatabase:
 **Example:**
 
 ```python
+from uni_pydantic import UniDatabase
+
 db = UniDatabase.open("./my_db").cache_size(256 * 1024 * 1024).build()
 ```
 
@@ -595,6 +655,7 @@ db = UniDatabase.open("./my_db").cache_size(256 * 1024 * 1024).build()
 
 ### RAG with Vector Search
 
+<!-- doc-run: fresh -->
 ```python
 from uni_pydantic import UniNode, UniSession, Field, Vector
 from uni_db import Uni
@@ -621,6 +682,7 @@ with UniSession(db) as session:
 
 ### RAG with Hybrid Search
 
+<!-- doc-run: fresh -->
 ```python
 from uni_db import Uni
 from uni_pydantic import UniNode, UniSession, Field, Vector, SparseVector
@@ -664,7 +726,8 @@ All inherit from `UniPydanticError`.
 
 | Exception | Trigger |
 |---|---|
-| `SchemaError` | Model missing `__label__` or `__edge_type__` |
+| `SchemaError` | A wrong declaration: a model without `__label__` / `__edge_type__`; an unknown `index`, `tokenizer`, `metric` or `direction`, one that does not fit the field's type, or `generated`; `Relationship()` on an edge, `cascade_delete=False`, an `edge_model` that does not match the annotation; an index on an edge field. Also `sync_schema()` when the database refuses the declaration or stores other ends for the edge type |
+| `SessionError` | Base of `NotRegisteredError`, `NotPersisted` and `TransactionError`; raised itself when a stored entity is added again, an entity is added twice or waits in another session or transaction, a node to update is no longer stored, or a relationship is loaded lazily in an async session |
 | `TypeMappingError` | Unsupported Python type in model field |
 | `ValidationError` | A stored row does not satisfy its model while hydrating (query, `get`, relationships, `cypher(result_type=)`); pydantic error chained; constructing a model directly still raises pydantic's own `pydantic.ValidationError` |
 | `NotRegisteredError` | Loading a relationship whose target model is not registered |

@@ -16,8 +16,12 @@ The skill uses progressive disclosure — a compact quick-reference is always lo
 | Pydantic OGM | UniNode/UniEdge models, relationships, Vector[N] type, QueryBuilder, filter expressions, lifecycle hooks, schema generation |
 | Vector & hybrid search | `uni.vector.query`, `similar_to()`, `uni.fts.query`, `uni.search` (RRF/weighted fusion), index configuration (HNSW/IVF-PQ/Flat), auto-embedding |
 | Locy reference | CREATE RULE syntax, IS references, YIELD/KEY/PROB, ALONG, FOLD (MNOR/MPROD), BEST BY, PRIORITY, DERIVE, ASSUME, ABDUCE, EXPLAIN RULE |
+| Neural predicates | CREATE MODEL, FEATURES, classifier registration, CALIBRATE, VALIDATE, `NeuralProvenance` in EXPLAIN RULE |
 | Schema & indexing | Identity model (ext_id/VID/UniId), complete data type table, CRDT types, all index types, predicate pushdown, schema introspection |
-| Graph algorithms | Path, centrality, community, similarity, structural and flow algorithms, execution modes, configuration |
+| Graph algorithms | Path, centrality, community, similarity, structural and flow algorithms, execution modes, configuration, kernels for guest algorithms |
+| Forks | Durable and nested forks, TTL and tags, fork schema, fork-local indexes, diff and promote |
+| BTIC intervals | Interval literals, granularity and certainty, accessors, Allen predicates, aggregates |
+| Xervo | Model catalog and providers, embedding, generation, extraction, prefetch, auto-embedding |
 
 ## Installation
 
@@ -29,15 +33,16 @@ npx skills add https://github.com/rustic-ai/uni-db --skill uni-db
 
 This fetches the skill from the [Uni repository](https://github.com/rustic-ai/uni-db) and installs it into your agent's configuration. Works with any agent that supports the skills.sh directory.
 
-### Local installation (Claude Code)
+### Local installation
 
-If you have the Uni repository cloned locally, point your Claude Code settings to the skill directory:
+If you have the Uni repository cloned, link the skill into the directory your agent reads skills from (its documentation names it), here `$SKILLS`:
 
-```json
-{
-  "skills": ["/path/to/uni-db/skills/uni-db"]
-}
+```bash
+mkdir -p "$SKILLS"
+ln -s /path/to/uni-db/skills/uni-db "$SKILLS/uni-db"
 ```
+
+Link it into the skills directory of a project instead to use it in that project only. A link follows the clone, so `git pull` updates the skill.
 
 ## When the skill triggers
 
@@ -118,7 +123,7 @@ The agent reads `SKILL.md` first, which contains a routing table that maps your 
 
 ## Updating the skill
 
-To get the latest version after a Uni release, re-run the install command:
+To get the latest version after a Uni release, re-run the install command (or `git pull` in the clone, for a linked skill):
 
 ```bash
 npx skills add https://github.com/rustic-ai/uni-db --skill uni-db

@@ -52,9 +52,19 @@ Today, only the Rust path can author the in-process surfaces. The four non-Rust 
 
 ## Security in one sentence
 
-A plugin's effective permissions are `effective = declared ∩ granted` — the plugin declares the capabilities it wants, the host grants a subset, and the effective set is the intersection; a registration that needs a capability outside that set is rejected, and a sandboxed loader never even links the host imports it was denied.
+A WASM or Extism plugin gets what it declares **and** the host grants (`effective = declared ∩ granted`), and host functions outside that set are never linked into it. A Rhai script cannot declare host access, so **for Rhai the grant alone is the access**. Python and native Rust plugins are not sandboxed: they can do what the process can. [What each loader does](trust-and-capabilities.md#what-each-loader-does) has the details.
+
+!!! warning "A bare `Filesystem` or `Network` grant is unlimited"
+
+    From Python and the CLI a grant is a name without a list, and `"Filesystem"` means every file the process can read or write. See [Bare names](trust-and-capabilities.md#bare-names).
 
 Note the distinction: **trust** (whether to load a plugin at all — signature verification) is separate from **capabilities** (what a loaded plugin may do). See [Trust & Capabilities](trust-and-capabilities.md) for both.
+
+---
+
+## Plugins are not stored
+
+A plugin is loaded into a process, not into the database. After the database is opened again, `db.plugins()` is empty and the plugin's functions are unknown until the plugin is loaded again. Every process that opens the database loads the plugins it needs, usually right after `open`. Data that a plugin's procedure wrote stays, of course.
 
 ---
 
@@ -67,7 +77,8 @@ Note the distinction: **trust** (whether to load a plugin at all — signature v
 | [Loaders](loaders/index.md) | The five loaders compared, with per-loader authoring guides and the loader matrix. |
 | [Authoring](authoring.md) | Writing a plugin against the surface traits, with the `geo.haversine` reference across loaders. |
 | [Graph Algorithms](graph-algorithms.md) | Authoring graph algorithms in any loader: the 72-kernel catalogue, the mutable arena, and a worked guest-authored MCTS. |
-| [Trust & Capabilities](trust-and-capabilities.md) | The capability model, `effective = declared ∩ granted`, and signing. |
+| [Catalog Providers](catalog-providers.md) | Serving labels and relationship types from a table of your own, in Rust. |
+| [Trust & Capabilities](trust-and-capabilities.md) | What a grant gives in each loader, limits, and signing. |
 | [Reference](reference.md) | The full surface-trait, manifest, and host-API reference. |
 
 ---
@@ -81,13 +92,13 @@ The plugin framework is shipped and test-verified, with an honestly bounded v1 s
 - Scalar, aggregate, procedure and graph-algorithm authoring across **all five loaders** (Rust, Component Model, Extism, PyO3, Rhai), with cross-loader byte-identical (or ≤ 4 ULP) parity tests.
 - Every accepted extension surface authorable from **Rust**, including the built-ins Uni ships on the same path. Index kinds, collations and logical types are refused at registration; optimizer rules are physical only.
 - A native plugin lifecycle: ABI, scope, duplicate-id and dependency checks, manifest-vs-registration checks, `init()` before commit, and `shutdown()` once per successful `init()` (at remove, reload and database teardown). Guest-loaded plugins are listed by `Uni::plugins()` and unloaded by `Uni::remove_plugin`.
-- The **trust-policy foundation**: the `declared ∩ granted` capability model, host-configurable grants, and opt-in Ed25519 signature verification on the in-process `add_plugin` path (enforcement defaults to off), and an opt-in artifact hash-pin allowlist checked by all four byte loaders (WASM, Extism, Rhai, PyO3).
+- The **trust-policy foundation**: the `declared ∩ granted` capability model, host-configurable grants, and opt-in Ed25519 signature verification of native plugins, at `add_plugin` and `reload` (enforcement defaults to off), and an opt-in artifact hash-pin allowlist checked when a WASM, Extism, Rhai or Python plugin is loaded from its bytes or source. Both are set from Rust only.
 
 **Deferred (Phase-D / pending need):**
 
-- A full **plugin CLI** (`uni plugin {install,list,grant,remove,info,reload,verify}`) — only `uni plugin install foo.rhai` ships today.
+- A full **plugin CLI**. `uni plugin install foo.rhai` is a check: it opens the database, loads the script with the given grants and limits, and reports whether that worked. It stores nothing, so each process that opens the database loads the plugin again.
 - **OCI** (`oci://…`) and **Extism Hub** (`extism://hub/…`) distribution.
-- **Signature enforcement on sandboxed loads** — today only the in-process `add_plugin` path checks signatures; sandboxed loads (WASM, Extism, Rhai, Python) are integrity-checked only through the host's artifact hash-pins.
+- **Signature enforcement on sandboxed loads** — only native plugins are checked; sandboxed loads (WASM, Extism, Rhai, Python) are integrity-checked only through the host's artifact hash-pins.
 - **Non-Rust authoring beyond scalar / aggregate / procedure / algorithm** — the other surfaces are Rust-only in v1; some WIT worlds (e.g. CRDT) are tractable but deferred, while in-process surfaces like optimizer rules and label storage are infeasible across the Component Model boundary.
 
 !!! note "Honest by design"

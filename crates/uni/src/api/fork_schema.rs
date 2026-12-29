@@ -23,7 +23,7 @@
 use std::sync::Arc;
 
 use uni_common::core::names::NameKind;
-use uni_common::core::schema::{EdgeTypeMeta, LabelMeta};
+use uni_common::core::schema::{ConstraintTarget, EdgeTypeMeta, LabelMeta};
 use uni_common::{Result, UniError};
 
 use super::session::Session;
@@ -132,6 +132,30 @@ impl<'a> ForkSchemaBuilder<'a> {
             ForkSchemaChange::AddEdgeType { name, .. } => (NameKind::EdgeType, name.as_str()),
         });
         manager.refuse_claimed(names, "declare")?;
+        // A label or an edge type dropped on primary can be declared here only if
+        // it had no properties: the fork's tables have their columns, and a fork
+        // cannot change them. All are checked before the first is declared.
+        for change in &self.pending {
+            let target = match change {
+                ForkSchemaChange::AddLabel { name, .. } => ConstraintTarget::Label(name.clone()),
+                ForkSchemaChange::AddEdgeType { name, .. } => {
+                    ConstraintTarget::EdgeType(name.clone())
+                }
+            };
+            let left = manager.schema().left_by_dropped(&target, &[]).properties;
+            if !left.is_empty() {
+                return Err(UniError::Schema {
+                    message: format!(
+                        "{} '{}' was dropped on the primary database, and this fork still has \
+                         its properties ({}); declare it again on the primary database, with \
+                         these properties, and open the fork again",
+                        target.kind(),
+                        target.name(),
+                        left.join(", ")
+                    ),
+                });
+            }
+        }
         for change in self.pending {
             match change {
                 ForkSchemaChange::AddLabel { name, description } => {

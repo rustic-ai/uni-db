@@ -15,7 +15,8 @@ at registration for every plugin; see the [surface table](#surfaces-traits-and-r
 
 A native plugin is a Rust type that implements the [`Plugin`](#the-plugin-trait) trait and is added
 to the database with `Uni::add_plugin`. It is **trusted**: it runs in-process with no sandbox, so
-only load native plugins you compiled or audited.
+only load native plugins you compiled or audited. It is part of the process and not of the
+database: call `add_plugin` each time the database is opened.
 
 ## The `Plugin` trait
 
@@ -183,6 +184,9 @@ declared with no arguments gets an empty `values` and must override
 refused at its first non-empty batch rather than folding nothing. Arguments
 passed to a zero-argument aggregate are refused at planning.
 
+How to serve labels and relationship types from a table of your own, including what a node's id
+is and what steps support, is in [Catalog providers](catalog-providers.md).
+
 A label or edge type that a catalog resolves, and a label for which a replacement scan
 returns a table, is read-only: every write and every declaration of the name is refused,
 unless the schema already declares it. That holds for a replacement scan even in a session
@@ -238,6 +242,29 @@ for EXPLAIN, and not when parse or planning fails); `HookOutcome::Reject` stops 
 `ctx.reason` set to `"rollback"`, `"dropped without commit"` or `"commit failed: <error>"`.
 `on_analyze` and `on_plan` are deprecated and never called; use `on_parse` / `on_execute_start`,
 or a physical optimizer rule to rewrite plans.
+
+### Algorithm slices
+
+A native algorithm can state the **kernel slices** it needs in its `AlgorithmSignature`. A slice is
+a versioned family of kernels. The host checks the list when the algorithm is registered, so a
+plugin built for a newer host fails with a clear error (`0x86A`, naming the slice) instead of at the
+first unknown kernel.
+
+| Slice | Provides |
+| --- | --- |
+| `graph-compute@1` | The read-only coarse kernels over a projected graph: traversal, SpMV, set and edge-mask operations, sampling, similarity, emit. |
+| `graph-arena@1` | Mutable session-local structure an algorithm **grows** during a call — search trees, residual networks, agent populations — plus `arena_freeze` to turn one into an ordinary graph. |
+
+```rust
+slices: vec![
+    SliceReq { slice: "graph-compute".into(), version: 1 },
+    SliceReq { slice: "graph-arena".into(),   version: 1 },
+],
+```
+
+Leaving out a slice you use is not an error: the `GraphCompute` capability gates the kernels, the
+list only buys the check. WASM, Extism, Rhai and Python algorithms have no place to declare slices
+and get no such check.
 
 !!! warning "Removed in 3.0"
     `OperatorProvider`, `StorageBackend`, `PregelProgramProvider` and `Connector`
@@ -307,6 +334,7 @@ declared-∩-granted model, and [Reference](reference.md) for the full capabilit
 ## See also
 
 - [Concepts](concepts.md) — the plugin / manifest / registrar / registry model.
+- [Catalog providers](catalog-providers.md) — labels and relationship types served by a plugin.
 - [Authoring (sandboxed loaders)](authoring.md) — WASM Component Model and Extism.
 - [Trust & Capabilities](trust-and-capabilities.md) — signatures, trust roots, capability intersection.
 - [Reference](reference.md) — load APIs, capability names, and resource quotas.

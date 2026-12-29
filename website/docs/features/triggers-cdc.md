@@ -72,7 +72,7 @@ null and one that is absent are the same.
 - For a create it lists every property the entity has, for a delete every
   property it had. For a label change it is empty: what else the transaction
   changed is in the vertex's update row.
-- It is null only in an event that an earlier release deferred to disk
+- It is null only in an event that a release before 7.0.0 deferred to disk
   (`TriggerOutcome::Defer`), which did not record it.
 
 `new_value` is the state the commit leaves. For a CRDT property that is the
@@ -214,7 +214,8 @@ predicate instead, for example `old.balance <> n.balance`.
 ### Rust: a `TriggerPlugin`
 
 Implement `TriggerPlugin` (`uni_plugin::traits::trigger`) and register it
-from a plugin whose manifest declares `Capability::Trigger`:
+from a plugin whose manifest declares `Capability::Trigger`. The traits are in
+the crate `uni-plugin`, which you add at the version of `uni-db`:
 
 ```rust
 use std::sync::Arc;
@@ -326,8 +327,7 @@ optional fourth `deps_json` (default `'[]'`). The procedure yields
   a verb (`CRAETE ON :Person`, `CREATE|FROB`), an empty verb (`CREATE|`), an
   `ON` with no target or a target naming no label or edge type (`ON`,
   `ON -[:]-`), a `WHEN` with no predicate, and a bracketed marker other than
-  `[ASYNC]`. Earlier releases matched every event for an unrecognised verb
-  and logged a warning. A declaration stored by such a release whose filter
+  `[ASYNC]`. A declaration stored by a release before 7.0.0 whose filter
   no longer parses is not installed when the database is reopened:
   `uni.plugin.listDeclared()` reports it with `active = false`, and
   `uni.plugin.dropDeclared(qname)` removes it so it can be declared again. Only the
@@ -390,9 +390,7 @@ schema.
 Batches arrive in commit order: `lsn_end` never decreases from one batch to
 the next. A commit's notification is ordered at the moment it becomes visible,
 under the writer's commit lock, so a commit that finishes its post-commit work
-first still cannot be delivered ahead of an earlier one. (Before this was
-fixed, a commit landing in that window could make an earlier commit report
-the later commit's version and be delivered after it.)
+first still cannot be delivered ahead of an earlier one.
 
 A bulk load (`bulk_writer`, `appender`) is delivered as one or more batches,
 all carrying the load's LSN range (`lsn_start` the load's version, `lsn_end`
@@ -434,8 +432,8 @@ and each stream is checkpointed once, after the last. See
   driver reaches it, starts after that commit and does not checkpoint past
   it: its first checkpoint is the first commit it received.
 
-No CDC provider is registered by default. For tests, the built-in in-memory
-provider is opt-in:
+No CDC provider is registered by default. For tests, the in-memory provider of
+the crate `uni-plugin-builtin` (add it at the version of `uni-db`) is opt-in:
 
 ```rust
 use uni_plugin_builtin::extras::{MemoryCdcOutputProvider, MemoryCdcPlugin};

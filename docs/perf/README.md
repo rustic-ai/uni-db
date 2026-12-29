@@ -9,9 +9,10 @@ because the machine it came from turns out to matter more than it looks.
 
 | document | measures | date | machine | gates? |
 |---|---|---|---|---|
-| [iai-baseline.json](iai-baseline.json) | reference instruction counts, 9 targets, **3** gated | 2026-09-17 | **CI** — 5 `ubuntu-xlarge` shards, 25 samples/target | **yes** — `perf-gate` in `ci.yml` |
+| [iai-baseline.json](iai-baseline.json) | reference instruction counts, 9 targets, **3** gated | 2026-09-17 | **CI** — 5 `ubuntu-xlarge` shards, 25 samples/target | **not now** — `perf-gate` in `ci.yml` compares with it, but is left out of the jobs a release needs until it is measured again |
 | [iai-qualification-2026-08-12.md](iai-qualification-2026-08-12.md) | which hot paths *can* honestly be gated on instruction counts; 5 of 7 qualify | 2026-08-12 | Intel Core Ultra 9 185H, 22 cores, Linux 7.1.8 | no — a pilot, gates nothing |
 | [ann-2026-08-25.md](ann-2026-08-25.md) | ANN recall@10 vs QPS on SIFT-1M, against SIFT's own ground truth | 2026-08-25 | Intel Core Ultra 9 185H, 22 cores, Linux 7.1.8 | no |
+| [refine-policy-2026-08-26.md](refine-policy-2026-08-26.md) | which `refine_factor` IVF-PQ should default to | 2026-08-26 | see the document | no |
 | [contention-2026-08-25.md](contention-2026-08-25.md) | SSI throughput **and abort rate** vs Zipf skew × writer count | 2026-08-25 | Intel Core Ultra 9 185H, 22 cores, Linux 7.1.8 | no |
 | [dqp-feasibility-2026-08-12.md](dqp-feasibility-2026-08-12.md) | DQP fixture-tier cost; **refutes and replaces** the proposal's tier table | 2026-08-12 | Intel Core Ultra 9 185H, 22 cores, Linux 7.1.8 | no — sizes the nightly `dqp` lane |
 | [coverage-map-2026-08-14.md](coverage-map-2026-08-14.md) | which live code has never executed under any test | 2026-08-14 | n/a — coverage, not timing | no, **deliberately** |
@@ -52,7 +53,7 @@ Re-qualifying either demoted target means finding the variance source first —
 their off-thread share is ~0.2%, so it is main-thread work, and per-process
 `HashMap` iteration order is an untested hypothesis, not a finding.
 
-**Only one number in this directory gates anything.** `iai-baseline.json` backs
+**Only one file in this directory can gate anything.** `iai-baseline.json` backs
 the `perf-gate` job; everything else is a characterization. That is deliberate,
 and `docs/proposals/test_harness_and_benchmarks_2026-08-11.md` §7.1 has the
 argument: wall-clock in CI cannot carry a threshold, so instruction counts are

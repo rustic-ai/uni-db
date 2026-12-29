@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import weakref
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypeVar, cast
 from weakref import WeakValueDictionary
@@ -26,10 +26,11 @@ from weakref import WeakValueDictionary
 from pydantic import ValidationError as PydanticValidationError
 
 from ._identifiers import validate_identifier
-from .base import UniEdge, UniNode
+from .base import UniEdge, UniNode, _by_alias, _resolve_type_hints
 from .exceptions import (
     BulkLoadError,
     NotPersisted,
+    QueryError,
     SessionError,
     TransactionError,
 )
@@ -45,7 +46,8 @@ from .hooks import (
     run_class_hooks,
     run_hooks,
 )
-from .query import _unhydratable
+from .query import _unhydratable, _validate_property
+from .types import python_to_db_value
 
 NodeT = TypeVar("NodeT", bound=UniNode)
 
@@ -133,6 +135,84 @@ def raise_first(
         raise first
 
 
+def new_edge(
+    edge_type: str,
+    properties: Mapping[str, Any] | UniEdge | None,
+    edge_models: Mapping[str, type[UniEdge]],
+) -> dict[str, Any] | UniEdge:
+    """The properties of an edge to create, as its model has them.
+
+    A dict becomes an instance of the model registered for ``edge_type``, so
+    its values are checked and converted and its defaults filled in, as if the
+    caller had made the instance. Without a model it stays as it is.
+
+    Raises:
+        CypherInjectionError: a key is no plain identifier, or no field of the
+            model.
+        pydantic.ValidationError: the model refuses the values.
+    """
+    if isinstance(properties, UniEdge):
+        return properties
+    props = dict(properties or {})
+    model = edge_models.get(edge_type)
+    for key in props:
+        _validate_property(key, model)
+    return props if model is None else model.model_validate(_by_alias(props, model))
+
+
+def edge_changes(
+    edge_type: str,
+    properties: Mapping[str, Any] | UniEdge,
+    edge_models: Mapping[str, type[UniEdge]],
+) -> dict[str, Any]:
+    """The given properties of stored edges, checked and converted.
+
+    Each value is what assigning it to the field of an instance makes of it.
+    Nothing is added: a default would overwrite what is stored. The other
+    fields of the edge are not known here, so a validator of the whole model
+    has no say.
+
+    Raises:
+        CypherInjectionError: a key is no plain identifier, or no field of the
+            model.
+        pydantic.ValidationError: a field refuses its value.
+    """
+    if isinstance(properties, UniEdge):
+        return properties.to_properties()
+    props = dict(properties or {})
+    model = edge_models.get(edge_type)
+    for key in props:
+        _validate_property(key, model)
+    if model is None:
+        return props
+    hints = _resolve_type_hints(model)
+    edge = model.model_construct(**_by_alias(props, model))
+    for name in props.keys() & model.model_fields.keys():
+        try:
+            setattr(edge, name, props[name])
+        except PydanticValidationError as error:
+            if any(part["loc"][:1] == (name,) for part in error.errors()):
+                raise
+        except Exception:  # noqa: BLE001 - raised by a validator of the whole model
+            pass
+        value = getattr(edge, name)
+        props[name] = python_to_db_value(value, hints[name]) if name in hints else value
+    return props
+
+
+def refuse_uid_lookup(model: type[UniNode]) -> None:
+    """Refuse ``get(..., uid=...)``: nothing finds a node by its content id.
+
+    Raises:
+        QueryError: always.
+    """
+    raise QueryError(
+        f"{model.__name__} cannot be looked up by uid: the content id of a node "
+        "cannot be queried. Use vid=, or the value of a property that names the "
+        "node (its ext_id, or a unique property)."
+    )
+
+
 class _TransactionCore:
     """What a transaction of the OGM collects. Does no I/O.
 
@@ -144,7 +224,9 @@ class _TransactionCore:
         self._session = session
         self._tx: Any = None
         self._pending_nodes: list[UniNode] = []
-        self._pending_edges: list[tuple[UniNode, str, UniNode, UniEdge | None]] = []
+        self._pending_edges: list[
+            tuple[UniNode, str, UniNode, dict[str, Any] | UniEdge]
+        ] = []
         # Nodes this transaction's commit created, detached again on rollback.
         self._created_nodes: list[UniNode] = []
         self._committing = False
@@ -172,19 +254,21 @@ class _TransactionCore:
         source: UniNode,
         edge_type: str,
         target: UniNode,
-        properties: UniEdge | None = None,
+        properties: dict[str, Any] | UniEdge | None = None,
     ) -> None:
         """Create an edge between two nodes in this transaction.
 
-        Edge properties go in ``properties`` (a ``UniEdge`` instance); there
-        are no keyword properties.
+        Edge properties go in ``properties``, a ``UniEdge`` instance or a dict;
+        there are no keyword properties. A dict is checked against the edge
+        model registered for ``edge_type`` at once, and gets its defaults.
         """
         self._check_open()
         validate_identifier(edge_type, "edge type")
         for node in (source, target):
             if not node.is_persisted and not self._is_pending(node):
                 raise NotPersisted(node)
-        self._pending_edges.append((source, edge_type, target, properties))
+        edge = new_edge(edge_type, properties, self._session._schema_gen._edge_models)
+        self._pending_edges.append((source, edge_type, target, edge))
 
     def _is_pending(self, node: UniNode) -> bool:
         """Whether ``node`` was ``add``-ed to this transaction.

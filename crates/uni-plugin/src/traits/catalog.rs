@@ -60,11 +60,21 @@ pub struct CatalogEdgeType {
 
 /// A queryable catalog table — like a DataFusion `TableProvider` but in the
 /// plugin namespace.
+///
+/// A row of a label's table is a node, and its position in the scan is part of
+/// the node's id; the same holds for the relationships of a type. So a table
+/// gives all its rows in the same order in every scan of a statement, whatever
+/// the projection.
 pub trait CatalogTable: Send + Sync {
     /// Schema of rows this table produces.
     fn schema(&self) -> SchemaRef;
 
-    /// Stream rows matching the optional projection, filters, and limit.
+    /// Streams the rows, with the columns of `projection`, or all of them.
+    ///
+    /// The graph engine evaluates conditions itself: for a node or a
+    /// relationship it calls this without `filters` and without a `limit`, and
+    /// needs every row. Another caller may pass both; a table can ignore
+    /// `filters`, because whoever passes them also filters the rows returned.
     ///
     /// # Errors
     ///

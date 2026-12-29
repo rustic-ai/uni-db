@@ -8,6 +8,8 @@ it is mapped. The ones Python can trigger are raised for real here; the others
 are checked for their place in the hierarchy.
 """
 
+import pytest
+
 import uni_db
 
 GC_RUNAWAY = """
@@ -90,6 +92,59 @@ def test_a_runaway_guest_algorithm_is_typed(empty_db):
         assert e.reason in {"exhausted", "iteration_limit", "timeout"}
         assert e.algorithm.endswith("burn")
         assert e.work_budget >= e.work_charged or e.reason != "exhausted"
+
+
+def raised(call):
+    """The class of the error `call` raises."""
+    try:
+        call()
+    except uni_db.UniError as error:
+        return type(error)
+    raise AssertionError("no error")
+
+
+DECLARED_TWICE = [
+    (
+        "CALL uni.schema.createEdgeType('NEXT', ['Doc'], ['Doc'], {})",
+        uni_db.UniEdgeTypeAlreadyExistsError,
+    ),
+    (
+        "CREATE EDGE TYPE NEXT (w INT) FROM Doc TO Doc",
+        uni_db.UniEdgeTypeAlreadyExistsError,
+    ),
+    ("CALL uni.schema.createLabel('Doc', {})", uni_db.UniLabelAlreadyExistsError),
+    ("CREATE LABEL Doc (k INT)", uni_db.UniLabelAlreadyExistsError),
+    ("CALL uni.schema.dropIndex('gone')", uni_db.UniIndexNotFoundError),
+    ("DROP INDEX gone", uni_db.UniIndexNotFoundError),
+    (
+        "CALL uni.schema.createEdgeType('LAST', ['Doc'], ['Doc'], {indexes: []})",
+        uni_db.UniInvalidArgumentError,
+    ),
+]
+
+
+def test_what_a_declaration_refuses_is_typed(empty_db):
+    session = empty_db.session()
+    session.run("CREATE LABEL Doc (k INT)")
+    session.run("CREATE EDGE TYPE NEXT (w INT) FROM Doc TO Doc")
+    for statement, expected in DECLARED_TWICE:
+        assert raised(lambda: session.run(statement)) is expected, statement
+    compaction = empty_db.compaction()
+    assert raised(lambda: compaction.compact("Gone")) is uni_db.UniLabelNotFoundError
+    assert raised(lambda: compaction.compact("next")) is uni_db.UniEdgeTypeNotFoundError
+
+
+@pytest.mark.asyncio
+async def test_what_a_declaration_refuses_is_typed_async(async_empty_db):
+    session = async_empty_db.session()
+    await session.run("CREATE LABEL Doc (k INT)")
+    await session.run("CREATE EDGE TYPE NEXT (w INT) FROM Doc TO Doc")
+    for statement, expected in DECLARED_TWICE:
+        with pytest.raises(uni_db.UniError) as caught:
+            await session.run(statement)
+        assert caught.type is expected, statement
+    with pytest.raises(uni_db.UniLabelNotFoundError):
+        await async_empty_db.compaction().compact("Gone")
 
 
 def test_the_errors_python_cannot_trigger_have_their_classes():

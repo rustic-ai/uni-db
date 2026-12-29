@@ -91,6 +91,7 @@ the procedures refuse it with an error naming the alias.
 
 === "Python"
 
+    <!-- doc-run: skip reason="needs a model" -->
     ```python
     import uni_db
 
@@ -447,6 +448,22 @@ MERGE (e:Entity {name: m.text, type: m.type})
 CREATE (m)-[:REFERS_TO]->(e)
 ```
 
+<!-- doc-run: setup
+import uni_db
+
+db = uni_db.Uni.in_memory()
+with db.session().tx() as tx:
+    tx.execute("CREATE (:Mention {text: 'ada', type: 'person'}), (:Entity {name: 'Ada', type: 'person'})")
+    tx.commit()
+with open("resolve.locy", "w") as file:
+    file.write("""
+        CREATE RULE refers_to AS
+        MATCH (m:Mention), (e:Entity)
+        WHERE NOT (m)-[:REFERS_TO]->() AND toLower(m.text) = toLower(e.name)
+        DERIVE (m)-[:REFERS_TO]->(e)
+        DERIVE refers_to
+    """)
+-->
 ```python
 RESOLVE = open("resolve.locy").read()  # the resolution program above
 

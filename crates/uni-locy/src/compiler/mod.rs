@@ -1,6 +1,7 @@
 pub mod dependency;
 pub mod errors;
 pub mod models;
+mod rename;
 mod scope;
 pub mod stratify;
 pub mod typecheck;

@@ -1,5 +1,7 @@
 # Documentation remediation — plan of action
 
+> **State on 2026-12-29:** Shipped in 3.3.0.
+
 > **Status: RESOLVED — historical snapshot as of 2026-08-07.**
 > All five workstreams shipped. §6 below records what landed, the four decisions
 > from §5, and the residuals that a follow-up sweep closed on 2026-08-07. The

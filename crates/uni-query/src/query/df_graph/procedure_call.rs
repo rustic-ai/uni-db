@@ -35,6 +35,7 @@ use crate::query::df_graph::common::{
     arrow_err, compute_plan_properties, concat_accounted, evaluate_simple_expr, exec_err,
     labels_data_type,
 };
+use crate::query::df_graph::mutation_common::in_any_property_schema;
 use crate::query::df_graph::scan::{property_field, resolve_property_type};
 use crate::query::executor::procedure_host::{judge_call, judge_for};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -93,10 +94,12 @@ pub(crate) fn is_node_yield_procedure_static(name: &str) -> bool {
     NODE_YIELD_PROCEDURE_NAMES.contains(&name)
 }
 
-/// Arrow type to assign a search-canonical yield name when the
-/// procedure's signature doesn't declare it explicitly (e.g.
-/// `YIELD distance` against `uni.fts.query`, which has no distance
-/// metric — runtime emits null, planner still needs a type).
+/// Arrow type of a search-canonical yield name, for a path without the
+/// procedure's signature.
+///
+/// A statement that asks a procedure for one it does not declare (`distance`
+/// of `uni.fts.query`) is refused when it is planned
+/// (`QueryPlanner::check_yield_names`).
 pub(crate) fn canonical_search_type(canonical: &str) -> DataType {
     match canonical {
         "distance" => DataType::Float64,
@@ -112,10 +115,15 @@ pub(crate) fn canonical_search_type(canonical: &str) -> DataType {
 /// `<name>._vid + <name> + <name>._labels + <name>.<prop>...`. The
 /// property columns come from the planner-supplied `target_properties`
 /// map (the set of properties accessed downstream of the procedure
-/// call); property types are resolved from any matching label in the
-/// schema since the procedure may emit vertices of any label.
+/// call).
+///
+/// A property has the type that `label`, the label the nodes come from,
+/// declares, and that of any value if it declares none or `label` is not
+/// known. The type another label gives its property of that name says nothing
+/// about these nodes.
 fn expand_node_yield_fields(
     output_name: &str,
+    label: Option<&str>,
     target_properties: &HashMap<String, Vec<String>>,
     graph_ctx: &GraphExecutionContext,
     fields: &mut Vec<Field>,
@@ -134,24 +142,41 @@ fn expand_node_yield_fields(
 
     if let Some(props) = target_properties.get(output_name) {
         let uni_schema = graph_ctx.storage().schema_manager().schema();
+        let label_props = label.and_then(|label| uni_schema.label_properties(label));
         for prop_name in props {
             let col_name = format!("{}.{}", output_name, prop_name);
-            let arrow_type = resolve_property_type(prop_name, None);
-            let resolved_type = uni_schema
-                .properties
-                .values()
-                .find_map(|label_props| {
-                    label_props
-                        .get(prop_name.as_str())
-                        .map(|_| resolve_property_type(prop_name, Some(label_props)))
-                })
-                .unwrap_or(arrow_type);
-            let uni_type = uni_schema
-                .properties
-                .values()
-                .find_map(|label_props| label_props.get(prop_name.as_str()).map(|m| &m.r#type));
-            fields.push(property_field(&col_name, resolved_type, uni_type));
+            let uni_type = label_props
+                .and_then(|props| props.get(prop_name.as_str()))
+                .map(|meta| &meta.r#type);
+            fields.push(property_field(
+                &col_name,
+                resolve_property_type(prop_name, label_props),
+                uni_type,
+            ));
         }
+    }
+}
+
+/// Whether a procedure of `signature` yields nodes, whose columns the call
+/// expands (the search procedures, `uni.create.vNode`).
+fn yields_nodes(signature: &uni_plugin::traits::procedure::ProcedureSignature) -> bool {
+    signature.yields.iter().any(|f| {
+        f.metadata()
+            .get("_yield_kind")
+            .is_some_and(|v| v == "node_vid_source")
+    })
+}
+
+/// The label a search is told to read: the argument its signature calls
+/// `label`, looked up with `argument`.
+fn searched_label(
+    signature: &uni_plugin::traits::procedure::ProcedureSignature,
+    argument: impl Fn(usize) -> Option<Value>,
+) -> Option<String> {
+    let at = signature.args.iter().position(|arg| arg.name == "label")?;
+    match argument(at)? {
+        Value::String(label) => Some(label),
+        _ => None,
     }
 }
 
@@ -321,10 +346,24 @@ impl GraphProcedureCallExec {
         outer_values: HashMap<String, Value>,
         target_properties: HashMap<String, Vec<String>>,
     ) -> Self {
+        // A label that only the run finds out (a compiled argument, a column of
+        // the row a per-row call is planned without) leaves the properties of
+        // the nodes untyped.
+        let constant = |at: usize| match arguments.get(at)? {
+            Expr::Literal(literal) => Some(literal.to_value()),
+            Expr::Parameter(name) => params.get(name).cloned(),
+            Expr::Variable(name) => outer_values.get(name).cloned(),
+            _ => None,
+        };
+        let label = graph_ctx
+            .procedure_registry()
+            .and_then(|registry| registry.resolve_user_procedure(&procedure_name))
+            .and_then(|entry| searched_label(&entry.signature, constant));
         let schema = Self::build_schema(
             &procedure_name,
             &yield_items,
             &target_properties,
+            label.as_deref(),
             &graph_ctx,
         );
         let properties = compute_plan_properties(schema.clone());
@@ -383,6 +422,7 @@ impl GraphProcedureCallExec {
         procedure_name: &str,
         yield_items: &[(String, Option<String>)],
         target_properties: &HashMap<String, Vec<String>>,
+        label: Option<&str>,
         graph_ctx: &GraphExecutionContext,
     ) -> SchemaRef {
         let mut fields = Vec::new();
@@ -390,11 +430,7 @@ impl GraphProcedureCallExec {
         if let Some(registry) = graph_ctx.procedure_registry()
             && let Some(entry) = registry.resolve_user_procedure(procedure_name)
         {
-            let supports_node_yield = entry.signature.yields.iter().any(|f| {
-                f.metadata()
-                    .get("_yield_kind")
-                    .is_some_and(|v| v == "node_vid_source")
-            });
+            let supports_node_yield = yields_nodes(&entry.signature);
 
             for (yield_name, alias) in yield_items {
                 let col_name = alias.as_ref().unwrap_or(yield_name);
@@ -404,6 +440,7 @@ impl GraphProcedureCallExec {
                     if canonical == "node" {
                         expand_node_yield_fields(
                             col_name,
+                            label,
                             target_properties,
                             graph_ctx,
                             &mut fields,
@@ -411,10 +448,9 @@ impl GraphProcedureCallExec {
                         continue;
                     }
                     // Canonical aliasing (e.g. `_vid` → `vid`): look up the
-                    // canonical name in the signature first, then fall back
-                    // to the standard search-canonical type table for
-                    // yields the proc doesn't declare (e.g. `distance`
-                    // against `uni.fts.query`).
+                    // canonical name in the signature. The planner refuses one
+                    // that is not there; its type is the table's for a plan
+                    // built without that check.
                     if let Some(sig_field) = entry
                         .signature
                         .yields
@@ -1102,12 +1138,26 @@ async fn execute_plugin_procedure(
             .await;
     }
 
+    // The callee fills the columns by the label it is given, which the plan may
+    // not have known.
+    let produced = if yields_nodes(&entry.signature) {
+        let label = searched_label(&entry.signature, |at| args.get(at).cloned());
+        GraphProcedureCallExec::build_schema(
+            procedure_name,
+            yield_items,
+            target_properties,
+            label.as_deref(),
+            graph_ctx,
+        )
+    } else {
+        Arc::clone(schema)
+    };
     let mut host =
         crate::query::executor::procedure_host::QueryProcedureHost::from_graph_ctx_with_request(
             graph_ctx,
             target_properties.clone(),
             yield_items.to_vec(),
-            Some(schema.clone()),
+            Some(Arc::clone(&produced)),
         );
     // FU-1 / M11 #6: attach the outer transaction's writer handle so
     // declared `WRITE`-mode procedures (synthesized by
@@ -1134,7 +1184,15 @@ async fn execute_plugin_procedure(
     let stream =
         DeclaredOutputs::new(procedure_name, &entry.signature.yields, named).convert_stream(stream);
 
-    finalize_procedure_stream(stream, procedure_name, yield_items, schema, reservation).await
+    let batch =
+        finalize_procedure_stream(stream, procedure_name, yield_items, &produced, reservation)
+            .await?;
+    match batch {
+        Some(batch) if Arc::ptr_eq(&produced, schema) => Ok(Some(batch)),
+        // Where the plan knew no label, a property is one encoded value.
+        Some(batch) => in_any_property_schema(&batch, schema).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// Completes a procedure's context with the rest of the caller's session

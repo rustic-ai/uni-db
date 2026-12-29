@@ -32,6 +32,7 @@ use uni_store::runtime::writer::Writer;
 use uni_store::storage::manager::StorageManager;
 use uni_xervo::runtime::ModelRuntime;
 
+use crate::query::deep_stack::{self, OnStack};
 use crate::query::df_graph::{DeadlineClock, GraphExecutionContext, L0Context, SharedWarnings};
 use crate::query::executor::procedure::ProcedureRegistry;
 
@@ -508,6 +509,18 @@ impl QueryProcedureHost {
         params: &uni_common::Params,
         mode: ProcedureMode,
     ) -> anyhow::Result<Vec<HashMap<String, uni_common::Value>>> {
+        // The text of the outer statement says nothing of how deep this one is.
+        let stack = deep_stack::bytes_for_statement(cypher);
+        OnStack::new(self.run_inner_query(cypher, params, mode), stack).await
+    }
+
+    /// [`Self::execute_inner_query`], on the stack it is polled with.
+    async fn run_inner_query(
+        &self,
+        cypher: &str,
+        params: &uni_common::Params,
+        mode: ProcedureMode,
+    ) -> anyhow::Result<Vec<HashMap<String, uni_common::Value>>> {
         use uni_store::runtime::property_manager::PropertyManager as PM;
 
         let ast = uni_cypher::parse(cypher)?;
@@ -535,7 +548,7 @@ impl QueryProcedureHost {
             .planner_env()
             .with_schema(self.storage.schema_manager().schema())
             .with_params(crate::query::planner::ParamBinding::bound(params.clone()));
-        let plan = env.finish(env.planner().plan(ast)?);
+        let plan = env.finish(env.planner().plan_statement(ast)?);
         executor.set_planner_env(Arc::new(env));
 
         let prop_manager = if let Some(pm) = &self.property_manager {
@@ -702,7 +715,10 @@ impl QueryProcedureHost {
     ) -> anyhow::Result<Vec<HashMap<String, uni_common::Value>>> {
         let judge = self.judge();
         if judge.is_active() {
-            judge.statement(cypher, &uni_cypher::parse(cypher)?)?;
+            deep_stack::run(deep_stack::bytes_for_statement(cypher), || {
+                judge.statement(cypher, &uni_cypher::parse(cypher)?)?;
+                anyhow::Ok(())
+            })?;
         }
         self.execute_inner_query(cypher, params, ProcedureMode::Read)
             .await

@@ -827,7 +827,7 @@ impl crate::api::UniInner {
         };
         let (ast, _) = split_time_travel(ast.clone());
         let env = self.planner_env(uni_query::ParamBinding::bound(params.clone()), false);
-        match env.planner().plan(ast) {
+        match env.planner().plan_statement(ast) {
             Err(e) => match into_query_error(e, cypher) {
                 UniError::ParameterMissing { .. } => Err(missing),
                 semantic => Err(semantic),

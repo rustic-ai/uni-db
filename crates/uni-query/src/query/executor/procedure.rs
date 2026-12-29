@@ -13,6 +13,7 @@ use uni_plugin::traits::procedure::{ArgNames, ProcedureMode};
 use crate::query::executor::procedure_host::{judge_call, judge_for};
 use uni_store::QueryContext;
 use uni_store::runtime::property_manager::PropertyManager;
+use uni_store::storage::declared_values::DeclaredEntity;
 
 fn success_result(success: bool) -> Result<Vec<HashMap<String, Value>>> {
     Ok(vec![HashMap::from([(
@@ -139,6 +140,20 @@ const BUILTIN_ARGUMENTS: &[(&str, &[&str])] = &[
     ("uni.schema.dropIndex", &["name"]),
     ("uni.schema.dropConstraint", &["name"]),
 ];
+
+/// The first output of the executor built-in `name`, which every one of them
+/// has; `None` for any other name.
+pub(crate) fn builtin_procedure_output(name: &str) -> Option<&'static str> {
+    builtin_procedure_mode(name)?;
+    Some(match name {
+        "uni.admin.compact" => "tables_optimized",
+        "uni.admin.verifyEdgeEndpoints" => "edge_type",
+        "uni.admin.compactionStatus" => "l1_runs",
+        "uni.admin.snapshot.create" | "uni.admin.snapshot.list" => "snapshot_id",
+        "uni.admin.snapshot.restore" | "uni.admin.snapshot.delete" => "status",
+        _ => "success",
+    })
+}
 
 /// Refuses a call of the executor built-in `name` with a number of arguments
 /// it does not take; any other name passes.
@@ -676,6 +691,24 @@ impl Executor {
                 .await;
         }
         check_builtin_procedure_count(name, args.len())?;
+        // Of a name that was dropped, before the change is announced: it
+        // replaces the state of the store.
+        let creates = match name {
+            "uni.schema.createLabel" => Some((DeclaredEntity::Label, "Label name", 1)),
+            "uni.schema.createEdgeType" => Some((DeclaredEntity::EdgeType, "Edge type name", 3)),
+            _ => None,
+        };
+        if let Some((entity, called, config_at)) = creates
+            && let Some(config) = args.get(config_at)
+        {
+            let declared = self
+                .eval_string_arg(&args[0], called, prop_manager, params, ctx)
+                .await?;
+            let config = self
+                .evaluate_expr(config, &HashMap::new(), prop_manager, params, ctx)
+                .await?;
+            super::ddl_procedures::forget_dropped(self, &declared, entity, &config).await?;
+        }
         let _change = if builtin_procedure_mode(name) == Some(ProcedureMode::Schema) {
             Some(self.begin_schema_change().await?)
         } else {

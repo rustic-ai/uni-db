@@ -34,10 +34,13 @@
 
 use crate::query::df_expr::{TranslationContext, VariableKind, cypher_expr_to_df};
 use crate::query::df_graph::ReadSetRecordingExec;
+use crate::query::df_graph::apply::value_to_single_row_array;
 use crate::query::df_graph::bind_fixed_path::BindFixedPathExec;
 use crate::query::df_graph::bind_zero_length_path::BindZeroLengthPathExec;
 use crate::query::df_graph::catalog_scan::{CatalogEdgeScanExec, edge_properties};
-use crate::query::df_graph::common::{identified_by, is_identity_column, owner_of_engine_column};
+use crate::query::df_graph::common::{
+    identified_by, is_identity_column, labels_data_type, owner_of_engine_column,
+};
 use crate::query::df_graph::edge_source_scan::EdgeSourceScanExec;
 use crate::query::df_graph::mutation_common::{
     MutationKind, extended_schema_for_new_vars, new_create_exec, new_merge_exec,
@@ -47,10 +50,12 @@ use crate::query::df_graph::mutation_remove::new_remove_exec;
 use crate::query::df_graph::mutation_set::new_set_exec;
 use crate::query::df_graph::recursive_cte::RecursiveCTEExec;
 use crate::query::df_graph::scan::schemaless_l0_prefilter;
+use crate::query::df_graph::shortest_path::{Expansion, reached_column};
 use crate::query::df_graph::traverse::QppStepFilterSpec;
 use crate::query::df_graph::traverse::{
     GraphVariableLengthTraverseExec, GraphVariableLengthTraverseMainExec,
 };
+use crate::query::df_graph::unwind::field_cell_value;
 use crate::query::df_graph::{
     GraphApplyExec, GraphExecutionContext, GraphExtIdLookupExec, GraphProcedureCallExec,
     GraphScanExec, GraphShortestPathExec, GraphTraverseExec, GraphTraverseMainExec,
@@ -62,7 +67,8 @@ use crate::query::planner::{
     collect_properties_from_plan, projection_columns, reconcile_passthrough_properties,
 };
 use anyhow::{Result, anyhow};
-use arrow_schema::{DataType, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::array::RecordBatch;
 use datafusion::common::JoinType;
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::{Expr as DfExpr, SortExpr as DfSortExpr};
@@ -79,16 +85,19 @@ use datafusion::physical_plan::udaf::AggregateFunctionExpr;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::prelude::SessionContext;
 use parking_lot::RwLock;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use uni_algo::algo::AlgorithmRegistry;
+use uni_common::Value;
 use uni_common::core::schema::{PropertyMeta, Schema as UniSchema};
 use uni_common::semantics::{KeyDomain, key_domain};
 use uni_cypher::ast::{
     CypherLiteral, Direction as AstDirection, Expr, Pattern, PatternElement, SortItem,
 };
 use uni_cypher::visit::{reads_of, unbound_name};
+use uni_query_functions::row_eval;
 use uni_store::runtime::l0::L0Buffer;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::storage::direction::Direction;
@@ -410,6 +419,95 @@ fn tag_optional_source(
     }
 }
 
+/// The input of a shortest path search, one end of which any node may be.
+///
+/// The logical plan crosses the rows that bind the one end with a scan of every
+/// node for the other. The search finds the nodes it reaches by itself, so the
+/// product is not built.
+struct OpenEnd<'a> {
+    /// The rows that bind the other end.
+    rows: LogicalPlan,
+    /// The scan of every node.
+    nodes: &'a LogicalPlan,
+    /// Which end `rows` bind.
+    expansion: Expansion,
+}
+
+impl<'a> OpenEnd<'a> {
+    /// The open end of the search over `input`, if it has one.
+    ///
+    /// A scan with a filter is none: it may leave few nodes, and a search for
+    /// those stops when it has found them. Of two open ends it is the target.
+    fn of(input: &'a LogicalPlan, source: &str, target: &str) -> Option<Self> {
+        // The rows keep what they carry; the scan of nodes reads what is asked
+        // of it and needs no narrowing.
+        if let LogicalPlan::DropColumns { input, unread } = input {
+            let mut end = Self::of(input, source, target)?;
+            end.rows = LogicalPlan::DropColumns {
+                input: Box::new(end.rows),
+                unread: unread.clone(),
+            };
+            return Some(end);
+        }
+        let LogicalPlan::CrossJoin { left, right } = input else {
+            return None;
+        };
+        let every_node = |plan: &LogicalPlan, end: &str| matches!(plan, LogicalPlan::ScanAll { variable, filter: None, .. } if variable == end);
+        if source == target {
+            return None;
+        }
+        if every_node(right, target) {
+            return Some(Self {
+                rows: (**left).clone(),
+                nodes: right,
+                expansion: Expansion::FromSource,
+            });
+        }
+        if every_node(right, source) {
+            return Some(Self {
+                rows: (**left).clone(),
+                nodes: right,
+                expansion: Expansion::FromTarget,
+            });
+        }
+        // The source is scanned first, so a scan of the target lies above it.
+        if every_node(left, source) {
+            return Some(Self {
+                rows: (**right).clone(),
+                nodes: left,
+                expansion: Expansion::FromTarget,
+            });
+        }
+        let (entering, unread) = match &**left {
+            LogicalPlan::DropColumns { input, unread } => (&**input, Some(unread)),
+            entering => (entering, None),
+        };
+        match entering {
+            LogicalPlan::CrossJoin {
+                left: rows,
+                right: nodes,
+            } if every_node(nodes, source) => {
+                let mut rows = (**rows).clone();
+                if let Some(unread) = unread {
+                    rows = LogicalPlan::DropColumns {
+                        input: Box::new(rows),
+                        unread: unread.clone(),
+                    };
+                }
+                Some(Self {
+                    rows: LogicalPlan::CrossJoin {
+                        left: Box::new(rows),
+                        right: right.clone(),
+                    },
+                    nodes,
+                    expansion: Expansion::FromTarget,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Whether an aggregate's result is unchanged by duplicate input rows.
 ///
 /// True for any `DISTINCT` aggregate and for `min` / `max`; an aggregate with
@@ -452,6 +550,95 @@ fn is_edge_property(needed: &str) -> bool {
         needed,
         "*" | STRUCT_ONLY_SENTINEL | EDGE_IDENTITY | NODE_IDENTITY
     )
+}
+
+/// The columns of `row`, an outer row, as a scan would give its `entities`.
+///
+/// An entity the enclosing statement has written is one encoded value, with
+/// its identity beside it: it has no column for a property, and its labels or
+/// type are encoded too. One the statement hands on whole, as `COUNT { WITH n AS
+/// m .. }` does, holds in its struct the properties nothing reads by name out
+/// there. A subquery body reads a node or relationship by columns, so those it
+/// needs (`all_properties`) and the row lacks are taken off the value.
+///
+/// # Errors
+///
+/// Fails if a cell cannot be read, or its new column cannot hold it.
+fn with_written_properties(
+    row: RecordBatch,
+    entities: &[&str],
+    all_properties: &HashMap<String, HashSet<String>>,
+) -> Result<RecordBatch> {
+    let schema = row.schema();
+    let encoded = |name: &str| {
+        schema
+            .index_of(name)
+            .ok()
+            .filter(|&i| schema.field(i).data_type() == &DataType::LargeBinary)
+    };
+    let whole = |name: &str| {
+        encoded(name).or_else(|| {
+            let at = schema.index_of(name).ok()?;
+            let DataType::Struct(fields) = schema.field(at).data_type() else {
+                return None;
+            };
+            crate::query::df_graph::common::property_container(fields).map(|_| at)
+        })
+    };
+    let written: Vec<(&str, usize)> = entities
+        .iter()
+        .filter_map(|&e| Some((e, whole(e)?)))
+        .collect();
+    if written.is_empty() || row.num_rows() != 1 {
+        return Ok(row);
+    }
+
+    let mut fields: Vec<Arc<Field>> = schema.fields().to_vec();
+    let mut columns = row.columns().to_vec();
+    for (entity, at) in written {
+        for (column, data_type) in [("_labels", labels_data_type()), ("_type", DataType::Utf8)] {
+            let name = format!("{entity}.{column}");
+            if let Some(i) = encoded(&name) {
+                let value = field_cell_value(schema.field(i), row.column(i).as_ref(), 0)?;
+                let field = Field::new(name, data_type, true);
+                columns[i] = value_to_single_row_array(&value, &field)?;
+                fields[i] = Arc::new(field);
+            }
+        }
+        let mut needed: Vec<&String> = all_properties
+            .get(entity)
+            .into_iter()
+            .flatten()
+            .filter(|p| *p != WITH_PASSTHROUGH_SENTINEL && is_edge_property(p))
+            .filter(|p| schema.index_of(&format!("{entity}.{p}")).is_err())
+            .collect();
+        if needed.is_empty() {
+            continue;
+        }
+        let value = Cow::Owned(field_cell_value(
+            schema.field(at),
+            row.column(at).as_ref(),
+            0,
+        )?);
+        needed.sort_unstable();
+        for property in needed {
+            let field = Field::new(format!("{entity}.{property}"), DataType::LargeBinary, true)
+                .with_metadata(HashMap::from([(
+                    "cv_encoded".to_string(),
+                    "true".to_string(),
+                )]));
+            let held = row_eval::node::property(&value, property)?;
+            columns.push(value_to_single_row_array(
+                held.as_deref().unwrap_or(&Value::Null),
+                &field,
+            )?);
+            fields.push(Arc::new(field));
+        }
+    }
+    Ok(RecordBatch::try_new(
+        Arc::new(Schema::new(fields)),
+        columns,
+    )?)
 }
 
 /// Whether a traversal must publish [`COL_FWD`] so the edge struct can carry
@@ -1218,6 +1405,7 @@ impl HybridPhysicalPlanner {
         let logical_rewritten = merge_unwind_in_filters(self.decorrelate(logical), &self.params);
         // Last, so no pass above has to see through the nodes it adds.
         let logical_rewritten = crate::query::planner::drop_unread_columns(logical_rewritten);
+        self.warn_of_tests_no_node_passes(&logical_rewritten);
 
         // Collect all properties needed anywhere in the plan tree. Resolves
         // WITH-passthrough markers (issue #134 family), records which UNWIND
@@ -1385,6 +1573,7 @@ impl HybridPhysicalPlanner {
         let started = std::time::Instant::now();
         // Same pre-pass as `plan()` — see commentary there.
         let logical_rewritten = merge_unwind_in_filters(self.decorrelate(logical), &self.params);
+        self.warn_of_tests_no_node_passes(&logical_rewritten);
         let mut all_properties = collect_properties_from_plan(&logical_rewritten);
         for (var, props) in extra_properties {
             all_properties.entry(var).or_default().extend(props);
@@ -1465,6 +1654,24 @@ impl HybridPhysicalPlanner {
         self.multiplicity_insensitive
             .store(inherited, Ordering::Relaxed);
         planned
+    }
+
+    /// Warns of each test for a plugin's label on a node of a pattern without
+    /// a label, which reads stored nodes only.
+    ///
+    /// Here rather than when the statement is planned, so that a cached plan
+    /// warns too.
+    fn warn_of_tests_no_node_passes(&self, logical: &LogicalPlan) {
+        let env = self.graph_ctx.planner_env();
+        for (variable, label) in crate::query::planner::tests_no_node_passes(logical, env) {
+            let node = uni_common::core::names::as_written(&variable);
+            self.graph_ctx
+                .push_warning(crate::types::QueryWarning::Other(format!(
+                    "`{node}:{label}` holds for no row: a plugin serves the label `{label}`, and \
+                     a pattern without a label reads stored nodes only. To read the plugin's \
+                     nodes, write the label in the pattern: `({node}:{label})`"
+                )));
+        }
     }
 
     /// Warns of the names `logical` reads by that the catalog has only in
@@ -3153,6 +3360,7 @@ impl HybridPhysicalPlanner {
             }
         };
         let body_logical = merge_unwind_in_filters(body_logical, &self.params);
+        self.warn_of_tests_no_node_passes(&body_logical);
         let body_properties = Self::properties_for(&body_logical);
         let body_plan = match self.plan_internal(&body_logical, &body_properties) {
             Ok(plan) => single(plan),
@@ -3665,32 +3873,17 @@ impl HybridPhysicalPlanner {
                 })?;
             let label_name = entry.name.as_str();
             let properties = self.resolve_properties(variable, label_name, all_properties);
-            let pushdown_filters: Vec<datafusion::logical_expr::Expr> = filter
-                .map(|f| -> Result<Vec<_>> {
-                    let ctx = crate::query::df_expr::TranslationContext {
-                        statement_time: self.graph_ctx.statement_time(),
-                        parameters: self.params.clone(),
-                        outer_values: self.outer_values.clone(),
-                        ..Default::default()
-                    };
-                    let df = crate::query::df_expr::cypher_expr_to_df(f, Some(&ctx))?;
-                    Ok(vec![df])
-                })
-                .transpose()?
-                .unwrap_or_default();
             let exec = crate::query::df_graph::catalog_scan::CatalogVertexScanExec::try_new(
                 entry.table,
                 label_id,
                 label_name.to_string(),
                 variable.to_string(),
                 properties,
-                pushdown_filters,
-                None, // limit-pushdown is applied at a higher layer for now
             )?;
-            let mut plan: Arc<dyn ExecutionPlan> = Arc::new(exec);
-            // Re-apply the Cypher filter as a top-level FilterExec for
-            // safety (the catalog table may have ignored the pushdown).
-            plan = self.apply_scan_filter(plan, variable, filter, Some(label_name))?;
+            // The table is not told of the filter: the position of a row in the
+            // whole scan is part of the node's id.
+            let plan =
+                self.apply_scan_filter(Arc::new(exec), variable, filter, Some(label_name))?;
             // SSI read-set: deliberately NOT recorded. A virtual (catalog-backed)
             // label is read-only — CREATE/SET/DELETE on it is rejected at both
             // planner and runtime — so no uni transaction can ever write a
@@ -3699,6 +3892,7 @@ impl HybridPhysicalPlanner {
             // ≥ 0xFF00…), disjoint from real vids, so recording it could only add
             // never-matching keys (and risk a false abort if the spaces ever
             // overlapped). Excluding it is the sound choice, not a gap.
+            let plan = self.add_wildcard_structural_projection(plan, variable, all_properties)?;
             return self.wrap_optional(plan, optional);
         }
 
@@ -4256,14 +4450,11 @@ impl HybridPhysicalPlanner {
         // its own vid space (encoded with the per-label id), so the unioned
         // stream is well-formed.
         let virtual_side =
-            self.build_virtual_union_scan(&virtual_labels, variable, filter, all_properties)?;
+            self.build_virtual_union_scan(&virtual_labels, variable, all_properties)?;
 
         // All-virtual: no native filter to apply.
         if native_labels.is_empty() {
-            // Re-apply the Cypher filter as a top-level FilterExec for safety
-            // (catalog tables may ignore pushdowns). The per-leaf scans already
-            // ran the filter; this is harmless and keeps semantics consistent
-            // with `plan_scan`'s single-virtual branch.
+            // As in `plan_scan`, the tables are not told of the filter.
             let plan = self.apply_scan_filter(virtual_side, variable, filter, None)?;
             return self.wrap_optional(plan, optional);
         }
@@ -4298,23 +4489,8 @@ impl HybridPhysicalPlanner {
         &self,
         virtual_labels: &[(String, u16)],
         variable: &str,
-        filter: Option<&Expr>,
         all_properties: &HashMap<String, HashSet<String>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let pushdown_filters: Vec<DfExpr> = filter
-            .map(|f| -> Result<Vec<_>> {
-                let ctx = crate::query::df_expr::TranslationContext {
-                    statement_time: self.graph_ctx.statement_time(),
-                    parameters: self.params.clone(),
-                    outer_values: self.outer_values.clone(),
-                    ..Default::default()
-                };
-                let df = crate::query::df_expr::cypher_expr_to_df(f, Some(&ctx))?;
-                Ok(vec![df])
-            })
-            .transpose()?
-            .unwrap_or_default();
-
         let mut scans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(virtual_labels.len());
         for (label_name, label_id) in virtual_labels {
             let entry = self
@@ -4334,8 +4510,6 @@ impl HybridPhysicalPlanner {
                 label_name.clone(),
                 variable.to_string(),
                 properties,
-                pushdown_filters.clone(),
-                None,
             )?;
             scans.push(Arc::new(exec));
         }
@@ -4436,19 +4610,14 @@ impl HybridPhysicalPlanner {
             })?;
         let label_name = entry.name.as_str();
         let properties = self.resolve_properties(target_variable, label_name, all_properties);
-        // The catalog provider may ignore pushdown predicates, but the
-        // traverse output already constrains rows by `_vid`, so we don't
-        // need to forward the original target-filter again here. The
-        // outer `target_filter` FilterExec at the end of `plan_traverse`
-        // will re-apply.
+        // The outer `target_filter` FilterExec at the end of `plan_traverse`
+        // applies the filter on the target.
         let catalog_exec = crate::query::df_graph::catalog_scan::CatalogVertexScanExec::try_new(
             entry.table,
             target_label_id,
             label_name.to_string(),
             target_variable.to_string(),
             properties,
-            Vec::new(),
-            None,
         )?;
         let catalog_plan: Arc<dyn ExecutionPlan> = Arc::new(catalog_exec);
 
@@ -5312,8 +5481,6 @@ impl HybridPhysicalPlanner {
             entry.name.as_str(),
             entry.name.as_str(),
             read,
-            Vec::new(),
-            None,
         )?;
         Ok(VirtualEdges {
             type_name: entry.name.as_str().into(),
@@ -5643,12 +5810,39 @@ impl HybridPhysicalPlanner {
         optional_pattern_vars: &HashSet<String>,
         all_properties: &HashMap<String, HashSet<String>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        // A map with per-row values may read the open end, so its rows need it.
+        let open_end = if edge_row_conditions.is_empty() {
+            OpenEnd::of(input, source_variable, target_variable)
+        } else {
+            None
+        };
+        // Under OPTIONAL MATCH an end that was bound before the clause is part
+        // of the entering row, and each of those rows wants an answer.
+        let open_end = open_end.filter(|end| {
+            let open = match end.expansion {
+                Expansion::FromSource => target_variable,
+                Expansion::FromTarget => source_variable,
+            };
+            !optional || optional_pattern_vars.contains(open)
+        });
+        let input = open_end.as_ref().map_or(input, |end| &end.rows);
         let input_plan =
             self.plan_optional_input(input, optional, optional_pattern_vars, all_properties)?;
 
-        let adj_direction = convert_direction(direction);
-        let source_col = format!("{}._vid", source_variable);
-        let target_col = format!("{}._vid", target_variable);
+        let mut adj_direction = convert_direction(direction);
+        let mut source_col = format!("{}._vid", source_variable);
+        let mut target_col = format!("{}._vid", target_variable);
+        if let Some(end) = &open_end
+            && end.expansion == Expansion::FromTarget
+        {
+            std::mem::swap(&mut source_col, &mut target_col);
+            adj_direction = match adj_direction {
+                Direction::Outgoing => Direction::Incoming,
+                Direction::Incoming => Direction::Outgoing,
+                Direction::Both => Direction::Both,
+            };
+        }
+        let open_col = target_col.clone();
 
         // An inline property map is always a conjunction of equalities, which
         // is exactly what this extractor supports — the same conversion the
@@ -5675,7 +5869,7 @@ impl HybridPhysicalPlanner {
                 .collect::<Result<Vec<_>>>()?
         };
 
-        Ok(Arc::new(GraphShortestPathExec::new(
+        let search = GraphShortestPathExec::new(
             input_plan,
             source_col,
             target_col,
@@ -5690,7 +5884,70 @@ impl HybridPhysicalPlanner {
             edge_property_conditions,
             row_conditions,
             optional,
-        )))
+        );
+        let Some(end) = open_end else {
+            return Ok(Arc::new(search));
+        };
+        let nodes = self.plan_internal(end.nodes, all_properties)?;
+        Self::join_reached(
+            nodes,
+            &open_col,
+            Arc::new(search.expanding(end.expansion)),
+            &reached_column(path_variable),
+            optional,
+        )
+    }
+
+    /// Joins `nodes` to the rows of an expanding `search` by the vertex each
+    /// of them reached, and drops the column that names it.
+    ///
+    /// A row that reached nothing stays, without a node, when `optional`.
+    fn join_reached(
+        nodes: Arc<dyn ExecutionPlan>,
+        node_column: &str,
+        search: Arc<dyn ExecutionPlan>,
+        reached_column: &str,
+        optional: bool,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        use datafusion::common::NullEquality;
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_plan::PhysicalExpr;
+        use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+
+        let column = |plan: &Arc<dyn ExecutionPlan>, name: &str| -> Result<Arc<dyn PhysicalExpr>> {
+            Ok(Arc::new(Column::new_with_schema(name, &plan.schema())?))
+        };
+        let on = vec![(
+            column(&nodes, node_column)?,
+            column(&search, reached_column)?,
+        )];
+        let join = HashJoinExec::try_new(
+            nodes,
+            search,
+            on,
+            None,
+            &if optional {
+                JoinType::Right
+            } else {
+                JoinType::Inner
+            },
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?;
+        let kept: Vec<(Arc<dyn PhysicalExpr>, String)> = join
+            .schema()
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| field.name() != reached_column)
+            .map(|(i, field)| {
+                let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), i));
+                (column, field.name().clone())
+            })
+            .collect();
+        Ok(Arc::new(ProjectionExec::try_new(kept, Arc::new(join))?))
     }
 
     /// Plans the input of a step, tagging the rows entering its clause when the
@@ -6262,11 +6519,13 @@ impl HybridPhysicalPlanner {
 
         // The body's scans read what the join condition names of them.
         let mut properties = all_properties.clone();
-        let reads = crate::query::planner::collect_properties_from_plan(&LogicalPlan::Filter {
+        let joined = LogicalPlan::Filter {
             input: Box::new(body.clone()),
             predicate: condition.clone(),
             optional_variables: HashSet::new(),
-        });
+        };
+        self.warn_of_tests_no_node_passes(&joined);
+        let reads = crate::query::planner::collect_properties_from_plan(&joined);
         for (variable, names) in reads {
             properties.entry(variable).or_default().extend(names);
         }
@@ -8227,6 +8486,59 @@ impl HybridPhysicalPlanner {
         Ok((project(left)?, project(right)?))
     }
 
+    /// Plans one side of a union.
+    ///
+    /// A bare scan is there only as one label of `(n:A|B)`. Where a plugin serves
+    /// one of those, the others are read from the main table, so the plugin's
+    /// nodes get the columns of that scan. The clauses of a `UNION` end with a
+    /// projection.
+    fn plan_union_branch(
+        &self,
+        branch: &LogicalPlan,
+        all_properties: &HashMap<String, HashSet<String>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let LogicalPlan::Scan {
+            label_id,
+            variable,
+            filter,
+            optional,
+            ..
+        } = branch
+        else {
+            return self.plan_internal(branch, all_properties);
+        };
+        if !uni_common::core::schema::is_virtual_label_id(*label_id) {
+            return self.plan_internal(branch, all_properties);
+        }
+        self.warn_of_names_in_other_case(branch);
+        let entry = self
+            .plugin_registry
+            .virtual_label_by_id(*label_id)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Virtual label id {label_id:#x} has no registered CatalogTable; \
+                     the originating CatalogProvider may have been deregistered \
+                     after the plan was cached"
+                )
+            })?;
+        let (properties, need_full) = Self::resolve_schemaless_properties(variable, all_properties);
+        let scan = crate::query::df_graph::catalog_scan::CatalogVertexScanExec::try_new_untyped(
+            entry.table,
+            *label_id,
+            entry.name.as_str(),
+            variable.as_str(),
+            &properties,
+        )?;
+        self.finalize_schemaless_scan(
+            Arc::new(scan),
+            variable,
+            filter.as_ref(),
+            *optional,
+            &properties,
+            need_full,
+        )
+    }
+
     /// Plan a union operation.
     fn plan_union(
         &self,
@@ -8235,8 +8547,8 @@ impl HybridPhysicalPlanner {
         all: bool,
         all_properties: &HashMap<String, HashSet<String>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let left_plan = self.plan_internal(left, all_properties)?;
-        let right_plan = self.plan_internal(right, all_properties)?;
+        let left_plan = self.plan_union_branch(left, all_properties)?;
+        let right_plan = self.plan_union_branch(right, all_properties)?;
 
         // Narrow each branch to the columns the query actually projects.
         //
@@ -8787,7 +9099,7 @@ impl HybridPhysicalPlanner {
             })
             .map(|(i, _)| i)
             .collect();
-        let columns = row.project(&indices)?;
+        let columns = with_written_properties(row.project(&indices)?, &entities, all_properties)?;
         let entity_plan = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
             &[vec![columns.clone()]],
             columns.schema(),
@@ -9635,6 +9947,9 @@ fn resolve_column_indices(
 }
 
 /// Resolve BEST BY criteria from `(Expr, ascending)` pairs to `SortCriterion` values.
+///
+/// Each is a column of `schema` by its exact name; the Locy planner projects a
+/// criterion that is not one of the YIELD columns.
 fn resolve_best_by_criteria(
     schema: &arrow_schema::SchemaRef,
     criteria: &[(Expr, bool)],
@@ -9642,42 +9957,17 @@ fn resolve_best_by_criteria(
     criteria
         .iter()
         .map(|(expr, ascending)| {
-            // Extract candidate column names — try property name first (short),
-            // then full "var.prop" form, then variable name.
-            let candidates: Vec<String> = match expr {
-                Expr::Property(base, prop) => {
-                    if let Expr::Variable(var) = base.as_ref() {
-                        vec![prop.clone(), format!("{}.{}", var, prop)]
-                    } else {
-                        vec![prop.clone()]
-                    }
-                }
-                Expr::Variable(name) => {
-                    let short = name.rsplit('.').next().unwrap_or(name).to_string();
-                    if short != *name {
-                        vec![name.clone(), short]
-                    } else {
-                        vec![name.clone()]
-                    }
-                }
-                _ => {
-                    return Err(anyhow::anyhow!(
-                        "BEST BY criteria must be variable or property access"
-                    ));
-                }
+            let Expr::Variable(column) = expr else {
+                return Err(anyhow::anyhow!(
+                    "a BEST BY criterion is no column of its input"
+                ));
             };
-            let col_index = candidates
-                .iter()
-                .find_map(|name| schema.index_of(name).ok())
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "BEST BY column '{}' not found",
-                        candidates.first().unwrap_or(&String::new())
-                    )
-                })?;
+            let col_index = schema
+                .index_of(column)
+                .map_err(|_| anyhow::anyhow!("BEST BY column '{column}' not found"))?;
             Ok(super::df_graph::locy_best_by::SortCriterion {
                 col_index,
-                column: schema.field(col_index).name().clone(),
+                column: column.clone(),
                 ascending: *ascending,
                 nulls_first: false, // NULLS LAST is Locy default
             })
@@ -12299,8 +12589,9 @@ struct JoinKeyPair {
 ///
 /// 1. One dtype that has a [`key_domain`] → keys used as they are: its cells
 ///    are the same exactly when the values are equal.
-/// 2. Two integer dtypes → both cast to `Int64`. Exact: a `UInt64` above
-///    `i64::MAX` becomes a null key, and no `Int64` can equal it.
+/// 2. Two integer dtypes → both as `Int64`. Exact: a `UInt64` is the id of a
+///    node or relationship and keeps its bits, as `id()` reads it. The id of a
+///    plugin's node has the top bit set, which a cast refuses.
 /// 3. Two string dtypes → both cast to `LargeUtf8`. Exact.
 /// 4. Any other pairing whose values can be equal ([`bucketable`]) → both
 ///    wrapped in `_cypher_join_key`, a bucket key under which equal values
@@ -12340,7 +12631,15 @@ fn unify_join_key_types(
     match (key_domain(&l_dt), key_domain(&r_dt)) {
         (Some(_), Some(_)) if l_dt == r_dt => return exact(left, right),
         (Some(KeyDomain::Integer), Some(KeyDomain::Integer)) => {
-            return exact(cast(left, DataType::Int64), cast(right, DataType::Int64));
+            let signed = |expr, dt: &DataType| match dt {
+                DataType::UInt64 => wrap_with_unary_udf(
+                    expr,
+                    Arc::new(crate::query::df_udfs::create_id_udf()),
+                    DataType::Int64,
+                ),
+                _ => cast(expr, DataType::Int64),
+            };
+            return exact(signed(left, &l_dt), signed(right, &r_dt));
         }
         (Some(KeyDomain::Text), Some(KeyDomain::Text)) => {
             return exact(

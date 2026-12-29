@@ -130,15 +130,15 @@ The five pillars run on a unified substrate — one process, one data model, one
 
 ## Performance
 
-Cognitive operations need to be fast enough for an agent's decision loop. Indicative numbers from internal benchmarks — see the [Benchmarks](internals/benchmarks.md) doc for methodology.
+Uni runs in your process, so a query costs no network round-trip. How long one takes depends on your data, your hardware and your indexes. As one point of reference, vector search over one million 128-dimensional vectors (SIFT-1M, k=10, one query at a time):
 
-| Operation | Latency |
-|---|---|
-| Point lookup (indexed) | 2–5 ms |
-| Structured memory traversal (1-hop, cached) | 4–8 ms |
-| Associative recall (vector KNN, k=10) | 1–3 ms |
-| Aggregation over 1M rows | 50–200 ms |
-| Memory update (batch insert, 10K nodes) | 5–10 ms |
+| Search | Recall@10 | Queries per second |
+|---|---:|---:|
+| IVF-PQ, `nprobes=64`, `refine_factor=20` | 0.992 | 49.1 |
+| HNSW, `ef_search=50` | 0.980 | 32.6 |
+| Exact scan of every vector | 1.000 | 6.3 |
+
+Measured on 2026-08-25 on an Intel Core Ultra 9 185H, with `crates/uni/benches/ann_pareto.rs`; the [full report](https://github.com/rustic-ai/uni-db/blob/main/docs/perf/ann-2026-08-25.md) has the method and its limits. [Benchmarks](internals/benchmarks.md) covers queries, writes and graph algorithms, and how to run the suite on your own machine.
 
 [Performance Tuning](guides/performance-tuning.md) | [Benchmarks](internals/benchmarks.md)
 
@@ -149,7 +149,8 @@ Cognitive operations need to be fast enough for an agent's decision loop. Indica
 1. [Install Uni](getting-started/installation.md)
 2. [Quick Start](getting-started/quickstart.md) — create a graph, define rules, and run your first simulation in five minutes
 3. [Programming Guide](getting-started/programming-guide.md) — Rust and Python APIs in depth
-4. [AI Agent Skill](guides/ai-skill.md) — give your agent structured reasoning capabilities
+4. [Upgrading](guides/upgrading.md) — what to check before you open a store written by an earlier release ([release notes](release-notes.md))
+5. [AI Agent Skill](guides/ai-skill.md) — give your agent structured reasoning capabilities
 
 ---
 

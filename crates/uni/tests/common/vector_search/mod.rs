@@ -2,6 +2,7 @@ pub mod cypher_vector;
 pub mod fts_integration;
 pub mod fts_query_syntax;
 pub mod fts_stop_words;
+pub mod full_text_build_reported_resilience;
 pub mod hybrid_query;
 pub mod index_build_reported_resilience;
 pub mod index_metric;

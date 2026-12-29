@@ -78,6 +78,13 @@ GUARDS: list[tuple[str, list[str], str]] = [
         [sys.executable, "scripts/ci/check_doc_symbols.py"],
         "fix the doc, or add the method to bindings/uni-db/uni_db/__init__.pyi",
     ),
+    # The pages that list every procedure, function and error are written by
+    # hand, so a new or renamed one has to fail here until its page has it.
+    (
+        "reference pages",
+        [sys.executable, "scripts/ci/check_reference_pages.py"],
+        "correct website/docs/reference/{procedures,functions,errors}.md",
+    ),
     # The guards above all compare Python to Python, so a Rust field or error
     # variant that never got bound is invisible to them -- which is how
     # `config({"ssi_enabled": False})` came to be accepted and ignored. This

@@ -145,6 +145,8 @@ MUST_REPORT = [
     "binding-lock: `short` at bindings/uni-db/src/builders.rs:6",
     "binding-lock: `pl` at bindings/uni-db/src/builders.rs:7",
     "binding-lock: allowlisted `live` is no longer a mutex in bindings/uni-db/src/sync_api.rs",
+    # binding-future.
+    "binding-future: `tokio::future_into_py` at bindings/uni-db/src/builders.rs:23",
     # pyclass-borrow.
     "pyclass-borrow: `commit` at bindings/uni-db/src/sync_api.rs:4",
     "pyclass-borrow: `run` at bindings/uni-db/src/sync_api.rs:8",
@@ -304,6 +306,8 @@ MUST_NOT_REPORT = [
     "binding-lock: `in_unit_test`",
     "bindings/uni-db/src/shared.rs",
     "binding-lock: `lazy` at bindings/uni-db/src/types.rs",
+    # binding-future: the counted call passes.
+    "bindings/uni-db/src/builders.rs:27",
     # pyclass-borrow: prose, a refused borrow, a setter that does not detach.
     "bindings/uni-db/src/sync_api.rs:18",
     "bindings/uni-db/src/sync_api.rs:20",

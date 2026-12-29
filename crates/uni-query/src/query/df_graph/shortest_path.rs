@@ -39,6 +39,17 @@
 //! `WHERE b.x < 20` is applied by the planner to the target's scan, before the
 //! cross join, so the operator sees only the qualifying targets.
 //!
+//! # An end that any node may be
+//!
+//! A pair needs both its ends bound, so an end without a label or a value is a
+//! scan of every node, crossed with the rows that enter. Where that is all that
+//! is known of an end, the planner does not build that product. It runs this
+//! operator over the entering rows alone ([`GraphShortestPathExec::expanding`]):
+//! the search from the other end goes on until it reaches nothing new, one row
+//! comes out for each vertex reached, and the scan is joined to
+//! `{path}._reached`. The search runs against the pattern's direction when the
+//! open end is the source.
+//!
 //! # A pair with no path
 //!
 //! Under a mandatory MATCH the operator drops it, as openCypher does. Under an
@@ -147,6 +158,9 @@ pub struct GraphShortestPathExec {
     /// no path as a NULL-path row (true) or drop it (false).
     optional: bool,
 
+    /// Set when the input binds one end only; see [`Self::expanding`].
+    expansion: Option<Expansion>,
+
     /// Graph execution context.
     graph_ctx: Arc<GraphExecutionContext>,
 
@@ -158,6 +172,20 @@ pub struct GraphShortestPathExec {
 
     /// Execution metrics.
     metrics: ExecutionPlanMetricsSet,
+}
+
+/// Which end of the pattern the rows entering an expansion bind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expansion {
+    /// The source: every target it reaches is a match.
+    FromSource,
+    /// The target: every source that reaches it is a match.
+    FromTarget,
+}
+
+/// The column of the vertex an expansion reached, for the path `path_variable`.
+pub fn reached_column(path_variable: &str) -> String {
+    format!("{path_variable}._reached")
 }
 
 impl fmt::Debug for GraphShortestPathExec {
@@ -175,6 +203,7 @@ impl fmt::Debug for GraphShortestPathExec {
             .field("edge_property_conditions", &self.edge_property_conditions)
             .field("row_conditions", &self.row_conditions)
             .field("optional", &self.optional)
+            .field("expansion", &self.expansion)
             .finish()
     }
 }
@@ -220,7 +249,12 @@ impl GraphShortestPathExec {
         let target_column = target_column.into();
         let path_variable = path_variable.into();
 
-        let schema = Self::build_schema(input.schema(), &path_variable, step_variable.as_deref());
+        let schema = Self::build_schema(
+            input.schema(),
+            &path_variable,
+            step_variable.as_deref(),
+            false,
+        );
         let properties = compute_plan_properties(schema.clone());
 
         Self {
@@ -237,6 +271,7 @@ impl GraphShortestPathExec {
             edge_property_conditions,
             row_conditions,
             optional,
+            expansion: None,
             graph_ctx,
             schema,
             properties,
@@ -244,17 +279,54 @@ impl GraphShortestPathExec {
         }
     }
 
+    /// Emits a row for every vertex the bound end reaches, or is reached from.
+    ///
+    /// The input has no column for the other end; the output has its vid in
+    /// [`reached_column`], after the input's columns. An entering row that
+    /// reaches nothing, a NULL end included, is dropped, or kept with a NULL
+    /// path and a NULL vid when the pattern is optional.
+    ///
+    /// With [`Expansion::FromTarget`] the plan is the one [`Self::new`] makes
+    /// for the search as it runs: `source_column` is the pattern's target, and
+    /// `direction` is against the pattern's. The paths still come out in the
+    /// pattern's order.
+    ///
+    /// A map with per-row values may name the other end, so it cannot be
+    /// combined with this.
+    #[must_use]
+    pub fn expanding(mut self, expansion: Expansion) -> Self {
+        debug_assert!(self.row_conditions.is_empty());
+        self.schema = Self::build_schema(
+            self.input.schema(),
+            &self.path_variable,
+            self.step_variable.as_deref(),
+            true,
+        );
+        self.properties = compute_plan_properties(Arc::clone(&self.schema));
+        self.expansion = Some(expansion);
+        self
+    }
+
     /// Build output schema.
     fn build_schema(
         input_schema: SchemaRef,
         path_variable: &str,
         step_variable: Option<&str>,
+        expanding: bool,
     ) -> SchemaRef {
         let mut fields: Vec<Field> = input_schema
             .fields()
             .iter()
             .map(|f| f.as_ref().clone())
             .collect();
+
+        if expanding {
+            fields.push(Field::new(
+                reached_column(path_variable),
+                DataType::UInt64,
+                true, // Nullable - null when nothing is reached
+            ));
+        }
 
         // Add the proper path struct column (nodes + relationships)
         fields.push(crate::query::df_graph::common::build_path_struct_field(
@@ -290,6 +362,11 @@ impl DisplayAs for GraphShortestPathExec {
             "GraphShortestPathExec: {} -> {} via {:?} ({})",
             self.source_column, self.target_column, self.edge_type_ids, mode
         )?;
+        match self.expansion {
+            Some(Expansion::FromSource) => write!(f, " to every node reached")?,
+            Some(Expansion::FromTarget) => write!(f, " from every node reached, reversed")?,
+            None => {}
+        }
         if self.optional {
             write!(f, " optional")?;
         }
@@ -324,7 +401,7 @@ impl ExecutionPlan for GraphShortestPathExec {
             ));
         }
 
-        Ok(Arc::new(Self::new(
+        let plan = Self::new(
             Arc::clone(&children[0]),
             self.source_column.clone(),
             self.target_column.clone(),
@@ -339,7 +416,11 @@ impl ExecutionPlan for GraphShortestPathExec {
             self.edge_property_conditions.clone(),
             self.row_conditions.clone(),
             self.optional,
-        )))
+        );
+        Ok(Arc::new(match self.expansion {
+            Some(expansion) => plan.expanding(expansion),
+            None => plan,
+        }))
     }
 
     fn execute(
@@ -350,6 +431,7 @@ impl ExecutionPlan for GraphShortestPathExec {
         let meter = OperatorMeter::new(&self.metrics, partition);
         // Taken before `context` is moved into the child's `execute`.
         let pool = Arc::clone(context.memory_pool());
+        let batch_size = context.session_config().batch_size();
         let input_stream = meter.input(self.input.execute(partition, context)?);
 
         // Warm the CSR and precompute the edge filter in one future. The two
@@ -415,6 +497,10 @@ impl ExecutionPlan for GraphShortestPathExec {
             min_hops: self.min_hops,
             max_hops: self.max_hops,
             optional: self.optional,
+            expansion: self.expansion,
+            batch_size,
+            expanding: None,
+            reached_bytes: 0,
             // Replaced by the warming future's result before any batch is read;
             // `AllAllowed` admits everything, so an absent map costs nothing.
             edge_property_filter: EidFilter::AllAllowed,
@@ -530,6 +616,19 @@ struct GraphShortestPathStream {
     /// Keep a pair with no path as a NULL-path row; see the exec's field.
     optional: bool,
 
+    /// Set when a row stands for every pair of its bound end; see
+    /// [`GraphShortestPathExec::expanding`].
+    expansion: Option<Expansion>,
+
+    /// Rows an expansion emits at a time.
+    batch_size: usize,
+
+    /// The input batch an expansion has emitted a part of.
+    expanding: Option<ExpandedBatch>,
+
+    /// Bytes of `reservation` charged to the vertices listed in `expanding`.
+    reached_bytes: usize,
+
     /// Edges permitted by the relationship's inline property map. Precomputed
     /// during warming; `AllAllowed` when the pattern carried no map.
     /// Superseded by `reachable` when that is set.
@@ -593,6 +692,16 @@ struct GraphShortestPathStream {
     /// batch's paths have been handed downstream and are no longer ours to
     /// account for.
     reservation: MemoryReservation,
+}
+
+/// An input batch on its way through an expansion.
+struct ExpandedBatch {
+    batch: RecordBatch,
+    /// The row being expanded.
+    row: usize,
+    /// The vertices that row reaches and has yet to emit, the next one last;
+    /// `None` before its search has run.
+    reached: Option<Vec<Vid>>,
 }
 
 /// Growth charged to the reservation at a time by a search (64 KiB).
@@ -737,6 +846,16 @@ impl FoundPath {
             nodes: vec![v],
             hops: Vec::new(),
         }
+    }
+
+    /// The same path walked from its other end.
+    fn reversed(mut self) -> Self {
+        self.nodes.reverse();
+        self.hops.reverse();
+        for hop in &mut self.hops {
+            hop.forward = !hop.forward;
+        }
+        self
     }
 }
 
@@ -908,30 +1027,48 @@ impl GraphShortestPathStream {
             if bfs.parent.contains_key(&target) {
                 return Ok(Some(rebuild_path(&bfs.parent, target)));
             }
-            let Some(current) = bfs.queue.pop_front() else {
+            if !self.expand_next_vertex(bfs, &mut steps)? {
                 return Ok(None);
-            };
-            let hops_taken = bfs.depth[&current];
-            if hops_taken >= self.max_hops {
-                continue;
-            }
-            self.adjacency_reads += self.admitted_steps(current, &mut steps);
-            for &(neighbor, hop) in &steps {
-                if let std::collections::hash_map::Entry::Vacant(slot) = bfs.depth.entry(neighbor) {
-                    slot.insert(hops_taken + 1);
-                    // The first admitted edge in expansion order is the one
-                    // the path reports, for the parent it settles on.
-                    bfs.parent.insert(neighbor, (current, hop));
-                    bfs.queue.push_back(neighbor);
-                    Self::charge_search(
-                        &mut self.reservation,
-                        &mut bfs.charged,
-                        &mut bfs.uncharged,
-                        SOURCE_BFS_BYTES_PER_VERTEX,
-                    )?;
-                }
             }
         }
+    }
+
+    /// Expand the next vertex in the search's queue; `false` when none is left.
+    ///
+    /// `steps` is scratch space, kept by the caller across calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns the pool's refusal when the search state does not fit.
+    fn expand_next_vertex(
+        &mut self,
+        bfs: &mut SourceBfs,
+        steps: &mut Vec<(Vid, Hop)>,
+    ) -> DFResult<bool> {
+        let Some(current) = bfs.queue.pop_front() else {
+            return Ok(false);
+        };
+        let hops_taken = bfs.depth[&current];
+        if hops_taken >= self.max_hops {
+            return Ok(true);
+        }
+        self.adjacency_reads += self.admitted_steps(current, steps);
+        for &(neighbor, hop) in &*steps {
+            if let std::collections::hash_map::Entry::Vacant(slot) = bfs.depth.entry(neighbor) {
+                slot.insert(hops_taken + 1);
+                // The first admitted edge in expansion order is the one
+                // the path reports, for the parent it settles on.
+                bfs.parent.insert(neighbor, (current, hop));
+                bfs.queue.push_back(neighbor);
+                Self::charge_search(
+                    &mut self.reservation,
+                    &mut bfs.charged,
+                    &mut bfs.uncharged,
+                    SOURCE_BFS_BYTES_PER_VERTEX,
+                )?;
+            }
+        }
+        Ok(true)
     }
 
     /// The layered search for `source`, reusing the retained one when it
@@ -1120,8 +1257,8 @@ impl GraphShortestPathStream {
             .insert(self.batch_keys[k].clone(), filter);
     }
 
-    /// Expand the layered search until `target` has a complete layer, or no
-    /// further layer exists within `max_hops`.
+    /// Expand the layered search until `target` has a complete layer, or, also
+    /// without a `target`, no further layer exists within `max_hops`.
     ///
     /// A layer is always expanded in full before `target` is checked, so once
     /// `target` has a depth, every predecessor one layer closer to the source is
@@ -1133,8 +1270,8 @@ impl GraphShortestPathStream {
     /// # Errors
     ///
     /// Returns the pool's refusal when the search state does not fit.
-    fn settle_layers(&mut self, layers: &mut SourceLayers, target: Vid) -> DFResult<()> {
-        while !layers.depth.contains_key(&target) && !layers.exhausted {
+    fn settle_layers(&mut self, layers: &mut SourceLayers, target: Option<Vid>) -> DFResult<()> {
+        while !layers.exhausted && target.is_none_or(|t| !layers.depth.contains_key(&t)) {
             if layers.current_layer.is_empty() || layers.current_depth >= self.max_hops {
                 layers.exhausted = true;
                 break;
@@ -1200,7 +1337,7 @@ impl GraphShortestPathStream {
         layers: &mut SourceLayers,
         target: Vid,
     ) -> DFResult<Vec<FoundPath>> {
-        self.settle_layers(layers, target)?;
+        self.settle_layers(layers, Some(target))?;
         if !layers.depth.contains_key(&target) {
             return Ok(vec![]);
         }
@@ -1517,6 +1654,174 @@ impl GraphShortestPathStream {
         }
     }
 
+    /// The vertices the search from `source` reaches within the hop bounds, in
+    /// descending order of their vids.
+    ///
+    /// Leaves the finished search retained, for the paths to be read from.
+    ///
+    /// # Errors
+    ///
+    /// Returns the pool's refusal when the search state does not fit.
+    fn all_reached(&mut self, source: Vid) -> DFResult<Vec<Vid>> {
+        let mut reached: Vec<Vid> = if self.all_shortest {
+            let mut layers = self.take_source_layers(source, &[]);
+            if let Err(e) = self.settle_layers(&mut layers, None) {
+                self.reservation.shrink(layers.charged);
+                return Err(e);
+            }
+            let reached = layers.predecessors.keys().copied().collect();
+            self.source_layers = Some(layers);
+            reached
+        } else {
+            let mut bfs = self.take_source_bfs(source, &[]);
+            let mut steps = Vec::new();
+            loop {
+                match self.expand_next_vertex(&mut bfs, &mut steps) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        self.reservation.shrink(bfs.charged);
+                        return Err(e);
+                    }
+                }
+            }
+            let reached = bfs.parent.keys().copied().collect();
+            self.source_bfs = Some(bfs);
+            reached
+        };
+        if self.min_hops == 0 {
+            reached.push(source);
+        }
+        reached.sort_unstable_by(|a, b| b.cmp(a));
+        charge(
+            &mut self.reservation,
+            &mut self.reached_bytes,
+            reached.len() * std::mem::size_of::<Vid>(),
+        )?;
+        Ok(reached)
+    }
+
+    /// The shortest path, or all of them, from `source` to the vertex `reached`
+    /// that [`Self::all_reached`] listed for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the pool's refusal when the enumerated paths do not fit.
+    fn paths_to_reached(&mut self, source: Vid, reached: Vid) -> DFResult<Vec<FoundPath>> {
+        if source == reached {
+            return Ok(vec![FoundPath::at(source)]);
+        }
+        if self.all_shortest {
+            let mut layers = self.take_source_layers(source, &[]);
+            let paths = self.all_shortest_paths_to(&mut layers, reached);
+            self.source_layers = Some(layers);
+            return paths;
+        }
+        let bfs = self.take_source_bfs(source, &[]);
+        let path = rebuild_path(&bfs.parent, reached);
+        self.source_bfs = Some(bfs);
+        Ok(vec![path])
+    }
+
+    /// The next rows of an expansion, about a batch of them, with their paths.
+    ///
+    /// Moves `expanded` on; the batch is done when its `row` is past the last.
+    /// The rows keep the order of the input.
+    ///
+    /// # Errors
+    ///
+    /// Returns the pool's refusal when a search or its paths do not fit, and
+    /// the timeout of the query, which is asked before each search.
+    fn expand_rows(
+        &mut self,
+        expanded: &mut ExpandedBatch,
+    ) -> DFResult<(RecordBatch, Vec<Option<FoundPath>>)> {
+        // As in `compute_paths_inner`: the paths emitted last are the
+        // consumer's by now.
+        self.reservation.shrink(self.batch_path_bytes);
+        self.batch_path_bytes = 0;
+        let batch = &expanded.batch;
+        let sources = batch.column_by_name(&self.source_column).ok_or_else(|| {
+            datafusion::error::DataFusionError::Execution(format!(
+                "Source column '{}' not found",
+                self.source_column
+            ))
+        })?;
+        let sources = column_as_vid_array(sources.as_ref())?;
+        let reversed = self.expansion == Some(Expansion::FromTarget);
+
+        let mut row_indices: Vec<u32> = Vec::new();
+        let mut paths: Vec<Option<FoundPath>> = Vec::new();
+        while expanded.row < batch.num_rows() && paths.len() < self.batch_size {
+            let row = expanded.row;
+            let source = sources.is_valid(row).then(|| Vid::from(sources.value(row)));
+            let mut reached = match (expanded.reached.take(), source) {
+                (Some(rest), _) => rest,
+                (None, Some(source)) => {
+                    self.graph_ctx.check_timeout().map_err(exec_err)?;
+                    let reached = self.all_reached(source)?;
+                    if reached.is_empty() && self.optional {
+                        row_indices.push(row as u32);
+                        paths.push(None);
+                    }
+                    reached
+                }
+                (None, None) => {
+                    if self.optional {
+                        row_indices.push(row as u32);
+                        paths.push(None);
+                    }
+                    Vec::new()
+                }
+            };
+            while let (Some(source), true) = (source, paths.len() < self.batch_size) {
+                let Some(vertex) = reached.pop() else {
+                    break;
+                };
+                for path in self.paths_to_reached(source, vertex)? {
+                    let grew = path_bytes(path.nodes.len());
+                    self.reservation.try_grow(grew)?;
+                    self.batch_path_bytes += grew;
+                    row_indices.push(row as u32);
+                    paths.push(Some(if reversed { path.reversed() } else { path }));
+                }
+            }
+            if reached.is_empty() {
+                expanded.row += 1;
+            } else {
+                expanded.reached = Some(reached);
+            }
+        }
+
+        let indices = UInt32Array::from(row_indices);
+        let columns = batch
+            .columns()
+            .iter()
+            .map(|column| take(column.as_ref(), &indices, None).map_err(arrow_err))
+            .collect::<DFResult<Vec<_>>>()?;
+        let rows = RecordBatch::try_new(batch.schema(), columns).map_err(arrow_err)?;
+        Ok((rows, paths))
+    }
+
+    /// Emit the next part of `expanded`, as [`Self::search_batch`] does a batch.
+    fn continue_expansion(&mut self, mut expanded: ExpandedBatch) -> Option<DFResult<RecordBatch>> {
+        let next = self.expand_rows(&mut expanded);
+        self.flush_adjacency_reads();
+        match next {
+            Ok((input, paths)) => {
+                if expanded.row < expanded.batch.num_rows() {
+                    self.expanding = Some(expanded);
+                }
+                self.prefetch_paths(input, paths);
+                None
+            }
+            Err(e) => {
+                self.state = ShortestPathStreamState::Done;
+                Some(Err(e))
+            }
+        }
+    }
+
     /// Build output batch with path columns.
     fn build_output_batch(
         &self,
@@ -1536,6 +1841,19 @@ impl GraphShortestPathStream {
 
         // Copy input columns
         let mut columns: Vec<ArrayRef> = input.columns().to_vec();
+
+        // The end the rows did not bind, matching `build_schema`.
+        if let Some(expansion) = self.expansion {
+            let reached = paths.iter().map(|path| {
+                let nodes = &path.as_ref()?.nodes;
+                let end = match expansion {
+                    Expansion::FromSource => nodes.last(),
+                    Expansion::FromTarget => nodes.first(),
+                };
+                end.map(|vid| vid.as_u64())
+            });
+            columns.push(Arc::new(reached.collect::<UInt64Array>()));
+        }
 
         // Build the path struct column (nodes + relationships)
         let mut nodes_builder = new_node_list_builder();
@@ -1643,6 +1961,13 @@ impl GraphShortestPathStream {
     /// state to continue from (`PrefetchingProperties`, or `Reading` when every
     /// pair was dropped).
     fn search_batch(&mut self, batch: RecordBatch) -> Option<DFResult<RecordBatch>> {
+        if self.expansion.is_some() {
+            return self.continue_expansion(ExpandedBatch {
+                batch,
+                row: 0,
+                reached: None,
+            });
+        }
         let (input, paths) = match self.compute_paths(batch) {
             Ok(pair) => pair,
             Err(e) => {
@@ -1650,10 +1975,17 @@ impl GraphShortestPathStream {
                 return Some(Err(e));
             }
         };
+        self.prefetch_paths(input, paths);
+        None
+    }
+
+    /// Fetch what the columns of `paths` need, and leave the stream in the
+    /// state to continue from.
+    fn prefetch_paths(&mut self, input: RecordBatch, paths: Vec<Option<FoundPath>>) {
         if paths.is_empty() {
             // Every pair was dropped: nothing to prefetch or emit, so read on.
             self.state = ShortestPathStreamState::Reading;
-            return None;
+            return;
         }
         let (vids, eids) = Self::path_entities(&paths);
         let graph_ctx = self.graph_ctx.clone();
@@ -1662,7 +1994,6 @@ impl GraphShortestPathStream {
             EntityPropertyCache::prefetch(&graph_ctx, &query_ctx, &vids, &eids).await
         });
         self.state = ShortestPathStreamState::PrefetchingProperties { fut, input, paths };
-        None
     }
 }
 
@@ -1694,6 +2025,13 @@ impl Stream for GraphShortestPathStream {
                 ShortestPathStreamState::Reading => {
                     if let Err(e) = self.graph_ctx.check_timeout() {
                         return Poll::Ready(Some(Err(exec_err(e))));
+                    }
+
+                    if let Some(expanded) = self.expanding.take() {
+                        if let Some(out) = self.continue_expansion(expanded) {
+                            return Poll::Ready(Some(out));
+                        }
+                        continue;
                     }
 
                     match self.input.poll_next_unpin(cx) {
@@ -1751,7 +2089,8 @@ impl Stream for GraphShortestPathStream {
                             // No row is left to reuse a retained search.
                             let held = self.source_bfs.take().map_or(0, |b| b.charged)
                                 + self.source_layers.take().map_or(0, |l| l.charged)
-                                + std::mem::take(&mut self.keyed_filter_bytes);
+                                + std::mem::take(&mut self.keyed_filter_bytes)
+                                + std::mem::take(&mut self.reached_bytes);
                             self.keyed_filters.clear();
                             self.reservation.shrink(held);
                             self.state = ShortestPathStreamState::Done;
@@ -1849,7 +2188,7 @@ mod tests {
             Field::new("_target_vid", DataType::UInt64, false),
         ]));
 
-        let output_schema = GraphShortestPathExec::build_schema(input_schema, "p", None);
+        let output_schema = GraphShortestPathExec::build_schema(input_schema, "p", None, false);
 
         assert_eq!(output_schema.fields().len(), 5);
         assert_eq!(output_schema.field(0).name(), "_source_vid");
@@ -1867,7 +2206,7 @@ mod tests {
             Field::new("extra_col", DataType::Utf8, true),
         ]));
 
-        let output_schema = GraphShortestPathExec::build_schema(input_schema, "route", None);
+        let output_schema = GraphShortestPathExec::build_schema(input_schema, "route", None, false);
         // Extra input fields should be preserved in output
         assert!(
             output_schema.field_with_name("extra_col").is_ok(),
@@ -1891,8 +2230,51 @@ mod tests {
         ]));
 
         // Empty string path variable name should still work
-        let output_schema = GraphShortestPathExec::build_schema(input_schema, "", None);
+        let output_schema = GraphShortestPathExec::build_schema(input_schema, "", None, false);
         assert!(output_schema.fields().len() >= 4);
+    }
+
+    #[test]
+    fn an_expansion_puts_the_reached_vertex_after_the_input() {
+        let input_schema = Arc::new(Schema::new(vec![Field::new(
+            "a._vid",
+            DataType::UInt64,
+            false,
+        )]));
+
+        let output_schema = GraphShortestPathExec::build_schema(input_schema, "p", Some("r"), true);
+
+        let names: Vec<&str> = output_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["a._vid", "p._reached", "p", "p._path", "p._length", "r"]
+        );
+        assert!(output_schema.field(1).is_nullable());
+    }
+
+    #[test]
+    fn a_reversed_path_keeps_the_stored_orientation_of_its_edges() {
+        let hop = |eid: u64, forward| Hop {
+            eid: Eid::from(eid),
+            type_id: 1,
+            forward,
+        };
+        let path = FoundPath {
+            nodes: [3, 2, 1].map(Vid::from).to_vec(),
+            // Walked against its direction, then along it.
+            hops: vec![hop(10, false), hop(11, true)],
+        };
+        assert_eq!(
+            path.reversed(),
+            FoundPath {
+                nodes: [1, 2, 3].map(Vid::from).to_vec(),
+                hops: vec![hop(11, false), hop(10, true)],
+            }
+        );
     }
 
     #[test]
@@ -1902,7 +2284,8 @@ mod tests {
             Field::new("_target_vid", DataType::UInt64, false),
         ]));
 
-        let output_schema = GraphShortestPathExec::build_schema(input_schema, "p", Some("r"));
+        let output_schema =
+            GraphShortestPathExec::build_schema(input_schema, "p", Some("r"), false);
 
         // The bound relationship column is appended after the existing three,
         // so their positions — which `build_output_batch` pushes to by index —

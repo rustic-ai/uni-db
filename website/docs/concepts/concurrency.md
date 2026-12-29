@@ -158,6 +158,14 @@ session.execute_with_retry("MERGE (u:User {email:'a@b.com'})").await?;
 
 For read-modify-write hotspots, `FOR UPDATE` provides pessimistic per-key row locks held from `MATCH` until commit, serializing contending writers on those keys instead of letting them race to validation:
 
+<!-- doc-run: cypher -->
+<!-- doc-run: setup
+import uni_db
+db = uni_db.Uni.temporary()
+with db.session().tx() as tx:
+    tx.execute("CREATE (:Counter {id: 'x', n: 0})")
+    tx.commit()
+-->
 ```cypher
 MATCH (c:Counter {id: 'x'}) FOR UPDATE
 SET c.n = c.n + 1
@@ -193,7 +201,15 @@ Setting `UniConfig.ssi_enabled = false` reverts to the legacy **last-writer-wins
 
 ### Snapshot Isolation
 
-Readers operate on consistent snapshots of the database. Each snapshot represents a point-in-time view:
+Every query sees one consistent state of the database. Which state depends on what it runs in:
+
+| Runs in | Sees |
+|---|---|
+| A live session (`db.session()`) | The latest commits when the query starts. The next query may see newer ones |
+| A transaction | The state when the transaction began, plus its own writes |
+| A session pinned with `pin_to_version` or `pin_to_timestamp` | The data in that snapshot, for as long as it is pinned |
+
+Snapshots are what pinned sessions and `VERSION AS OF` read. Each is described by a manifest:
 
 ```rust
 // crates/uni-common/src/core/snapshot.rs (abridged)
@@ -220,24 +236,23 @@ pub struct SnapshotManifest {
 sequenceDiagram
     participant W as Writer
     participant S as Snapshots
-    participant R1 as Reader 1
-    participant R2 as Reader 2
-    participant R3 as Reader 3
+    participant P as Pinned session
+    participant T as Transaction
+    participant L as Live session
 
     Note over S: v1 exists
-    R1->>S: Start (binds to v1)
-    W->>W: Write A
-    W->>W: Write B
-    R1->>S: Query (sees A, B in L0)
+    P->>S: pin_to_version(v1)
+    W->>W: Commit A (in L0)
+    L->>L: Query (sees v1 + A)
+    T->>T: Begin
     W->>S: Flush → creates v2
-    R2->>S: Start (binds to v2)
-    W->>W: Write C
-    R2->>S: Query (sees A, B flushed)
-    R1->>R1: End (still v1)
-    W->>S: Flush → creates v3
-    R3->>S: Start (binds to v3)
-    R2->>R2: End
+    W->>W: Commit B (in L0)
+    P->>S: Query (sees v1)
+    T->>T: Query (sees v1 + A)
+    L->>L: Query (sees v2 + B)
 ```
+
+A reader never blocks the writer, and a flush changes no answer: it only moves committed rows from memory to storage.
 
 ### Read-Your-Writes
 
@@ -314,8 +329,8 @@ flowchart TB
 
 | State | Description |
 |-------|-------------|
-| **Active** | Current snapshot, new readers bind to this |
-| **Referenced** | Old snapshot still in use by active readers |
+| **Active** | The latest snapshot; live sessions read it together with the committed rows still in memory |
+| **Referenced** | Older snapshot that a pinned session or an open query still reads |
 | **Unreferenced** | No readers, candidate for garbage collection |
 | **Deleted** | Removed, storage reclaimed |
 
@@ -337,11 +352,11 @@ flowchart TB
 | Level | Uni Equivalent | Anomalies Prevented |
 |-------|----------------|---------------------|
 | Read Uncommitted | N/A (only a transaction's own uncommitted writes are visible to it) | None |
-| Read Committed | N/A | Dirty reads |
-| Repeatable Read | Snapshot isolation (`ssi_enabled = false`, LWW) | Dirty reads, non-repeatable reads |
+| Read Committed | `ssi_enabled = false` (last writer wins) | Dirty reads |
+| Repeatable Read | N/A | Dirty reads, non-repeatable reads |
 | Serializable | SSI / OCC (default, `ssi_enabled = true`) | All anomalies (write skew and lost updates prevented by commit-time conflict detection) |
 
-Serializability comes from the SSI/OCC conflict detection described above — read/write-sets validated under the writer lock at commit, not from forcing writes through a single writer. With `ssi_enabled = false`, snapshot pinning and validation are disabled, so the engine offers snapshot-isolation-style reads but is subject to lost updates (LWW).
+Serializability comes from the SSI/OCC conflict detection described above — read/write-sets validated under the writer lock at commit, not from forcing writes through a single writer. With `ssi_enabled = false`, snapshot pinning and validation are disabled, so each statement of a transaction reads the latest commits: two reads in one transaction can differ, and concurrent updates can be lost (LWW).
 
 ---
 
@@ -413,11 +428,7 @@ let b = tokio::spawn(async move { r2.query(query2).await });
 
 ### Single-Writer Throughput
 
-| Operation | Latency | Throughput |
-|-----------|---------|------------|
-| L0 insert | ~550µs / 1K vertices | ~1.8M vertices/sec |
-| WAL append | ~10µs per record | ~100K records/sec |
-| Flush | ~6.3ms / 1K vertices | Batched |
+One commit at a time passes the writer lock, and each commit persists its WAL records before it returns. How many writes per second that gives depends mostly on how many go into one transaction and on how long your disk or object store takes to persist a write. The benchmarks `commit_throughput`, `concurrent_mutations` and `ssi_contention` in `crates/uni/benches/` measure it on your machine; [Benchmarks](../internals/benchmarks.md) explains how to run them.
 
 ### Scaling Strategies
 

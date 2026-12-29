@@ -6,7 +6,7 @@ Uni is uniquely positioned for Retrieval-Augmented Generation (RAG) by combining
 
 | Challenge | Traditional Approach | Uni Approach |
 |-----------|----------------------|--------------|
-| **Latency** | Vector DB query + Graph DB query + App logic merge (~50-100ms) | Single execution plan, local memory access (~5ms) |
+| **Latency** | Vector DB query + graph DB query + merge in the application, each over the network | One query in your process, no network round-trip |
 | **Complexity** | Maintaining sync between Pinecone/Weaviate and a graph database | One schema, one storage engine, one transaction log |
 | **Context** | "Dumb" retrieval of chunks based only on similarity | **GraphRAG**: Retrieve chunks + related entities + relationships |
 
@@ -89,16 +89,42 @@ config.cache_size = 500_000_000; // Cache topology for fast expansion
 
 let db = Uni::open("./rag_data")
     .config(config)
+    .xervo_catalog(uni_db::xervo_catalog_from_str(CATALOG)?)
     .build()
     .await?;
 ```
 
+`CATALOG` names the models the next sections use. Without it, an insert that needs an embedding, `uni.nlp.entities` and `xervo.generate` all fail, because the database has no model runtime:
+
+```rust
+const CATALOG: &str = r#"[
+  {"alias": "embed/default", "task": "embed", "provider_id": "local/candle",
+   "model_id": "all-MiniLM-L6-v2"},
+  {"alias": "nlp/default", "task": "nlp", "provider_id": "local/onnx",
+   "model_id": "dragonscale-ai/kniv-v7-xlarge-u-en",
+   "options": {"variant": "int8,fp16"}},
+  {"alias": "llm/default", "task": "generate", "provider_id": "remote/openai",
+   "model_id": "gpt-4o-mini"}
+]"#;
+```
+
+Local models are downloaded on first use; a hosted one needs its API key in the environment. If you compute every embedding yourself and use neither extraction nor generation, you need no catalog. See [Preparing Uni-Xervo for Auto Embedding](../guides/vector-search.md#preparing-uni-xervo-for-auto-embedding) and, for the entity model, [NLP Extraction](../features/nlp-extraction.md). In Python, pass the same JSON to `UniBuilder.xervo_catalog_from_str`.
+
 ### 3. Data Ingestion
 
-With Uni-Xervo auto-embedding, you don't need to pre-compute embeddings externally. Configure an embedding alias in your vector index and Uni generates embeddings automatically on insert.
+With Uni-Xervo auto-embedding, you don't need to pre-compute embeddings externally. Name the alias `embed/default` of the catalog above in your vector index and Uni generates embeddings automatically on insert.
 
 This continues the section 1 schema, where `Chunk.embedding` is declared as a 384-dimensional vector, so the alias must produce 384-dimensional embeddings. Create this index **instead of** the `.index("embedding", ...)` call in section 1 (drop that call), not in addition to it:
 
+<!-- doc-run: cypher -->
+<!-- doc-run: setup
+import uni_db
+db = uni_db.Uni.temporary()
+db.schema().label("Chunk").property("text", "string").vector("embedding", 384).done().label(
+    "Entity"
+).property("name", "string").property_nullable("type", "string").apply()
+user_query_vector = [0.1] * 384
+-->
 ```cypher
 // Create index with auto-embedding
 CREATE VECTOR INDEX chunk_embed FOR (c:Chunk) ON (c.embedding)
@@ -110,7 +136,10 @@ OPTIONS {
         batch_size: 64
     }
 }
+```
 
+<!-- doc-run: skip reason="needs an embedding model" -->
+```cypher
 // Insert text — embedding generated automatically
 CREATE (c:Chunk {id: 'c1', text: 'Function verify() checks signatures.'})
 ```
@@ -127,8 +156,10 @@ pre-computed embeddings or the auto-embed pipeline: a row without the vector is 
 database's runtime, as a `CREATE` would be, and the insert fails if no runtime is configured.
 `uni import` does not load chunks: it runs only the built-in Semantic Scholar demo importer.
 
+<!-- doc-run: skip reason="needs an embedding model" -->
 ```python
-writer = session.tx().bulk_writer().build()
+tx = session.tx()
+writer = tx.bulk_writer().build()
 writer.insert_vertices("Chunk", [
     # With a pre-computed embedding (c1_embedding: a list of floats)
     {"id": "c1", "text": "Function verify() checks signatures.", "embedding": c1_embedding},
@@ -137,6 +168,7 @@ writer.insert_vertices("Chunk", [
     {"id": "c2", "text": "Function sign() produces signatures."},
 ])
 writer.commit()
+tx.commit()
 ```
 
 ### Linking chunks to entities
@@ -146,6 +178,7 @@ create them. Rather than call an LLM outside the database, you can extract
 entities in-process with kniv v7 and `uni.nlp.entities` (see
 [NLP Extraction](../features/nlp-extraction.md) for the catalog entry):
 
+<!-- doc-run: skip reason="needs the entity model" -->
 ```cypher
 MATCH (c:Chunk)
 CALL uni.nlp.entities(c.text, {entity_types: ['function', 'class', 'error code']})
@@ -176,10 +209,12 @@ CALL uni.vector.query('Chunk', 'embedding', $user_query_vector, 5)
 YIELD node AS primary_chunk, distance
 
 // 2. Find connected Entities (e.g., "verify function")
-MATCH (primary_chunk)-[:MENTIONS]->(topic:Entity)
+// OPTIONAL keeps a chunk that mentions no entity, or whose entities no other
+// chunk mentions: it is still the best answer
+OPTIONAL MATCH (primary_chunk)-[:MENTIONS]->(topic:Entity)
 
 // 3. Find other chunks mentioning these topics (Context Expansion)
-MATCH (related_chunk:Chunk)-[:MENTIONS]->(topic)
+OPTIONAL MATCH (related_chunk:Chunk)-[:MENTIONS]->(topic)
 WHERE related_chunk.id <> primary_chunk.id
 
 // 4. Return unique relevant text blocks
@@ -203,8 +238,9 @@ use uni_db::xervo::{Message, GenerationOptions};
 let session = db.session();
 let context_rows = session.query_with(
     "CALL uni.vector.query('Chunk', 'embedding', $q, 5) YIELD node, distance
-     MATCH (node)-[:MENTIONS]->(topic:Entity)
-     RETURN node.text AS chunk, topic.name AS entity, distance"
+     OPTIONAL MATCH (node)-[:MENTIONS]->(topic:Entity)
+     RETURN node.text AS chunk, collect(topic.name) AS entities, distance
+     ORDER BY distance"
 )
     .param("q", "how does verify() work?")
     .fetch_all()

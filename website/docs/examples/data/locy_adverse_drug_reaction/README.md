@@ -11,7 +11,7 @@ Notebook-ready Hetionet v1.0 subgraph for the Locy ADR flagship.
 
 ## Files
 
-- `hetionet_adr_compounds.csv` — 50 most-connected drugs (real Hetionet).
+- `hetionet_adr_compounds.csv` — 30 most-connected drugs (real Hetionet).
 - `hetionet_adr_genes.csv` — genes targeted by those drugs.
 - `hetionet_adr_pathways.csv` — pathways those genes participate in.
 - `hetionet_adr_side_effects.csv` — side effects caused by those drugs.

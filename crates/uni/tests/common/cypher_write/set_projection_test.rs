@@ -2,8 +2,7 @@
 // Copyright 2024-2026 Dragonscale Team
 //
 // Regression tests for SET-target scan projection — the bisect-net for the
-// Part B narrow-projection sentinel refactor (see plan
-// /home/rohit/.claude/plans/plan-and-implement-a-valiant-flame.md).
+// Part B narrow-projection sentinel refactor.
 //
 // Every test here:
 //   1. Performs a SET (potentially with extra clauses around it).

@@ -10,6 +10,7 @@
 
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
+use std::borrow::Cow;
 use std::collections::HashMap;
 // Re-exported for the modules that name them `crate::datetime::..`.
 pub use uni_common::TemporalType;
@@ -351,19 +352,22 @@ fn accessor(parts: &TemporalParts, name: &str) -> Result<Value> {
 
 /// Evaluate a temporal component accessor on a `Value`.
 ///
-/// A component the value has no part for, like the year of a time, is NULL.
+/// A component the value has no part for, like the year of a time, is NULL. A
+/// map, a node and a relationship answer with their own property of that name.
 ///
 /// # Errors
 ///
-/// Fails for a value that is no date or time, nor text of one, and for a name
-/// that is no component.
+/// Fails for any other value that is no date or time, nor text of one, and for
+/// a name that is no component.
 pub fn eval_temporal_accessor_value(val: &Value, component: &str) -> Result<Value> {
     match val {
         Value::Null => Ok(Value::Null),
-        // Non-graph map property access can be translated through _temporal_property
-        // for accessor-like names such as `year`. For map values, preserve normal
-        // Cypher map semantics: treat it as key lookup.
-        Value::Map(map) => Ok(map.get(component).cloned().unwrap_or(Value::Null)),
+        // A property may be called like a component: `n.year` of a node a
+        // clause of the same statement made, `m.year` of a map.
+        Value::Map(_) | Value::Node(_) | Value::Edge(_) => {
+            let own = crate::row_eval::node::property(&Cow::Borrowed(val), component)?;
+            Ok(own.map_or(Value::Null, Cow::into_owned))
+        }
         Value::Temporal(TemporalValue::DateTime { offset_seconds, .. })
             if !component.eq_ignore_ascii_case("timezone") =>
         {

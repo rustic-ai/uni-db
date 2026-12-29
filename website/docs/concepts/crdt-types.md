@@ -532,6 +532,12 @@ same type. `crdt_values(...)` returns every concurrent value as a list (one
 element when the register is not conflicted; it also accepts an
 `LWWRegister`):
 
+<!-- doc-run: cypher -->
+<!-- doc-run: setup
+import uni_db
+db = uni_db.Uni.temporary()
+db.schema().label("Doc").property_nullable("status", "crdt:VCRegister").apply()
+-->
 ```cypher
 MATCH (n:Doc) RETURN n.status.d.value AS status, crdt_values(n.status) AS all_statuses
 ```

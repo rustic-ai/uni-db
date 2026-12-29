@@ -1,6 +1,6 @@
 # Installation
 
-This guide covers all methods for installing Uni.
+This guide covers all methods for installing Uni. If you already have a store written by an earlier release, read [Upgrading](#upgrading) first.
 
 ## System Requirements
 
@@ -26,15 +26,15 @@ Or add it to your `Cargo.toml` directly:
 
 ```toml
 [dependencies]
-uni-db = "6"
+uni-db = "7"
 ```
 
-!!! tip "Enable mimalloc for ~3× throughput on mutation-heavy workloads"
+!!! tip "Enable mimalloc for mutation-heavy workloads"
     Allocation-heavy workloads (many small Cypher `CREATE`/`MERGE` statements, concurrent writers) bottleneck on the default glibc allocator. Opt in to mimalloc:
 
     ```toml
     [dependencies]
-    uni-db = { version = "6", features = ["mimalloc"] }
+    uni-db = { version = "7", features = ["mimalloc"] }
     ```
 
     ```rust
@@ -43,7 +43,7 @@ uni-db = "6"
     static GLOBAL: uni_db::MiMalloc = uni_db::MiMalloc;
     ```
 
-    Measured: `concurrent_mutations` bench wall time at sess=24 drops from **1012 ms → 394 ms** (2.5×). See the [Performance Tuning Guide](../guides/performance-tuning.md#use-mimalloc-as-global-allocator) for the full breakdown.
+    In the `concurrent_mutations` benchmark this was 2.5 to 3.1 times faster, for 24 sessions down to one. See the [Performance Tuning Guide](../guides/performance-tuning.md#use-mimalloc-as-global-allocator) for the measurements.
 
 ---
 
@@ -56,7 +56,7 @@ pip install uni-db
 ```
 
 !!! info "mimalloc included by default"
-    Every wheel ships with mimalloc as the Rust-side global allocator — no configuration needed. Python's own `PyMem_*` allocator is untouched; only Rust allocations (the entire Cypher pipeline) route through mimalloc. Mutation-heavy workloads see ~3× throughput vs. glibc.
+    Every wheel ships with mimalloc as the Rust-side global allocator — no configuration needed. Python's own `PyMem_*` allocator is untouched; only Rust allocations (the entire Cypher pipeline) route through mimalloc.
 
 For the Pydantic OGM layer:
 
@@ -156,9 +156,30 @@ cargo install --path crates/uni-cli
 
 ---
 
+## Upgrading
+
+Before you open an existing store with a new major version:
+
+1. **Take a backup.** After one writable open by any 7.0.x release, 6.0.0 and older can no longer open the store.
+2. **If the store has forks, run `uni fork check --path P`** with the new version before the first writable open. It changes nothing.
+3. **Upgrade Python to 3.12 or newer first.** On 3.10 and 3.11, `pip install --upgrade uni-db` silently stays at 6.0.0.
+4. **Update version requirements.** `uni-db = "6"` in a `Cargo.toml` never selects 7.x.
+
+[Upgrading](../guides/upgrading.md) lists the changes that can break existing code and data, and the [release notes](../release-notes.md) describe every release in full.
+
+---
+
 ## Verification
 
-After installation, verify Uni is working correctly:
+After installation, verify Uni is working correctly. For the Python package:
+
+```python
+import uni_db
+
+print(uni_db.Uni.temporary().session().query("RETURN 1 + 1 AS result")[0]["result"])  # 2
+```
+
+The commands below need the [CLI](#cli-build-from-source).
 
 ### Display Help
 
@@ -177,12 +198,14 @@ Commands:
   query     Run a query
   repl      Start the interactive REPL
   snapshot  Manage snapshots
+  fork      Inspect forks
   plugin    Manage runtime-loaded plugins
   help      Print this message or the help of the given subcommand(s)
 
 Options:
       --storage-option <KEY=VALUE>  Object-store option for a store opened at an `s3://`, `gs://` or `az://` path, as KEY=VALUE (for example `aws_endpoint=http://localhost:9000`). Repeatable. Overrides the environment (`AWS_*`, `GOOGLE_*`, `AZURE_*`)
   -h, --help                        Print help
+  -V, --version                     Print version
 ```
 
 ### Run a Simple Query
@@ -309,13 +332,13 @@ The previous nine `gpu-*` features (`gpu-tensorrt`, `gpu-rocm`, `gpu-coreml`, `g
 | Feature | Description | Default |
 |---|---|---|
 | `lance-backend` | Lance columnar storage backend. **Effectively mandatory** — Lance is currently the only `StorageBackend` implementation, and building without this feature does not compile. Keep it enabled; it is listed here for completeness, not as a supported toggle. | Enabled |
-| `apoc-core` | APOC-equivalent built-in procedures and scalar functions (`apoc.bitwise.*`, …) | Enabled |
+| `apoc-core` | APOC-equivalent built-in procedures and scalar functions (`uni.bitwise.*`, …) | Enabled |
 | `rhai-plugins` | `Uni::load_rhai_plugin`: load Rhai-script plugins at runtime | Enabled |
 | `extism-plugins` | `Uni::load_wasm_extism`: load Extism WASM plugins (pulls in wasmtime) | Disabled |
 | `wasm-plugins` | `Uni::load_wasm_component`: load WASM Component Model plugins (pulls in wasmtime) | Disabled |
 | `pyo3-plugins` | `Uni::load_python_plugin`: load Python plugins (links libpython) | Disabled |
 | `failpoints` | Commit-path fault injection for crash-recovery tests. Test-only | Disabled |
-| `mimalloc` | Re-export `mimalloc::MiMalloc` as `uni_db::MiMalloc` so consumers can install it as the global allocator (~3× throughput on mutation-heavy workloads). Setting `#[global_allocator]` is still the binary's job. | Disabled |
+| `mimalloc` | Re-export `mimalloc::MiMalloc` as `uni_db::MiMalloc` so consumers can install it as the global allocator. Setting `#[global_allocator]` is still the binary's job. | Disabled |
 | `snapshot-internals` | Expose snapshot internals (advanced) | Disabled |
 | `storage-internals` | Expose storage internals (advanced) | Disabled |
 
@@ -376,6 +399,6 @@ cargo clippy -- -D warnings
 
 Now that Uni is installed:
 
-1. **[Quick Start](quickstart.md)** — Import data and run your first queries
+1. **[Quick Start](quickstart.md)** — Build a graph and run your first queries and rules
 2. **[CLI Reference](cli-reference.md)** — Learn all available commands
 3. **[Data Model](../concepts/data-model.md)** — Understand vertices, edges, and properties

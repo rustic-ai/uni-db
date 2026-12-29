@@ -72,7 +72,12 @@ CREATE RULE acme.risk_score AS ...     // Qualified name
 CREATE RULE `my-rule` AS ...           // Backtick-quoted for reserved words
 ```
 
-Identifiers: `[a-zA-Z_][a-zA-Z0-9_]*`. Reserved keywords that must be backtick-quoted if used as identifiers: `RULE`, `ALONG`, `PREV`, `FOLD`, `BEST`, `DERIVE`, `ASSUME`, `ABDUCE`, `QUERY`, `MODEL`.
+Identifiers: `[a-zA-Z_][a-zA-Z0-9_]*`. As a rule name these reserved words need backticks, in any case:
+
+- Locy: `ABDUCE`, `ALONG`, `ASSUME`, `BEST`, `DERIVE`, `EXPLAIN`, `FOLD`, `IS`, `MODEL`, `PREV`, `QUERY`, `RULE`, `THEN`, `TO`, `YIELD`
+- Cypher: `ALTER`, `AND`, `AS`, `ASC`, `ASCENDING`, `BY`, `CALL`, `CASE`, `CONTAINS`, `CREATE`, `DELETE`, `DESC`, `DESCENDING`, `DETACH`, `DISTINCT`, `DROP`, `EACH`, `ELSE`, `ENDS`, `FALSE`, `FOREACH`, `FROM`, `IF`, `IN`, `LIMIT`, `MATCH`, `MERGE`, `NOT`, `NULL`, `ON`, `OPTIONAL`, `OR`, `ORDER`, `OVER`, `PARTITION`, `RECURSIVE`, `REMOVE`, `RETURN`, `SET`, `SHOW`, `SKIP`, `STARTS`, `TRUE`, `UNION`, `UNWIND`, `VALID_AT`, `WHEN`, `WHERE`, `WITH`, `XOR`
+
+Variables of a pattern need them for the Cypher words and for `EXPLAIN`, `IS`, `THEN`, `TO` and `YIELD`. A column after `AS` needs none.
 
 ### Multi-Clause Union Semantics
 
@@ -336,7 +341,7 @@ Fixpoint converges when: (1) no new KEY tuples produced, AND (2) all monotonic a
 
 A second `WHERE`, placed **after `FOLD`**, filters the aggregated groups (SQL
 `HAVING`). There is no `HAVING` keyword — use `WHERE` in the post-FOLD position.
-It may reference FOLD output columns and KEY columns; multiple conditions combine
+It may reference FOLD output columns, KEY columns and a property of a KEY node (`c.name`); so may `REQUIRE`. Multiple conditions combine
 with `AND` (or commas).
 
 ```
@@ -457,6 +462,7 @@ Retains the single best derivation per KEY group, preserving the full witness ro
 BEST BY cost ASC                           // Minimum cost (ASC is default)
 BEST BY reliability DESC                   // Maximum reliability
 BEST BY cost ASC, priority DESC            // Multiple criteria (tie-breakers)
+BEST BY e.cost * e.risk ASC                // Any expression, yielded or not
 ```
 
 When `deterministic_best_by = true` (default), ties are broken by secondary sort on all remaining columns. Enables early pruning during semi-naive evaluation.
@@ -496,6 +502,7 @@ CREATE RULE access PRIORITY 100 AS      // Exception: admin override
 - Applied post-fixpoint: per KEY group, only derivations from highest-priority clause survive.
 - Equal-priority clauses contribute all their derivations (union).
 - All clauses must either all have PRIORITY or none have it (error: `MixedPriority`).
+- A recursive rule cannot have a PRIORITY (error: `PriorityInRecursion`); put it on a rule that reads the recursive one.
 
 ---
 
@@ -550,11 +557,11 @@ A positive `IS` reference to a PROB rule multiplies the referenced probability `
 
 ### Shared Proof Detection
 
-When two proofs of one fact rest on the same evidence (the same edge, the same referenced fact, or the fact itself through a cycle), or a row's positive part and an `IS NOT` rest on the same edge, the independence assumption fails and Uni emits `SharedProbabilisticDependency`. Shared nodes alone are not shared evidence: the diamond above warns about nothing. Without a warning, default and exact mode agree.
+When two proofs of one fact rest on the same evidence (the same edge, the same referenced fact, or the fact itself through a cycle), or a row's positive part and an `IS NOT` rest on the same edge, the independence assumption fails and Uni emits `SharedProbabilisticDependency`. Shared nodes alone are not shared evidence: the diamond above warns about nothing. The warning is also given for a rule without `FOLD` that derives one `PROB` fact twice. Without a warning, default and exact mode agree.
 
 ### Exact Probability (BDD-Based)
 
-When `exact_probability = true`, each shared fact is recomputed under possible-worlds semantics:
+When `exact_probability = true`, or with the semiring `bdd_exact` (Python: `with_config({"semiring": "bdd_exact"})`), each shared fact is recomputed under possible-worlds semantics:
 1. Each derivation row = its own event AND the formula of every positively referenced fact AND NOT the formula of every fact its `IS NOT` matched (rows over the same expression and the same nodes/relationships share one event); default mode keeps `1 - p` for `IS NOT`
 2. A fact = OR (MNOR) or AND (MPROD) of its rows, as a least fixpoint
 3. Build a BDD over the events and evaluate via Shannon expansion
@@ -610,7 +617,7 @@ DERIVE MERGE a, b                                             // MERGED_WITH edg
 
 `DERIVE MERGE a, b` creates a `MERGED_WITH` edge from `a` to `b`; it does not combine the two nodes. Properties on a `NEW` node are evaluated against the matched row and stored (with an internal `_skolem_id`), and one `NEW` node is created per matched row; edge properties are stored too.
 
-Each clause derives through its own head. The DERIVE command refuses a rule whose DERIVE clause has FOLD, REQUIRE, post-FOLD WHERE or BEST BY, or whose clauses have different PRIORITY values, and an endpoint the body does not bind to a node: put the FOLD in a `YIELD KEY` rule and derive from it with `IS`.
+Each clause derives through its own head. The DERIVE command refuses a rule whose DERIVE clause has FOLD, REQUIRE, post-FOLD WHERE or BEST BY, or whose clauses have different PRIORITY values, and an endpoint the body does not bind to a node: put the FOLD or BEST BY in a `YIELD KEY` rule and derive from it with `IS`.
 
 NEW node wardedness constraint: companion node must be bound by MATCH, not solely by IS references (error: `WardednessViolation`).
 
@@ -677,14 +684,41 @@ Returns the derivation tree showing which clauses and base facts produced a resu
 
 ### Python
 
+<!-- doc-run: setup
+from uni_db import Uni
+
+db = Uni.temporary()
+session = db.session()
+with session.tx() as tx:
+    tx.execute(
+        "CREATE (:Person {name: 'Alice', tenant: 'acme'})-[:KNOWS]->"
+        "(:Person {name: 'Bob', tenant: 'acme'})-[:KNOWS]->(:Person {name: 'Carol', tenant: 'other'})")
+    tx.commit()
+-->
 ```python
+program = """
+    CREATE RULE reach AS
+        MATCH (a:Person)-[:KNOWS]->(b:Person)
+        YIELD KEY a, KEY b
+    CREATE RULE reach AS
+        MATCH (a:Person)-[:KNOWS]->(m:Person)
+        WHERE m IS reach TO b
+        YIELD KEY a, KEY b
+"""
+derive = program + """
+    CREATE RULE infer_edges AS
+        MATCH (a:Person) WHERE a IS reach TO b
+        DERIVE (a)-[:REACHES]->(b)
+    DERIVE infer_edges
+"""
+
 # Session-level
-result = session.locy("CREATE RULE r AS ... YIELD ...", params={"key": "value"})
+result = session.locy(program + "QUERY reach WHERE a.name = $name", params={"name": "Alice"})
 
 # Builder pattern
-result = session.locy_with("QUERY r WHERE x = $val") \
-    .param("val", "Alice") \
-    .params({"a": 1, "b": 2}) \
+result = session.locy_with(program + "QUERY reach WHERE a.name = $name") \
+    .param("name", "Alice") \
+    .params({"x": 1, "y": 2}) \
     .timeout(60.0) \
     .max_iterations(500) \
     .max_memory(512 * 1024 * 1024) \
@@ -692,28 +726,31 @@ result = session.locy_with("QUERY r WHERE x = $val") \
     .run()
 
 # Per-rule / per-iteration profile: returns (LocyResult, LocyProfileOutput)
-result, profile = session.locy_with("QUERY r").profile()
+result, profile = session.locy_with(program).profile()
 
-# Session parameters are visible as $session.<key>, as in Cypher
+# Session parameters are visible as $session.<key>, as in Cypher (tx.locy and prepared programs too)
 session.params().set("tenant", "acme")
-result = session.locy("CREATE RULE t AS MATCH (n:Doc) WHERE n.tenant = $session.tenant YIELD KEY n")
+result = session.locy(
+    "CREATE RULE t AS MATCH (n:Person) WHERE n.tenant = $session.tenant YIELD KEY n")
 
 # Compilation-only introspection
-explain = session.locy_with("CREATE RULE r AS ...").explain()
-# explain.plan_text, explain.strata_count, explain.has_recursive_strata
+explain = session.locy_with(program).explain()
+explain.plan_text, explain.strata_count, explain.has_recursive_strata
 
-# Transaction-level
+# Transaction-level: `tx.locy` writes what DERIVE derives into the transaction
 with session.tx() as tx:
-    result = tx.locy("DERIVE infer_edges")
-    result = tx.locy_with("QUERY r WHERE x = $val").param("val", "Alice").run()
-    session_result = session.locy("DERIVE infer_edges")
+    result = tx.locy(derive)
+    result = tx.locy_with(program + "QUERY reach WHERE a.name = $name").param("name", "Alice").run()
+    tx.commit()
+
+# From a session, DERIVE only collects the facts; a transaction applies them
+session_result = session.locy(derive)
+with session.tx() as tx:
     tx.apply(session_result.derived_fact_set)
     tx.commit()
 
-# Async equivalents: await session.locy(...), async with await session.tx() as tx
-
 # Rule registry
-session.rules().register("CREATE RULE reach AS ...")
+session.rules().register(program)
 session.rules().list()       # -> ["reach"]
 session.rules().get("reach") # -> RuleInfo { name, clause_count, is_recursive }
 session.rules().remove("reach")
@@ -721,15 +758,19 @@ session.rules().count()
 session.rules().clear()
 ```
 
+The async methods are the same, awaited: `await session.locy(...)`, `async with await session.tx() as tx`.
+
 ### Rust
 
 ```rust
+use uni_db::locy::LocyConfig;
+
 // Session-level
 let result = session.locy("CREATE RULE r AS ... YIELD ...").await?;
 
 // Builder pattern
-// `with_config` replaces the whole LocyConfig (params are kept), so call it
-// BEFORE `.timeout` / `.max_iterations` / `.allow_partial`, or they are lost.
+// `.timeout`, `.max_iterations` and `.allow_partial` win over `with_config`,
+// whichever is called first; bound params are kept.
 let result = session.locy_with("QUERY r WHERE x = $val")
     .with_config(LocyConfig::default())
     .param("val", "Alice")
@@ -840,7 +881,7 @@ USE acme.common                       // Glob import
 USE acme.common { control, reachable } // Selective import
 ```
 
-`USE` imports rules from a module registered with `rules().register` (a `MODULE a.b` program's rules are registered as `a.b.<rule>`): the glob form imports all of them under their short names, the selective form only the listed ones. An unregistered module fails with `ModuleNotFound`, a listed rule the module lacks with `ImportNotFound`. A program sees the database's registered modules plus its session's.
+`USE` imports rules from a module registered with `rules().register` (a `MODULE a.b` program's rules are registered as `a.b.<rule>`): the glob form imports all of them under their short names, the selective form only the listed ones. An unregistered module fails with `ModuleNotFound`, a listed rule the module lacks with `ImportNotFound`. A program sees the rules its session has: the database's as they were when the session was opened, plus those registered on the session. Call `db.rules().register(...)` before `db.session()`.
 
 ```
 // registered once: db.rules().register("MODULE acme.common CREATE RULE control AS MATCH (a)-[:OWNS]->(b) YIELD KEY a, KEY b")
@@ -878,7 +919,7 @@ a.b.c.my_rule                // Deep nesting
 | `top_k_proofs` | `usize` | `0` | Retain at most k proofs per fact (0 = unlimited) |
 | `params` | `HashMap<String, Value>` | `{}` | Parameter bindings for `$name` references |
 | `goal_directed` | `GoalDirected` | `Auto` | Eligible bound goals use restricted evaluation with deferred full facts |
-| `returned_rules` | `ReturnedRules` | `All` | Which rules' facts the result carries: `All`, `Nothing`, `Only(vec![names])` (Python: `"all"`, `"none"` or a list of names). Commands answer the same either way |
+| `returned_rules` | `ReturnedRules` | `All` | Which rules' facts the result carries: `All`, `Nothing`, `Only(vec![names])` (Python: `"all"`, `"none"` or a list of names). It holds for rules derived on the first read of `.derived` too. Commands answer the same either way |
 | `semiring` | `SemiringKind` | `AddMultProb` | Probability algebra; exact mode requires a coherent semiring |
 | `neural_predicates_preview` | `bool` | `true` | Enables neural syntax during configured compilation/evaluation |
 | `classifier_cache_max` | `usize` | `100_000` | Maximum classifier cache entries |
@@ -902,6 +943,8 @@ session.locy_with(program).with_config({
 
 ```rust
 // Rust -- full config override
+use uni_db::locy::LocyConfig;
+
 let config = LocyConfig {
     exact_probability: true,
     strict_probability_domain: true,

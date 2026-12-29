@@ -6,9 +6,9 @@ Supply chains are deeply nested graphs (Part A -> Part B -> Part C). Uni's speci
 
 | Challenge | Traditional Approach | Uni Approach |
 |-----------|----------------------|--------------|
-| **Recursive Depth** | SQL `WITH RECURSIVE` is slow and hard to optimize. | **Vectorized Recursion**: `MATCH (n)-[:PART_OF*]->(m)` is optimized for deep paths. |
+| **Recursive Depth** | SQL `WITH RECURSIVE` is long to write and hard to optimize. | **Variable-length patterns**: `MATCH (n)-[:PART_OF*]->(m)` is one line and walks the in-memory adjacency cache. |
 | **Variable Data** | Parts have widely varying specs (resistors vs. CPUs). Relational schemas explode. | **Flexible Schema**: Store distinct part specs as JSON properties in the same `Part` label. |
-| **Analytics** | Hard to aggregage cost/weight up the tree. | **Aggregation Pushdown**: Fast summation over traversal paths. |
+| **Analytics** | Hard to aggregate cost/weight up the tree. | **Aggregation over paths**: `SUM` over the parts a traversal reaches. |
 
 ---
 
@@ -16,7 +16,7 @@ Supply chains are deeply nested graphs (Part A -> Part B -> Part C). Uni's speci
 
 A supplier notifies you that "Part X" has a defect. You need to find:
 1.  All finished products that contain Part X (recursively).
-2.  The total revenue at risk.
+2.  What a product costs to build, from the cost of its parts.
 
 ### 1. Schema Definition
 
@@ -79,6 +79,18 @@ tx.commit().await?;
 
 Find all products affected by the defective part.
 
+<!-- doc-run: cypher -->
+<!-- doc-run: setup
+import uni_db
+db = uni_db.Uni.temporary()
+with db.session().tx() as tx:
+    tx.execute("""
+        CREATE (:Product {name: 'Smartphone X', price: 799.0})
+            -[:ASSEMBLED_FROM]->(:Part {sku: 'BOARD', cost: 90.0})
+            -[:ASSEMBLED_FROM]->(:Part {sku: 'RES-10K', cost: 0.05})
+    """)
+    tx.commit()
+-->
 ```cypher
 // Start at the defective part
 MATCH (defective:Part {sku: 'RES-10K'})
@@ -117,8 +129,10 @@ MATCH (p)-[:ASSEMBLED_FROM*]->(part:Part)
 RETURN p.name, SUM(part.cost) AS total_bom_cost
 ```
 
+The pattern matches once per path, so a part that is used in two assemblies counts twice, as it should in a rollup. The model has no quantities; if an assembly uses ten of a part, put the number on the `ASSEMBLED_FROM` edge and multiply it in.
+
 ### Key Advantages
 
-*   **Deep Traversal Speed**: Uni's adjacency cache ensures that each hop is a simple memory lookup, not a disk seek. BOM explosions that take seconds in SQL take milliseconds in Uni.
+*   **Deep Traversal Speed**: Uni's adjacency cache makes each hop a memory lookup, not a join.
 *   **Schema Flexibility**: You can store resistors, capacitors, screens, and batteries in the same `Part` dataset without a sparse column mess.
 *   **Vector Potential**: You could even add embeddings to parts (e.g., image of the component) to find visual duplicates in your inventory.

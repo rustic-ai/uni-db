@@ -10,7 +10,7 @@
 
 // Rust guideline compliant
 
-use super::harness::run;
+use super::harness::{record_btree, run};
 use anyhow::Result;
 use uni_db::core::schema::{IndexDefinition, IndexStatus, KeyKind};
 use uni_db::{Uni, UniConfig};
@@ -101,11 +101,11 @@ async fn btic_lifecycle_plain_index_is_upgraded_at_open() -> Result<()> {
     let path = dir.path().to_string_lossy().to_string();
     {
         let db = Uni::open(&path).config(config()).build().await?;
-        // Declared while `v` is undeclared, so it is recorded without a key.
+        // Recorded while `v` is undeclared, as an earlier release did: no key.
         run(&db, "CREATE LABEL Span (id INT)").await?;
         run(&db, "CREATE (:Span {id: 0})").await?;
         db.flush().await?;
-        run(&db, "CREATE INDEX idx_v FOR (e:Span) ON (e.v)").await?;
+        record_btree(&db, "idx_v", "Span", "v")?;
         run(&db, "ALTER LABEL Span ADD PROPERTY v BTIC").await?;
         assert_eq!(key_kind(&db), None, "the scenario needs an unkeyed index");
         run(&db, ROWS).await?;

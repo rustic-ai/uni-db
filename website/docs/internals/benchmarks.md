@@ -238,6 +238,17 @@ linear growth; `~=` / `uni.vector.query` is the index-served form.
 
 Combined vector similarity + graph traversal query:
 
+<!-- doc-run: setup
+import uni_db
+
+db = uni_db.Uni.in_memory()
+session = db.session()
+vec = [1.0, 0.0]
+with session.tx() as tx:
+    tx.execute("CREATE (:Person {embedding: [1.0, 0.0]})-[:KNOWS]->(:Person {name: 'Bo', age: 3})")
+    tx.commit()
+-->
+<!-- doc-run: cypher -->
 ```cypher
 MATCH (a:Person)-[:KNOWS]->(b:Person)
 WHERE vector_similarity(a.embedding, $vec) > 0.8 AND b.age >= 1
@@ -307,7 +318,6 @@ These operations use indexes or local graph structure and are independent of tot
 | Operation | 1K | 5K | 8K | Growth Factor (1K→8K) |
 |-----------|-----|-----|-----|----------------------|
 | Vector KNN (HNSW) | 6.89 ms | 9.85 ms | 11.29 ms | 1.6x (data: 8x) |
-| Vector similarity filter | 6.12 ms | 6.91 ms | 7.80 ms | 1.3x (data: 8x) |
 | ORDER BY + LIMIT | 2.93 ms | 3.45 ms | 3.97 ms | 1.4x (data: 8x) |
 
 ### What Scales Super-Linearly (Edge-Density Sensitive)

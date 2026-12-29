@@ -72,6 +72,13 @@ pub struct PropertyChange {
     pub property: String,
     /// Its name afterwards; `None` when it is dropped.
     pub renamed_to: Option<String>,
+    /// Whether a live row that has a value for the property is in the way.
+    ///
+    /// Set for what a dropped label or edge type left behind, which nobody asked
+    /// to take from the rows written under the name since. Not stored: once the
+    /// change has begun, there is no such row.
+    #[serde(skip)]
+    pub only_unused: bool,
 }
 
 /// A [`PropertyChange`] that has started and not finished, stored before any
@@ -131,6 +138,11 @@ impl PropertyChange {
     fn finds_new_name(&self, props: &Properties) -> bool {
         let new = self.renamed_to.as_ref().and_then(|new| props.get(new));
         new.is_some_and(|value| !value.is_null())
+    }
+
+    /// Whether a row with `props` has a value this change must not take.
+    fn finds_value(&self, props: &Properties) -> bool {
+        self.only_unused && props.get(&self.property).is_some_and(|v| !v.is_null())
     }
 
     /// Makes the change in the properties of one row; tells whether it had
@@ -220,6 +232,10 @@ pub struct RowsInTheWay {
     nodes: usize,
     /// Relationships that do.
     relationships: usize,
+    /// Nodes with a value that must stay.
+    valued_nodes: usize,
+    /// Relationships with one.
+    valued_relationships: usize,
     /// Nodes by a second label of theirs that declares the property, too.
     shared: BTreeMap<String, usize>,
     /// Stored nodes of which a transaction changed the labels.
@@ -230,6 +246,7 @@ impl RowsInTheWay {
     /// Looks at one live relationship.
     pub fn look_at_relationship(&mut self, change: &PropertyChange, props: &Properties) {
         self.relationships += usize::from(change.finds_new_name(props));
+        self.valued_relationships += usize::from(change.finds_value(props));
     }
 
     /// Counts one node that gained or lost a label in the transaction that
@@ -247,6 +264,7 @@ impl RowsInTheWay {
         props: &Properties,
     ) {
         self.nodes += usize::from(change.finds_new_name(props));
+        self.valued_nodes += usize::from(change.finds_value(props));
         for label in change.sharers(schema, labels) {
             *self.shared.entry(label.clone()).or_default() += 1;
         }
@@ -268,6 +286,20 @@ impl RowsInTheWay {
                 blockers.push(format!(
                     "{} with a value for '{new}' already; remove it there first",
                     counted(n, noun)
+                ));
+            }
+        }
+        let valued = [
+            (self.valued_nodes, "node"),
+            (self.valued_relationships, "relationship"),
+        ];
+        for (n, noun) in valued {
+            if n > 0 {
+                blockers.push(format!(
+                    "{} written since '{}' was dropped, with a value for it; remove that value \
+                     first, or declare the property again with the type it had",
+                    counted(n, noun),
+                    change.entity
                 ));
             }
         }
@@ -691,6 +723,7 @@ mod tests {
             entity: "Doc".to_string(),
             property: "a".to_string(),
             renamed_to: renamed_to.map(str::to_string),
+            only_unused: false,
         }
     }
 

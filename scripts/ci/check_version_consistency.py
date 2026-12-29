@@ -8,9 +8,10 @@ release time and only for that one file. Two gaps let a wrong version ship:
   * `uni_pydantic.__version__` was a hand-written literal that nothing checked.
     It drifted to `2.5.0` against a `3.3.0` package — the exact failure
     `docs/releasing_version_bump.md` warned was un-enforced.
-  * The release-time check runs too late to stop the drift being merged.
+  * The release-time check runs too late: the drift is on main by then.
 
-This runs in `release-guards` on every PR. It asserts the pyproject version
+This runs in the `static-guards` job of `ci.yml`, on a push to main, and in the
+local runbook. It asserts the pyproject version
 matches the workspace, and that `__init__.py` derives `__version__` rather than
 restating it, so the duplicate cannot come back.
 
@@ -19,6 +20,10 @@ of `"5.0.0"` also admits 5.3.0, and cargo picks the newest, so an exact
 `uni-db = "=5.0.0"` was built with the internal crates of 5.3.0 and did not
 compile. Each entry of `[workspace.dependencies]` with a path must therefore say
 `"=X.Y.Z"`, and no member may state a version of its own for a path dependency.
+
+A line of the documentation to put into a `Cargo.toml` (`uni-db = "7"`) must name
+the workspace's major version: with another, cargo selects another release than
+the one the page describes.
 
 Exit code 0 = consistent, 1 = drift.
 """
@@ -37,6 +42,36 @@ PYDANTIC_PYPROJECT = ROOT / "bindings/uni-pydantic/pyproject.toml"
 # A literal assignment such as `__version__ = "2.5.0"`. A derived one
 # (`__version__ = _package_version()`) has no quotes and is what we want.
 LITERAL_VERSION = re.compile(r"""^__version__\s*=\s*["'][^"']+["']""", re.M)
+
+
+# A dependency line as a reader copies it. Placeholders (`"..."`, `"<version>"`) and
+# a version named in running text are none.
+INSTALL_LINE = re.compile(
+    r"""^\s*uni-db\s*=\s*(?:\{.*?\bversion\s*=\s*)?["'][=^~]?(\d+)[^"']*["']""", re.M
+)
+
+
+def wrong_install_lines(want: str, documents: dict[str, str]) -> list[str]:
+    """The dependency lines of the documents that name another major version."""
+    major = want.partition(".")[0]
+    lines = [
+        (f"{name}:{text.count(chr(10), 0, line.start(1)) + 1}", line)
+        for name, text in documents.items()
+        for line in INSTALL_LINE.finditer(text)
+    ]
+    if not lines:
+        return ["no `uni-db = ..` line found in the documentation"]
+    return [
+        f"{where}: `{line[0].strip()}` names another major version than {want}"
+        for where, line in lines
+        if line[1] != major
+    ]
+
+
+def install_pages() -> dict[str, str]:
+    paths = [ROOT / "README.md", ROOT / "crates/uni/README.md"]
+    paths += sorted((ROOT / "website/docs").rglob("*.md"))
+    return {p.relative_to(ROOT).as_posix(): p.read_text() for p in paths}
 
 
 def workspace_version() -> str:
@@ -95,6 +130,7 @@ def main() -> int:
         )
 
     failures.extend(inexact_requirements(want))
+    failures.extend(wrong_install_lines(want, install_pages()))
 
     if failures:
         print("Version consistency check FAILED:\n")
@@ -104,7 +140,9 @@ def main() -> int:
         print("See docs/releasing_version_bump.md for the bump checklist.")
         return 1
 
-    print(f"OK: package versions and crate requirements consistent at {want}")
+    print(
+        f"OK: package versions, crate requirements and install lines consistent at {want}"
+    )
     return 0
 
 

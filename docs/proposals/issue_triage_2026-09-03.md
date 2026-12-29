@@ -1,5 +1,7 @@
 # Open-issue triage and reprioritization — 2026-09-03
 
+> **State on 2026-12-29:** Worked through in 4.0.0. "Unpushed" below describes the day of writing.
+
 44 open issues, ordered against the principle the LDBC remediation document
 already established: **wrong answers before crashes before gaps before speed**,
 and anything that stops the system defending itself outranks optimization.

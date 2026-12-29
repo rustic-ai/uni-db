@@ -106,6 +106,9 @@ impl SchedulerJobRecord {
 #[derive(Debug)]
 pub struct Scheduler {
     records: Mutex<Vec<SchedulerJobRecord>>,
+    /// Why the last run of a job failed, by the name of the job as written.
+    /// Locked after `records` where both are.
+    last_errors: Mutex<HashMap<String, String>>,
     paused: AtomicBool,
 }
 
@@ -121,6 +124,7 @@ impl Scheduler {
     pub fn new() -> Self {
         Self {
             records: Mutex::new(Vec::new()),
+            last_errors: Mutex::new(HashMap::new()),
             paused: AtomicBool::new(true),
         }
     }
@@ -184,6 +188,7 @@ impl Scheduler {
 
     fn upsert(&self, record: SchedulerJobRecord) {
         let mut records = self.records.lock();
+        self.last_errors.lock().remove(&record.id.to_string());
         // Upsert by name: re-registering the same job REPLACES its record rather
         // than pushing a duplicate. Two records for one id would double-fire, and
         // a single `cancel` would leave the stale copy behind.
@@ -211,6 +216,15 @@ impl Scheduler {
     #[must_use]
     pub fn list(&self) -> Vec<SchedulerJobRecord> {
         self.records.lock().clone()
+    }
+
+    /// Why the last run of a job failed.
+    ///
+    /// `None` if it succeeded, if the job has not run since it was scheduled
+    /// or since the database was opened, or if no job matches `id`.
+    #[must_use]
+    pub fn last_error(&self, id: &QName) -> Option<String> {
+        self.last_errors.lock().get(&id.to_string()).cloned()
     }
 
     /// Look up the cancellation token associated with a registered job.
@@ -410,7 +424,40 @@ impl Scheduler {
         }
     }
 
+    /// Mark a job's run as failed for `reason`, which [`Self::last_error`]
+    /// then returns.
+    ///
+    /// Otherwise the same as [`Self::mark_finished`] without success.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use uni_plugin::QName;
+    /// use uni_plugin::scheduler::Scheduler;
+    ///
+    /// let scheduler = Scheduler::new();
+    /// let job = QName::new("acme", "sweep");
+    /// scheduler.add_job(job.clone());
+    /// scheduler.mark_failed(&job, "no such label");
+    /// assert_eq!(scheduler.last_error(&job).as_deref(), Some("no such label"));
+    /// scheduler.mark_finished(&job, true);
+    /// assert_eq!(scheduler.last_error(&job), None);
+    /// ```
+    pub fn mark_failed(&self, id: &QName, reason: impl Into<String>) {
+        // Before the run is marked finished: who sees it finished finds the
+        // reason. A job that is gone has nothing to report.
+        let known = self.cancel_token_for(id).is_some();
+        if known {
+            let mut last_errors = self.last_errors.lock();
+            last_errors.insert(id.to_string(), reason.into());
+        }
+        self.mark_finished(id, false);
+    }
+
     /// Mark a job's run as finished (success or failure).
+    ///
+    /// A failure without a reason keeps the last one ([`Self::mark_failed`]
+    /// gives one).
     ///
     /// Recomputes `next_fire_at` from the job's [`Schedule`] using
     /// `SystemTime::now()` as the reference point. If the schedule has
@@ -454,6 +501,7 @@ impl Scheduler {
 
         if success {
             r.consecutive_failures = 0;
+            self.last_errors.lock().remove(&id.to_string());
         } else {
             r.consecutive_failures = r.consecutive_failures.saturating_add(1);
         }
@@ -744,6 +792,12 @@ pub trait SchedulerControl: Send + Sync + std::fmt::Debug {
 
     /// Snapshot of every known job.
     fn list(&self) -> Vec<SchedulerJobRecord>;
+
+    /// Why the last run of a job failed, `None` if it did not or if this
+    /// scheduler does not keep it (the default).
+    fn last_error(&self, _id: &QName) -> Option<String> {
+        None
+    }
 
     /// Submit an inline write-mode Cypher body for synchronous
     /// execution. The default impl returns an error so simple

@@ -16,6 +16,7 @@
 
 // Rust guideline compliant
 
+use super::index_keys::harness::record_btree;
 use anyhow::Result;
 use uni_db::{DataType, IndexType, ScalarType, Uni};
 
@@ -153,14 +154,14 @@ async fn nested_type_scalar_index_is_refused_by_the_schema_builder() -> Result<(
     Ok(())
 }
 
-/// An index already in the catalog (here declared while the property was
-/// untyped, then typed LIST<INT>) is recorded `Failed` at its first build, is
+/// An index already in the catalog (here recorded while the property was
+/// undeclared, as an earlier release did, then typed LIST<INT>) is recorded `Failed` at its first build, is
 /// not rebuilt at every later flush, and stays `Failed` through a rebuild.
 #[tokio::test]
 async fn nested_type_scalar_index_in_a_catalog_is_failed_not_retried() -> Result<()> {
     let db = Uni::in_memory().build().await?;
     run(&db, "CREATE LABEL Message (id INT)").await?;
-    run(&db, "CREATE INDEX idx_ts FOR (m:Message) ON (m.ts)").await?;
+    record_btree(&db, "idx_ts", "Message", "ts")?;
     run(&db, "ALTER LABEL Message ADD PROPERTY ts LIST<INT>").await?;
     run(&db, "CREATE (:Message {id: 1, ts: [12]})").await?;
     db.flush().await?;

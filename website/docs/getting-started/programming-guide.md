@@ -2,6 +2,8 @@
 
 This guide walks you through building applications with Uni using the Rust or Python API. Select your preferred language - all code examples will switch to match your choice.
 
+The examples build on each other: read them from top to bottom, and keep one session or program open. Blocks that need something you may not have, such as a bucket, say so.
+
 ## Prerequisites
 
 Before starting, ensure you have Uni installed for your language:
@@ -12,18 +14,18 @@ Before starting, ensure you have Uni installed for your language:
 
     ```toml
     [dependencies]
-    uni-db = "6"
+    uni-db = "7"
     tokio = { version = "1", features = ["full"] }
     ```
 
 === "Python"
 
-    Install from PyPI or build from source:
+    Install from PyPI (Python 3.12 or newer) or build from source:
 
     ```bash
     pip install uni-db
 
-    # Or build from source
+    # Or build from source, in a clone of the repository
     cd bindings/uni-db
     pip install maturin
     maturin develop --release
@@ -48,6 +50,7 @@ The first step is opening or creating a database. Uni uses a builder pattern for
 
         // Open existing database (fails if doesn't exist)
         let db = Uni::open_existing("./my-graph").build().await?;
+        db.shutdown().await?;
 
         // Create new database (fails if already exists)
         let db = Uni::create("./new-graph").build().await?;
@@ -85,7 +88,7 @@ The first step is opening or creating a database. Uni uses a builder pattern for
 
 ### Configuration Options
 
-Configure cache size, parallelism, and other options:
+Configure cache size, parallelism, and other options. One process holds a store for writing at a time, so each example here closes the database before the next one opens it:
 
 === "Rust"
 
@@ -95,11 +98,12 @@ Configure cache size, parallelism, and other options:
     let db = Uni::open("./my-graph")
         .config(UniConfig {
             cache_size: 2 * 1024 * 1024 * 1024,  // 2 GB cache
-            parallelism: 8,                       // 8 worker threads
+            parallelism: 8,                       // partitions per query plan
             ..Default::default()
         })
         .build()
         .await?;
+    db.shutdown().await?;
     ```
 
 === "Python"
@@ -108,9 +112,10 @@ Configure cache size, parallelism, and other options:
     db = (
         uni_db.UniBuilder.open("./my-graph")
         .cache_size(2 * 1024 * 1024 * 1024)  # 2 GB cache
-        .parallelism(8)                       # 8 worker threads
+        .parallelism(8)                       # partitions per query plan
         .build()
     )
+    db.shutdown()
     ```
 
 ### Cloud Storage
@@ -140,6 +145,7 @@ Open databases directly from cloud object stores:
 
 === "Python"
 
+    <!-- doc-run: skip reason="needs cloud buckets and credentials" -->
     ```python
     # Amazon S3
     db = uni_db.UniBuilder.open("s3://my-bucket/graph-data").build()
@@ -197,6 +203,7 @@ Hybrid mode keeps commits in a local WAL, so they don't wait on the object store
 
 === "Python"
 
+    <!-- doc-run: skip reason="needs a cloud bucket and credentials" -->
     ```python
     db = (
         uni_db.UniBuilder.open("./local-wal")
@@ -264,6 +271,11 @@ Control when data is flushed to storage:
 ## Defining Schema
 
 Before inserting data, define your graph schema with vertex labels, edge types, and properties.
+
+!!! warning "`.property()` and `.vector()` declare a required value"
+    A property declared with `.property(...)` or `.vector(...)` is `NOT NULL`: every write to the label or edge type must give it a value, also a write that updates a row stored before the declaration. A write without it fails with `UniError::Constraint` (Python `UniConstraintError`).
+
+    Declare an optional property with `.property_nullable(...)`, and an optional vector with `.property_nullable("embedding", DataType::Vector { dimensions: 384 })` in Rust or `.property_nullable("embedding", "vector:384")` in Python. In Cypher DDL a property is optional unless it says `NOT NULL`.
 
 ### Using the Schema Builder
 
@@ -397,7 +409,8 @@ For simple cases, use the schema builder (Rust) or direct schema calls (Python):
         .property("title", DataType::String)  // Now typed column
         .property("author", DataType::String) // Now typed column
         .apply().await?;
-    // 'tags' and 'year' remain in overflow_json
+    // 'tags' and 'year' remain in overflow_json.
+    // From here on, every new Document needs a title and an author.
     ```
 
 === "Python"
@@ -433,7 +446,8 @@ For simple cases, use the schema builder (Rust) or direct schema calls (Python):
         .property("author", "string") # Now typed column
         .apply()
     )
-    # 'tags' and 'year' remain in overflow_json
+    # 'tags' and 'year' remain in overflow_json.
+    # From here on, every new Document needs a title and an author.
     ```
 
 **Use Cases:**
@@ -462,8 +476,9 @@ Execute Cypher queries to read and write data.
     let session = db.session();
     let tx = session.tx().await?;
 
-    // Create a single vertex
-    tx.execute("CREATE (p:Person {name: 'Alice', age: 30})").await?;
+    // Create single vertices
+    tx.execute("CREATE (p:Person {name: 'Grace', age: 41})").await?;
+    tx.execute("CREATE (c:Company {name: 'TechCorp', founded: 2010})").await?;
 
     // Create multiple vertices and an edge
     tx.execute(r#"
@@ -487,8 +502,9 @@ Execute Cypher queries to read and write data.
     session = db.session()
     tx = session.tx()
 
-    # Create a single vertex
-    tx.execute("CREATE (p:Person {name: 'Alice', age: 30})")
+    # Create single vertices
+    tx.execute("CREATE (p:Person {name: 'Grace', age: 41})")
+    tx.execute("CREATE (c:Company {name: 'TechCorp', founded: 2010})")
 
     # Create multiple vertices and an edge
     tx.execute("""
@@ -826,6 +842,30 @@ Group multiple operations into atomic transactions.
 
 Store and search vector embeddings for semantic similarity.
 
+The examples call `compute_embedding`, which stands for your embedding model. This substitute only counts letters, so its results mean little, but the examples run with it:
+
+=== "Rust"
+
+    ```rust
+    fn compute_embedding(text: &str) -> Vec<f32> {
+        let mut vector = vec![0.0_f32; 384];
+        for byte in text.to_lowercase().bytes() {
+            vector[byte as usize] += 1.0;
+        }
+        vector
+    }
+    ```
+
+=== "Python"
+
+    ```python
+    def compute_embedding(text):
+        vector = [0.0] * 384
+        for byte in text.lower().encode():
+            vector[byte] += 1.0
+        return vector
+    ```
+
 ### Setting Up Vector Properties
 
 === "Rust"
@@ -833,7 +873,7 @@ Store and search vector embeddings for semantic similarity.
     ```rust
     // Add vector property to schema
     db.schema()
-        .label("Document")
+        .label("Article")
             .property("title", DataType::String)
             .property("content", DataType::String)
             .vector("embedding", 384)  // 384 dimensions
@@ -852,7 +892,7 @@ Store and search vector embeddings for semantic similarity.
     # Add vector property and index via schema builder
     (
         db.schema()
-        .label("Document")
+        .label("Article")
         .property("title", "string")
         .property("content", "string")
         .vector("embedding", 384)
@@ -873,7 +913,7 @@ Store and search vector embeddings for semantic similarity.
     let embedding: Vec<f32> = compute_embedding("Machine learning fundamentals");
 
     tx.execute_with(r#"
-        CREATE (d:Document {
+        CREATE (d:Article {
             title: $title,
             content: $content,
             embedding: $embedding
@@ -898,7 +938,7 @@ Store and search vector embeddings for semantic similarity.
     embedding = compute_embedding("Machine learning fundamentals")
 
     tx.execute_with("""
-        CREATE (d:Document {
+        CREATE (d:Article {
             title: $title,
             content: $content,
             embedding: $embedding
@@ -921,7 +961,7 @@ Store and search vector embeddings for semantic similarity.
 
     // Vector search via Cypher (procedure)
     let results = session.query_with(r#"
-        CALL uni.vector.query('Document', 'embedding', $vec, 10)
+        CALL uni.vector.query('Article', 'embedding', $vec, 10)
         YIELD node, distance
         RETURN node.title AS title, distance
         ORDER BY distance
@@ -932,7 +972,7 @@ Store and search vector embeddings for semantic similarity.
 
     // Vector search via Cypher (operator)
     let results = session.query_with(r#"
-        MATCH (d:Document)
+        MATCH (d:Article)
         WHERE d.embedding ~= $vec
         RETURN d.title AS title, d._score AS score
         ORDER BY score DESC
@@ -951,7 +991,7 @@ Store and search vector embeddings for semantic similarity.
 
     # Vector search via Cypher (procedure)
     results = session.query_with("""
-        CALL uni.vector.query('Document', 'embedding', $vec, 10)
+        CALL uni.vector.query('Article', 'embedding', $vec, 10)
         YIELD node, distance
         RETURN node.title AS title, distance
         ORDER BY distance
@@ -962,7 +1002,7 @@ Store and search vector embeddings for semantic similarity.
 
     # Vector search via Cypher (operator)
     results = session.query_with("""
-        MATCH (d:Document)
+        MATCH (d:Article)
         WHERE d.embedding ~= $vec
         RETURN d.title AS title, d._score AS score
         ORDER BY score DESC
@@ -1061,7 +1101,7 @@ For large datasets, use the bulk writer for efficient loading.
 
 ## Sessions
 
-Sessions provide scoped context for multi-tenant queries and are the primary scope for reads.
+Sessions provide scoped context for multi-tenant queries and are the primary scope for reads. Every statement of a session sees its parameters as `$session.<key>`: queries, Locy programs, prepared statements, and what runs in a transaction of the session.
 
 === "Rust"
 
@@ -1160,42 +1200,50 @@ Access historical database states using Cypher clauses.
 === "Rust"
 
     ```rust
+    // A snapshot keeps the state of the database under an id
+    let snapshot_id = db.create_snapshot("before-cleanup").await?;
+
     let session = db.session();
 
-    // Query a specific snapshot by ID
-    let results = session.query(r#"
+    // Query a specific snapshot by ID. The clause takes a literal string.
+    let results = session.query(&format!(r#"
         MATCH (n:Person)
         RETURN n.name AS name
-        VERSION AS OF 'snap_123'
-    "#).await?;
+        VERSION AS OF '{snapshot_id}'
+    "#)).await?;
 
-    // Query the snapshot that was current at a timestamp
+    // Query the snapshot that was current at a point in time (here the newest)
     let results = session.query(r#"
         MATCH (n:Person)
         RETURN n.name AS name
-        TIMESTAMP AS OF '2025-02-01T12:00:00Z'
+        TIMESTAMP AS OF '2030-01-01T00:00:00Z'
     "#).await?;
     ```
 
 === "Python"
 
     ```python
+    # A snapshot keeps the state of the database under an id
+    snapshot_id = db.create_snapshot("before-cleanup")
+
     session = db.session()
 
-    # Query a specific snapshot by ID
-    results = session.query("""
+    # Query a specific snapshot by ID. The clause takes a literal string.
+    results = session.query(f"""
         MATCH (n:Person)
         RETURN n.name AS name
-        VERSION AS OF 'snap_123'
+        VERSION AS OF '{snapshot_id}'
     """)
 
-    # Query the snapshot that was current at a timestamp
+    # Query the snapshot that was current at a point in time (here the newest)
     results = session.query("""
         MATCH (n:Person)
         RETURN n.name AS name
-        TIMESTAMP AS OF '2025-02-01T12:00:00Z'
+        TIMESTAMP AS OF '2030-01-01T00:00:00Z'
     """)
     ```
+
+An id that no snapshot has, or a time before the first snapshot, is an error.
 
 ---
 
@@ -1365,7 +1413,7 @@ Handle errors appropriately in your application.
 
 ## Complete Example: Social Network
 
-Here's a complete example building a simple social network application.
+Here's a complete example building a simple social network application. It is a program of its own.
 
 === "Rust"
 
@@ -1420,8 +1468,8 @@ Here's a complete example building a simple social network application.
 
         // Create posts
         tx.execute(r#"
-            MATCH (a:User {username: 'alice'})
-            CREATE (a)-[:POSTED]->(p:Post {content: 'Hello world!', timestamp: 1704067200000})
+            MATCH (b:User {username: 'bob'})
+            CREATE (b)-[:POSTED]->(p:Post {content: 'Hello world!', timestamp: 1704067200000})
         "#).await?;
         tx.commit().await?;
 
@@ -1489,6 +1537,7 @@ Here's a complete example building a simple social network application.
 
 === "Python"
 
+    <!-- doc-run: fresh -->
     ```python
     import uni_db
 
@@ -1540,8 +1589,8 @@ Here's a complete example building a simple social network application.
 
             # Create posts
             tx.execute("""
-                MATCH (a:User {username: 'alice'})
-                CREATE (a)-[:POSTED]->(p:Post {content: 'Hello world!', timestamp: 1704067200000})
+                MATCH (b:User {username: 'bob'})
+                CREATE (b)-[:POSTED]->(p:Post {content: 'Hello world!', timestamp: 1704067200000})
             """)
 
             tx.commit()
@@ -1586,8 +1635,7 @@ Here's a complete example building a simple social network application.
         for row in influential:
             print(f"  @{row['username']}: {row['score']:.4f}")
 
-    if __name__ == "__main__":
-        main()
+    main()
     ```
 
 ---
@@ -1603,4 +1651,5 @@ You now have the foundation to build applications with Uni. Continue learning:
 | [Schema Design](../guides/schema-design.md) | Best practices for graph modeling |
 | [Performance Tuning](../guides/performance-tuning.md) | Optimization techniques |
 | [Rust API Reference](../reference/rust-api.md) | Complete Rust API docs |
+| [Upgrading](../guides/upgrading.md) | What to check when you move to a new release |
 | [Python API Reference](../reference/python-api.md) | Complete Python API docs |

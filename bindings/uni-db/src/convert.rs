@@ -1037,7 +1037,7 @@ pub fn locy_result_to_py(py: Python, result: uni_db::locy::LocyResult) -> PyResu
     let derived_dict = PyDict::new(py);
     let all = py
         .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(result.derived_rules()))
-        .map_err(crate::exceptions::uni_error_to_pyerr)?;
+        .map_err(crate::exceptions::locy_error_to_pyerr)?;
     for (rule_name, rows) in all {
         derived_dict.set_item(rule_name, locy_rows_to_py(py, rows.clone())?)?;
     }

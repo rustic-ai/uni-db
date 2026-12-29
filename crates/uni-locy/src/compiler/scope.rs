@@ -24,7 +24,8 @@
 //! * BEST BY: also the FOLD outputs and the rule's YIELD columns;
 //! * a YIELD item over a FOLD output, the post-FOLD WHERE and REQUIRE: only
 //!   what the folded batch holds, the KEY columns under their YIELD names and
-//!   the FOLD outputs under their names and YIELD aliases.
+//!   the FOLD outputs under their names and YIELD aliases. A body variable that
+//!   is a KEY itself is that KEY, also where the YIELD renames it.
 //!
 //! Variables bound inside a comprehension, quantifier, `reduce` or subquery
 //! are local to it and not checked; `$params` are not variables.
@@ -43,7 +44,8 @@ use std::collections::{HashMap, HashSet};
 
 use uni_cypher::ast::Expr;
 use uni_cypher::locy_ast::{
-    DeriveClause, LocyExpr, RuleCondition, RuleDefinition, RuleOutput, resolve_yield_column_names,
+    DeriveClause, LocyExpr, LocyYieldItem, RuleCondition, RuleDefinition, RuleOutput,
+    resolve_yield_column_names,
 };
 use uni_cypher::visit::{reads_of, unbound_name};
 
@@ -186,6 +188,7 @@ fn check_clause(
         })
         .map(|(name, _)| name)
         .chain(folds.iter().cloned())
+        .chain(key_variables(yield_items).map(|(variable, _)| variable.to_string()))
         .collect();
     let union = |sets: &[&HashSet<String>]| -> HashSet<String> {
         sets.iter().flat_map(|s| s.iter().cloned()).collect()
@@ -326,6 +329,18 @@ fn collect_cypher_parts<'a>(expr: &'a LocyExpr, out: &mut Vec<&'a Expr>) {
         }
         LocyExpr::UnaryOp(_, inner) => collect_cypher_parts(inner, out),
     }
+}
+
+/// The body variables that are a KEY themselves, each with the KEY's column.
+pub(crate) fn key_variables(items: &[LocyYieldItem]) -> impl Iterator<Item = (&str, String)> {
+    resolve_yield_column_names(items)
+        .into_iter()
+        .zip(items)
+        .filter(|(_, item)| item.is_key)
+        .filter_map(|(column, item)| match &item.expr {
+            Expr::Variable(variable) => Some((variable.as_str(), column)),
+            _ => None,
+        })
 }
 
 fn mentions_any(expr: &Expr, names: &HashSet<&str>) -> bool {

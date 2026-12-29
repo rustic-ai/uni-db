@@ -1,5 +1,7 @@
 # Open items after PR #318 (2026-10-22)
 
+> **State on 2026-12-29:** Shipped in 5.0.0. "Uncommitted" below describes the day of writing.
+
 These are the defects, limits and coverage gaps that were found while fixing
 commit-ordered CDC, bulk-load events, single authorization and DDL crash safety
 (PR #318, merged as `c56f98f73`) and that the PR left unaddressed.

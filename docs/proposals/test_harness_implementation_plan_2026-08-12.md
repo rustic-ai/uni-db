@@ -1,7 +1,8 @@
 # Test Harness & Benchmarks — Phased Implementation Plan
 
+> **State on 2026-12-29:** Phases 1 to 10 and 13 were carried out by 4.0.0, phases 11 and 12 in part. The rest is in `test_harness_track_e_poa_2026-08-25.md`.
+
 **Date:** 2026-08-12
-**Status:** Plan
 **Implements:** `docs/proposals/test_harness_and_benchmarks_2026-08-11.md` (rev 3)
 
 This is the execution plan for the eight work items in the proposal. The

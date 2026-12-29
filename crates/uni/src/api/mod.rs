@@ -719,9 +719,12 @@ impl UniInner {
         let manifest = self
             .storage
             .snapshot_manager()
-            .load_snapshot(snapshot_id)
+            .load_snapshot_if_present(snapshot_id)
             .await
-            .map_err(UniError::Internal)?;
+            .map_err(UniError::Internal)?
+            .ok_or_else(|| UniError::SnapshotNotFound {
+                snapshot_id: snapshot_id.to_owned(),
+            })?;
 
         // The snapshot's tables may hold edge rows a later endpoint
         // verification never read (compaction can drop them from the live
@@ -765,8 +768,9 @@ impl UniInner {
                 arg: "snapshot_id".to_string(),
                 message: format!(
                     "snapshot '{snapshot_id}' was written by a flush, not taken with \
-                     create_snapshot, and compaction has since merged the history it \
-                     needs; only explicit snapshots stay readable after compaction"
+                     create_snapshot, and compaction, or the declaration of a property, \
+                     has since changed the history it needs; only explicit snapshots \
+                     stay readable after that"
                 ),
             });
         }
@@ -1077,6 +1081,14 @@ impl UniInner {
                 .await
                 .map_err(UniError::Internal)?;
         }
+        promote_post_fork_properties(
+            &scope,
+            &merged_schema,
+            &forked_writer_arc,
+            !self.is_read_only(),
+        )
+        .await
+        .map_err(UniError::Internal)?;
         // Rows of vertices under labels they have left, which the fork took over
         // from a primary not mended yet or wrote itself. A fork made just now
         // took over mended ones.
@@ -1228,6 +1240,63 @@ async fn migrate_post_fork_labels(
                 "backfilled a fork's rows of a label primary declared after the fork"
             );
         }
+    }
+    Ok(())
+}
+
+/// Give a fork its own values of the properties its parent declared after the
+/// fork was created.
+///
+/// The declaration gave the fork's branches the typed columns and left the
+/// fork's values where undeclared ones are, so a reopened fork read null for
+/// `n.p` while `properties(n)` had the value. The values move into the columns
+/// here; a property with a value that its declared type cannot hold, or any
+/// on a read-only handle, is undeclared in the view of the fork instead, which
+/// then reads it as a session does that was open before the declaration. See
+/// `StorageManager::promote_on_fork`.
+///
+/// "After the fork" is told as in [`relax_post_fork_not_null`].
+///
+/// # Errors
+///
+/// Propagates the failures of the promotion.
+async fn promote_post_fork_properties(
+    scope: &uni_store::fork::ForkScope,
+    schema: &uni_common::core::schema::SchemaManager,
+    writer: &uni_store::runtime::writer::Writer,
+    write: bool,
+) -> anyhow::Result<()> {
+    let since = scope.fork_info().schema_version_at_creation;
+    let current = schema.schema();
+    let mut view: Option<uni_common::core::schema::Schema> = None;
+    for (entity, props) in &current.properties {
+        let declared: Vec<(String, uni_common::DataType)> = props
+            .iter()
+            .filter(|(name, meta)| {
+                meta.added_in >= since && !uni_common::core::schema::is_derived_property_name(name)
+            })
+            .map(|(name, meta)| (name.clone(), meta.r#type.clone()))
+            .collect();
+        if declared.is_empty() {
+            continue;
+        }
+        let undeclared = writer
+            .storage
+            .promote_on_fork(entity, &declared, &writer.committed_l0_context(), write)
+            .await?;
+        for property in &undeclared {
+            view.get_or_insert_with(|| (*current).clone())
+                .undeclare_in_view(entity, property);
+            tracing::info!(
+                fork_id = %scope.fork_id(),
+                entity,
+                property,
+                "this fork reads a property that primary declared after the fork as undeclared"
+            );
+        }
+    }
+    if let Some(view) = view {
+        schema.replace_schema(view);
     }
     Ok(())
 }

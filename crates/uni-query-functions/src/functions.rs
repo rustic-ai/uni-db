@@ -1621,6 +1621,15 @@ pub fn may_return_list(name: &str) -> bool {
     }
 }
 
+/// Whether every result of the built-in function `name` is a duration or null.
+#[must_use]
+pub fn returns_duration(name: &str) -> bool {
+    find(name).is_some_and(|function| {
+        let name = function.names[0];
+        name == "duration" || name.starts_with("duration.")
+    })
+}
+
 /// Whether the function `name` reads the statement's clock, and so has one
 /// value for a statement when its arguments do.
 #[must_use]

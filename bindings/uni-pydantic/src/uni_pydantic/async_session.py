@@ -20,6 +20,7 @@ from ._core import (
     _TransactionCore,
     _Work,
     raise_first,
+    refuse_uid_lookup,
     run_after,
 )
 from .async_query import AsyncQueryBuilder
@@ -230,8 +231,12 @@ class AsyncUniSession(_SessionCore):
         """Get an entity by ID or unique properties.
 
         Relationships declared ``eager=True`` are loaded on the result (one
-        level).
+        level). A node cannot be looked up by its content id, so ``uid`` raises
+        ``QueryError``.
         """
+        if uid is not None:
+            refuse_uid_lookup(model)
+
         if vid is not None:
             cached = self._identity_map.get((model.__label__, vid))
             if cached is not None:
@@ -243,9 +248,6 @@ class AsyncUniSession(_SessionCore):
         if vid is not None:
             cypher = f"MATCH (n:{label}) WHERE id(n) = $vid RETURN {_NODE_RETURN}"
             params["vid"] = vid
-        elif uid is not None:
-            cypher = f"MATCH (n:{label}) WHERE n._uid = $uid RETURN {_NODE_RETURN}"
-            params["uid"] = uid
         elif kwargs:
             for k in kwargs:
                 _validate_property(k, model)
@@ -253,7 +255,7 @@ class AsyncUniSession(_SessionCore):
             cypher = f"MATCH (n:{label}) WHERE {' AND '.join(conditions)} RETURN {_NODE_RETURN} LIMIT 1"
             params.update(kwargs)
         else:
-            raise ValueError("Must provide vid, uid, or property filters")
+            raise ValueError("Must provide vid or property filters")
 
         results = await self._db_session.query(cypher, params)
         if not results:
@@ -396,7 +398,7 @@ class AsyncUniSession(_SessionCore):
         target: UniNode,
         properties: dict[str, Any] | UniEdge | None = None,
     ) -> None:
-        """Create an edge between two nodes."""
+        """Create an edge between two nodes; as ``UniSession.create_edge``."""
         src_vid, dst_vid, src_label, dst_label = UniSession._validate_edge_endpoints(
             source, target, edge_type
         )
@@ -432,11 +434,11 @@ class AsyncUniSession(_SessionCore):
         target: UniNode,
         properties: dict[str, Any],
     ) -> int:
-        """Update properties on edges between two nodes. Returns the number of updated edges."""
+        """Update properties on edges; as ``UniSession.update_edge``."""
         src_vid, dst_vid, src_label, dst_label = UniSession._validate_edge_endpoints(
             source, target, edge_type
         )
-        pairs, prop_params = UniSession._edge_property_params(
+        pairs, prop_params = UniSession._edge_change_params(
             edge_type, properties, self._schema_gen._edge_models
         )
         cypher = UniSession._update_edge_cypher(src_label, edge_type, dst_label, pairs)
@@ -555,7 +557,7 @@ class AsyncUniSession(_SessionCore):
         source: UniNode,
         edge_type: str,
         target: UniNode,
-        properties: UniEdge | None,
+        properties: dict[str, Any] | UniEdge,
         tx: uni_db.AsyncTransaction,
     ) -> None:
         """As ``UniSession._create_edge_in_tx``."""

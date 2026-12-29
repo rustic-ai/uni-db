@@ -1,5 +1,7 @@
 # bbtree applications in Uni: investigation and evaluation
 
+> **State on 2026-12-29:** Research, closed. bbtree was not adopted.
+
 Date: 2026-10-26. Status: research and isolated probes; no production adoption.
 
 Follow-up: [real-Value tests, timing, profiles, and public-query controls](bbtree_followup_2026_10_26.md) refine the recommendations below.

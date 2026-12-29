@@ -325,18 +325,23 @@ pub(crate) fn admit_body(
     ) -> Result<(), uni_common::UniError>,
 ) -> Result<(), FnError> {
     let refused = |e| refused(decl, e);
-    let body = uni_cypher::parse(&decl.body).map_err(|e| {
-        refused(uni_common::UniError::Parse {
-            message: format!("body: {e}"),
-            position: None,
-            line: None,
-            column: None,
-            context: Some(decl.body.clone()),
-        })
-    })?;
-    uni_query::authz::check_body_within_mode(&body, mode, &|name| judge.procedure_mode(name))
-        .map_err(refused)?;
-    authorize(judge, &decl.body, &body).map_err(refused)
+    // The walks recurse as deep as the body, which is only a text to the
+    // statement that declares it.
+    let stack = uni_query::deep_stack::bytes_for_statement(&decl.body);
+    uni_query::deep_stack::run(stack, || {
+        let body = uni_cypher::parse(&decl.body).map_err(|e| {
+            refused(uni_common::UniError::Parse {
+                message: format!("body: {e}"),
+                position: None,
+                line: None,
+                column: None,
+                context: Some(decl.body.clone()),
+            })
+        })?;
+        uni_query::authz::check_body_within_mode(&body, mode, &|name| judge.procedure_mode(name))
+            .map_err(refused)?;
+        authorize(judge, &decl.body, &body).map_err(refused)
+    })
 }
 
 #[cfg(test)]

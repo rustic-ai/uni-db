@@ -1,5 +1,7 @@
 # Remaining follow-up triage — 2026-10-25
 
+> **State on 2026-12-29:** The corrections shipped in 5.0.0. Issue #317 is open.
+
 Scope: the October 23–24 P1/P2 handoff, its leftover working files, and the
 remaining items in `issue_triage_2026_10_23.md`. This is a local triage, not a
 verification of upstream issue/release status. The findings below preserve the

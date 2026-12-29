@@ -168,8 +168,9 @@ example by fork diff and promote to find a fork row's counterpart on primary:
 3. Verify the candidate against primary visibility before using it: the UID
    index also contains fork entries.
 
-The Cypher query planner does not consult the UID index: a predicate on `_uid`
-in a `WHERE` clause is not turned into an index lookup.
+The UID is not a property that Cypher can read: a query that names `n._uid` is
+refused when it is planned. To address a vertex in Cypher, use `id(n)`, or a key
+property of your own with a `UNIQUE` constraint or an index.
 
 ---
 
@@ -220,14 +221,14 @@ indexes/uni_id_to_vid/{label}/index.lance
 └── _version: UInt64           // version of the mapping; lookups take the highest
 ```
 
-### Resolution Performance
+### How Each Lookup Finds a Vertex
 
-| Lookup Type | Index | Complexity | Typical Latency |
-|-------------|-------|------------|-----------------|
-| VID direct | None | O(1) | ~10µs |
-| UniId | BTree | O(log n) | ~100µs |
-| Property lookup | Scalar Index | O(log n) | ~100µs |
-| Full scan | None | O(n) | Varies |
+| Lookup Type | Through |
+|-------------|---------|
+| VID (`id(n) = 42`) | The VID itself, on the label tables or the in-memory labels index |
+| UniId | BTree on `_uid_hex` in the UID index |
+| Property | The property's scalar index, if it is declared and `Online` |
+| Anything else | A scan of the label |
 
 ---
 

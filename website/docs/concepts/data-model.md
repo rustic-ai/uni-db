@@ -45,6 +45,11 @@ Vertices represent entities in your domain. Each vertex has:
 
 Labels categorize vertices and determine their schema. A vertex can have one or more labels. Multi-label vertices are stored in each label's per-label table, and the complete label set is persisted as a `_labels: List<Utf8>` column in every per-label table.
 
+<!-- doc-run: cypher -->
+<!-- doc-run: setup
+import uni_db
+db = uni_db.Uni.temporary()
+-->
 ```cypher
 // Create vertices with labels
 CREATE (p:Paper {title: "Attention Is All You Need"})
@@ -81,9 +86,18 @@ Strongly-typed properties defined in the schema provide optimal performance:
 
 **Benefits:**
 - ⚡ Fast filtering and sorting (columnar)
-- 📊 Type-specific compression (5-20x)
+- 📊 Type-specific compression
 - 🔍 Can be indexed
 - ✅ Type safety
+
+**Required and optional.** A declared property is required (`NOT NULL`) or optional, and the ways to declare one have different defaults:
+
+| Declared with | Required | Optional |
+|---|---|---|
+| Rust and Python schema builder | `.property(name, type)`, `.vector(name, dimensions)` | `.property_nullable(name, type)` |
+| Cypher DDL | `title STRING NOT NULL` | `title STRING` |
+
+Every write must give a required property a value, on vertices and on edges, also a write that updates a row stored before the declaration. Without it the write fails with `UniError::Constraint` (Python `UniConstraintError`). For an optional vector, use `.property_nullable("embedding", DataType::Vector { dimensions: 768 })` in Rust and `.property_nullable("embedding", "vector:768")` in Python.
 
 #### Schemaless Properties (Overflow)
 
@@ -92,7 +106,9 @@ Properties not in the schema are automatically stored in `overflow_json` (a bina
 ```cypher
 // Minimal schema: one typed property; everything else goes to overflow
 CREATE LABEL Document (title STRING)
+```
 
+```cypher
 // Create with arbitrary properties
 CREATE (:Document {
     title: 'Article',
@@ -100,6 +116,9 @@ CREATE (:Document {
     tags: ['tech', 'ai'],
     year: 2024
 })
+```
+
+```cypher
 // Query works normally
 MATCH (d:Document)
 WHERE d.author = 'Alice'
@@ -169,12 +188,19 @@ Edges are always directed (source → destination):
 ```cypher
 // Paper cites another Paper
 MATCH (paper1:Paper)-[:CITES]->(paper2:Paper) RETURN paper1, paper2
+```
 
+```cypher
 // Paper is authored by Author
 MATCH (paper:Paper)-[:AUTHORED_BY]->(author:Author) RETURN paper, author
+```
 
+```cypher
 // Query in either direction
 MATCH (a:Author)<-[:AUTHORED_BY]-(p:Paper) RETURN a, p  // Incoming to Author
+```
+
+```cypher
 MATCH (p:Paper)-[:AUTHORED_BY]->(a:Author) RETURN p, a  // Outgoing from Paper
 ```
 
@@ -205,7 +231,9 @@ Edges can carry their own properties:
 
 ```cypher
 CREATE (p:Paper)-[:AUTHORED_BY {position: 1, contribution: "lead"}]->(a:Author)
+```
 
+```cypher
 MATCH (p:Paper)-[e:AUTHORED_BY]->(a:Author)
 WHERE e.position = 1
 RETURN p.title, a.name
@@ -246,6 +274,11 @@ that names the property, the value and the range. A `Date` has no such limit:
 years 1 to 9999 and beyond are fine. For an older or later point in time,
 declare a `Date` or a [`Btic`](../guides/temporal-intervals.md) property. See
 [Datetimes outside the supported range](../guides/cypher-querying.md#datetimes-outside-the-supported-range).
+
+`Date`, `Time` and `DateTime` properties refuse a number: write `date('2024-01-15')`,
+or `date({year: 2024})` for a year. A `Timestamp` property takes an integer as
+nanoseconds since 1970, so the number `2020` is a moment on 1970-01-01 and not
+the year.
 
 ### Complex Types
 
@@ -290,7 +323,7 @@ A `List<Vector>` property holds **many vectors per row** (per-token / ColBERT) f
 `List<T>` and `Map<K, V>` are declarable directly in Cypher DDL, including parameterized and nested forms. `Map` keys must be strings:
 
 ```cypher
-CREATE LABEL Document (
+CREATE LABEL Passage (
   tags     LIST<STRING>,
   tokens   LIST<VECTOR(96)>,       // multi-vector (ColBERT)
   scores   MAP<STRING, FLOAT>,
@@ -453,16 +486,22 @@ Labels and edge types can be in different lifecycle states:
 
 ```cypher
 // Simple node match
-MATCH (p:Paper)
+MATCH (p:Paper) RETURN p
+```
 
+```cypher
 // Node with properties
-MATCH (p:Paper {year: 2023})
+MATCH (p:Paper {year: 2023}) RETURN p
+```
 
+```cypher
 // Relationships
-MATCH (p:Paper)-[:AUTHORED_BY]->(a:Author)
+MATCH (p:Paper)-[:AUTHORED_BY]->(a:Author) RETURN p, a
+```
 
+```cypher
 // Multi-hop
-MATCH (p1:Paper)-[:CITES]->(p2:Paper)-[:CITES]->(p3:Paper)
+MATCH (p1:Paper)-[:CITES]->(p2:Paper)-[:CITES]->(p3:Paper) RETURN p1, p3
 ```
 
 ### Filtering
@@ -470,13 +509,19 @@ MATCH (p1:Paper)-[:CITES]->(p2:Paper)-[:CITES]->(p3:Paper)
 ```cypher
 // Property comparisons
 MATCH (p:Paper) WHERE p.year > 2020 AND p.year < 2025 RETURN p
+```
 
+```cypher
 // String operations
 MATCH (p:Paper) WHERE p.title CONTAINS 'Transformer' RETURN p
+```
 
+```cypher
 // Null checks
 MATCH (a:Author) WHERE a.email IS NOT NULL RETURN a
+```
 
+```cypher
 // List membership
 MATCH (p:Paper) WHERE p.venue IN ['NeurIPS', 'ICML', 'ICLR'] RETURN p
 ```
@@ -485,13 +530,17 @@ MATCH (p:Paper) WHERE p.venue IN ['NeurIPS', 'ICML', 'ICLR'] RETURN p
 
 ```cypher
 // Select properties
-RETURN p.title, p.year
+MATCH (p:Paper) RETURN p.title, p.year
+```
 
+```cypher
 // Aliases
-RETURN p.title AS paper_title
+MATCH (p:Paper) RETURN p.title AS paper_title
+```
 
+```cypher
 // Aggregations
-RETURN COUNT(p) AS total, AVG(p.year) AS avg_year
+MATCH (p:Paper) RETURN COUNT(p) AS total, AVG(p.year) AS avg_year
 ```
 
 ---

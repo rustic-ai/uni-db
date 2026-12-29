@@ -1141,6 +1141,373 @@ pub struct UniConfig {
     pub plugin_runtime_limits: PluginRuntimeLimits,
 }
 
+/// The text of an option: a number, `true` or `false`, a name.
+fn shown(value: impl std::fmt::Display) -> Option<String> {
+    Some(value.to_string())
+}
+
+/// The text of a time: `30s`, `250ms`.
+fn shown_time(value: Duration) -> Option<String> {
+    Some(format!("{value:?}"))
+}
+
+/// The text of one runtime's exception to a database-wide plugin limit.
+fn shown_override<T>(
+    value: LimitOverride<T>,
+    show: impl Fn(T) -> Option<String>,
+) -> Option<String> {
+    match value {
+        LimitOverride::Inherit => shown("inherit"),
+        LimitOverride::Lift => shown("lift"),
+        LimitOverride::Set(limit) => show(limit),
+    }
+}
+
+impl UniConfig {
+    /// Every option in effect, as its name and its value in text; `None` for one
+    /// that is not set. What `SHOW CONFIG` answers.
+    ///
+    /// Sorted by name; the option of a nested struct is named after both
+    /// (`compaction.check_interval`). Without the two deprecated options that
+    /// nothing reads, `partial_lance_writes` and `compaction.worker_threads`. Of
+    /// `file_sandbox.allowed_paths` only the number is told: whoever may read the
+    /// graph need not learn the layout of the host.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use uni_common::UniConfig;
+    ///
+    /// let options = UniConfig::default().options();
+    /// assert!(options.contains(&("wal_enabled".to_string(), Some("true".to_string()))));
+    /// ```
+    #[must_use]
+    pub fn options(&self) -> Vec<(String, Option<String>)> {
+        // Every field of every struct is named, so that a new option cannot be
+        // left out.
+        #[expect(deprecated, reason = "named to leave it out")]
+        let Self {
+            cache_size,
+            parallelism,
+            batch_size,
+            execution_batch_size,
+            max_frontier_size,
+            auto_flush_threshold,
+            commit_channel_capacity,
+            auto_flush_interval,
+            auto_flush_min_mutations,
+            wal_enabled,
+            compaction,
+            throttle,
+            file_sandbox,
+            query_timeout,
+            commit_timeout,
+            max_query_memory,
+            regex_backtrack_limit,
+            max_transaction_memory,
+            max_compaction_rows,
+            max_recursive_cte_iterations,
+            vector_knn_default_k,
+            lance_metadata_cache_bytes,
+            lance_index_cache_bytes,
+            object_store,
+            writer_lease,
+            read_cut_refresh,
+            index_rebuild,
+            strict_schema,
+            partial_lance_writes: _,
+            defer_embeddings,
+            fork_fragment_warn_threshold,
+            tx_id_reservoir_batch,
+            async_flush_enabled,
+            max_pending_flushes,
+            flush_stream_timeout,
+            drop_fork_drain_timeout,
+            flush_drain_timeout,
+            max_forks,
+            fork_default_ttl,
+            fork_sweeper_interval,
+            disable_fork_sweeper,
+            fork_index_build_threshold,
+            fork_index_builder_interval,
+            disable_fork_index_builder,
+            ssi_enabled,
+            ec_flush_interval,
+            ec_flush_threshold,
+            crdt_decode_mode,
+            plugin_limits,
+            plugin_runtime_limits,
+        } = self;
+        let decode_mode = match crdt_decode_mode {
+            CrdtDecodeMode::Strict => "strict",
+            CrdtDecodeMode::Lenient => "lenient",
+        };
+        let own = [
+            ("cache_size", shown(cache_size)),
+            ("parallelism", shown(parallelism)),
+            ("batch_size", shown(batch_size)),
+            ("execution_batch_size", execution_batch_size.and_then(shown)),
+            ("max_frontier_size", shown(max_frontier_size)),
+            ("auto_flush_threshold", shown(auto_flush_threshold)),
+            ("commit_channel_capacity", shown(commit_channel_capacity)),
+            (
+                "auto_flush_interval",
+                auto_flush_interval.and_then(shown_time),
+            ),
+            ("auto_flush_min_mutations", shown(auto_flush_min_mutations)),
+            ("wal_enabled", shown(wal_enabled)),
+            ("query_timeout", shown_time(*query_timeout)),
+            ("commit_timeout", shown_time(*commit_timeout)),
+            ("max_query_memory", shown(max_query_memory)),
+            ("regex_backtrack_limit", shown(regex_backtrack_limit)),
+            ("max_transaction_memory", shown(max_transaction_memory)),
+            ("max_compaction_rows", shown(max_compaction_rows)),
+            (
+                "max_recursive_cte_iterations",
+                shown(max_recursive_cte_iterations),
+            ),
+            ("vector_knn_default_k", shown(vector_knn_default_k)),
+            (
+                "lance_metadata_cache_bytes",
+                lance_metadata_cache_bytes.and_then(shown),
+            ),
+            (
+                "lance_index_cache_bytes",
+                lance_index_cache_bytes.and_then(shown),
+            ),
+            ("read_cut_refresh", read_cut_refresh.and_then(shown_time)),
+            ("strict_schema", shown(strict_schema)),
+            ("defer_embeddings", shown(defer_embeddings)),
+            (
+                "fork_fragment_warn_threshold",
+                shown(fork_fragment_warn_threshold),
+            ),
+            ("tx_id_reservoir_batch", shown(tx_id_reservoir_batch)),
+            ("async_flush_enabled", shown(async_flush_enabled)),
+            ("max_pending_flushes", shown(max_pending_flushes)),
+            ("flush_stream_timeout", shown_time(*flush_stream_timeout)),
+            (
+                "drop_fork_drain_timeout",
+                shown_time(*drop_fork_drain_timeout),
+            ),
+            ("flush_drain_timeout", shown_time(*flush_drain_timeout)),
+            ("max_forks", max_forks.and_then(shown)),
+            ("fork_default_ttl", fork_default_ttl.and_then(shown_time)),
+            ("fork_sweeper_interval", shown_time(*fork_sweeper_interval)),
+            ("disable_fork_sweeper", shown(disable_fork_sweeper)),
+            (
+                "fork_index_build_threshold",
+                shown(fork_index_build_threshold),
+            ),
+            (
+                "fork_index_builder_interval",
+                shown_time(*fork_index_builder_interval),
+            ),
+            (
+                "disable_fork_index_builder",
+                shown(disable_fork_index_builder),
+            ),
+            ("ssi_enabled", shown(ssi_enabled)),
+            ("ec_flush_interval", shown_time(*ec_flush_interval)),
+            ("ec_flush_threshold", shown(ec_flush_threshold)),
+            ("crdt_decode_mode", shown(decode_mode)),
+        ];
+        let mut options: Vec<(String, Option<String>)> = own
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect();
+        let mut nested = |of: &str, values: Vec<(&str, Option<String>)>| {
+            options.extend(values.into_iter().map(|(n, v)| (format!("{of}.{n}"), v)));
+        };
+        nested("compaction", compaction.options());
+        nested("throttle", throttle.options());
+        nested("file_sandbox", file_sandbox.options());
+        nested("object_store", object_store.options());
+        nested("writer_lease", writer_lease.options());
+        nested("index_rebuild", index_rebuild.options());
+        nested("plugin_limits", plugin_limits.options());
+        let PluginRuntimeLimits {
+            rhai,
+            wasm,
+            extism,
+            python,
+        } = plugin_runtime_limits;
+        nested("plugin_runtime_limits.rhai", rhai.options());
+        nested("plugin_runtime_limits.wasm", wasm.options());
+        nested("plugin_runtime_limits.extism", extism.options());
+        nested("plugin_runtime_limits.python", python.options());
+        options.sort();
+        options
+    }
+}
+
+impl CompactionConfig {
+    /// See [`UniConfig::options`].
+    fn options(&self) -> Vec<(&'static str, Option<String>)> {
+        #[expect(deprecated, reason = "named to leave it out")]
+        let Self {
+            enabled,
+            max_l1_runs,
+            max_l1_size_bytes,
+            max_l1_age,
+            check_interval,
+            worker_threads: _,
+            frozen_segments_compact_threshold,
+            version_retention,
+        } = self;
+        vec![
+            ("enabled", shown(enabled)),
+            ("max_l1_runs", shown(max_l1_runs)),
+            ("max_l1_size_bytes", shown(max_l1_size_bytes)),
+            ("max_l1_age", shown_time(*max_l1_age)),
+            ("check_interval", shown_time(*check_interval)),
+            (
+                "frozen_segments_compact_threshold",
+                shown(frozen_segments_compact_threshold),
+            ),
+            ("version_retention", shown_time(*version_retention)),
+        ]
+    }
+}
+
+impl WriteThrottleConfig {
+    /// See [`UniConfig::options`].
+    fn options(&self) -> Vec<(&'static str, Option<String>)> {
+        let Self {
+            soft_limit,
+            hard_limit,
+            base_delay,
+        } = self;
+        vec![
+            ("soft_limit", shown(soft_limit)),
+            ("hard_limit", shown(hard_limit)),
+            ("base_delay", shown_time(*base_delay)),
+        ]
+    }
+}
+
+impl FileSandboxConfig {
+    /// See [`UniConfig::options`].
+    fn options(&self) -> Vec<(&'static str, Option<String>)> {
+        let Self {
+            enabled,
+            allowed_paths,
+        } = self;
+        let count = allowed_paths.len();
+        let paths = format!("{count} path{}", if count == 1 { "" } else { "s" });
+        vec![("enabled", shown(enabled)), ("allowed_paths", shown(paths))]
+    }
+}
+
+impl ObjectStoreConfig {
+    /// See [`UniConfig::options`].
+    fn options(&self) -> Vec<(&'static str, Option<String>)> {
+        let Self {
+            connect_timeout,
+            read_timeout,
+            write_timeout,
+            max_retries,
+            retry_backoff_base,
+            retry_backoff_max,
+        } = self;
+        vec![
+            ("connect_timeout", shown_time(*connect_timeout)),
+            ("read_timeout", shown_time(*read_timeout)),
+            ("write_timeout", shown_time(*write_timeout)),
+            ("max_retries", shown(max_retries)),
+            ("retry_backoff_base", shown_time(*retry_backoff_base)),
+            ("retry_backoff_max", shown_time(*retry_backoff_max)),
+        ]
+    }
+}
+
+impl WriterLeaseConfig {
+    /// See [`UniConfig::options`].
+    fn options(&self) -> Vec<(&'static str, Option<String>)> {
+        let Self {
+            ttl,
+            renew_interval,
+            acquire_grace,
+            clock_skew,
+        } = self;
+        vec![
+            ("ttl", shown_time(*ttl)),
+            ("renew_interval", shown_time(*renew_interval)),
+            ("acquire_grace", shown_time(*acquire_grace)),
+            ("clock_skew", shown_time(*clock_skew)),
+        ]
+    }
+}
+
+impl IndexRebuildConfig {
+    /// See [`UniConfig::options`].
+    fn options(&self) -> Vec<(&'static str, Option<String>)> {
+        let Self {
+            max_retries,
+            retry_delay,
+            worker_check_interval,
+            growth_trigger_ratio,
+            max_index_age,
+            auto_rebuild_enabled,
+        } = self;
+        vec![
+            ("max_retries", shown(max_retries)),
+            ("retry_delay", shown_time(*retry_delay)),
+            ("worker_check_interval", shown_time(*worker_check_interval)),
+            ("growth_trigger_ratio", shown(growth_trigger_ratio)),
+            ("max_index_age", max_index_age.and_then(shown_time)),
+            ("auto_rebuild_enabled", shown(auto_rebuild_enabled)),
+        ]
+    }
+}
+
+impl PluginLimits {
+    /// See [`UniConfig::options`].
+    fn options(&self) -> Vec<(&'static str, Option<String>)> {
+        let Self {
+            call_timeout,
+            fuel_per_call,
+            max_memory_bytes,
+            max_output_bytes,
+            max_call_depth,
+            max_concurrent_calls,
+        } = self;
+        vec![
+            ("call_timeout", call_timeout.and_then(shown_time)),
+            ("fuel_per_call", fuel_per_call.and_then(shown)),
+            ("max_memory_bytes", max_memory_bytes.and_then(shown)),
+            ("max_output_bytes", max_output_bytes.and_then(shown)),
+            ("max_call_depth", max_call_depth.and_then(shown)),
+            ("max_concurrent_calls", max_concurrent_calls.and_then(shown)),
+        ]
+    }
+}
+
+impl RuntimeLimits {
+    /// See [`UniConfig::options`].
+    fn options(&self) -> Vec<(&'static str, Option<String>)> {
+        let Self {
+            call_timeout,
+            fuel_per_call,
+            max_memory_bytes,
+            max_output_bytes,
+            max_call_depth,
+            max_concurrent_calls,
+        } = *self;
+        vec![
+            ("call_timeout", shown_override(call_timeout, shown_time)),
+            ("fuel_per_call", shown_override(fuel_per_call, shown)),
+            ("max_memory_bytes", shown_override(max_memory_bytes, shown)),
+            ("max_output_bytes", shown_override(max_output_bytes, shown)),
+            ("max_call_depth", shown_override(max_call_depth, shown)),
+            (
+                "max_concurrent_calls",
+                shown_override(max_concurrent_calls, shown),
+            ),
+        ]
+    }
+}
+
 impl Default for UniConfig {
     fn default() -> Self {
         let parallelism = thread::available_parallelism().map_or(4, |n| n.get());

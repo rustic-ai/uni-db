@@ -85,7 +85,7 @@ pub struct L0Buffer {  // abridged
     pub estimated_size: usize,
 
     /// Constraint index for uniqueness enforcement
-    pub constraint_index: HashMap<Vec<u8>, Vid>,
+    pub constraint_index: KeyIndex<Vec<u8>, Vid>,
 
     /// Creation timestamps per vertex
     pub vertex_created_at: HashMap<Vid, i64>,
@@ -110,7 +110,6 @@ pub struct L0Buffer {  // abridged
 |----------|-------|-------|
 | Format | SimpleGraph + HashMap | Row-oriented for inserts |
 | Durability | WAL-backed | Survives crashes |
-| Latency | ~550µs per 1K writes | Memory-speed |
 | Capacity | Bounded by `auto_flush_threshold` (default 10,000 mutations) | Auto-flush when reached |
 
 **Write Path:**
@@ -126,6 +125,8 @@ Each `Transaction` owns a private L0 buffer. Writes accumulate in the transactio
 6. Increment mutation counter, release lock
 7. If threshold reached → trigger async flush
 ```
+
+`UNIQUE`, node key, `NOT NULL` and `CHECK` constraints are checked when a statement ends, on the rows it leaves. So one clause may leave a row incomplete, or hold a key twice, as long as a later clause of the statement corrects it.
 
 ### Auto-Flush Triggers
 
@@ -235,31 +236,14 @@ flowchart TB
 
 The L2 layer contains fully compacted, indexed data.
 
-!!! warning "Illustrative, not the real API"
-    The struct shown below is a **sketch**, not a type in the codebase.
-    `L2Layer`, `L0ManagerConfig`, `LanceFragment`, `FragmentStatistics`,
-    `ColumnStats`, `VectorIndexStorage` and `ScalarIndexStorage` do not exist
-    anywhere in the workspace. Read it as a shape description; consult
-    `crates/uni-store/src/` for the actual types.
+It holds:
 
-```rust
-pub struct L2Layer {
-    /// Main vertex dataset (per label)
-    vertex_datasets: HashMap<LabelId, Dataset>,
-
-    /// Main edge dataset (per type)
-    edge_datasets: HashMap<EdgeTypeId, Dataset>,
-
-    /// Adjacency datasets (per edge type + direction)
-    adjacency_datasets: HashMap<(EdgeTypeId, Direction), Dataset>,
-
-    /// Vector indexes
-    vector_indexes: HashMap<IndexId, VectorIndex>,
-
-    /// Scalar indexes
-    scalar_indexes: HashMap<IndexId, ScalarIndex>,
-}
-```
+| Data | Table |
+|------|-------|
+| Vertices | `vertices` (all) and one `vertices_{label}` per label |
+| Edges | `edges` (all) |
+| Adjacency | `adjacency_{type}_fwd` and `_bwd`, one row per vertex with its neighbors and edge ids |
+| Indexes | in the Lance dataset of the table they index; inverted and sparse postings in datasets of their own under `indexes/` |
 
 **Compaction Process:**
 
@@ -307,7 +291,7 @@ Optimizes all table types: delta datasets, vertex datasets, adjacency datasets, 
 
 ## Lance Integration
 
-Uni uses [Lance](https://lancedb.github.io/lance/) as its core columnar format.
+Uni uses [Lance](https://lance.org/) as its core columnar format.
 
 ### Why Lance?
 
@@ -341,45 +325,7 @@ data/
     └── ...
 ```
 
-### Data Fragment Structure
-
-!!! warning "Illustrative, not the real API"
-    The struct shown below is a **sketch**, not a type in the codebase.
-    `L2Layer`, `L0ManagerConfig`, `LanceFragment`, `FragmentStatistics`,
-    `ColumnStats`, `VectorIndexStorage` and `ScalarIndexStorage` do not exist
-    anywhere in the workspace. Read it as a shape description; consult
-    `crates/uni-store/src/` for the actual types.
-
-```rust
-pub struct LanceFragment {
-    /// Fragment ID
-    id: u64,
-
-    /// Row range in this fragment
-    row_range: Range<u64>,
-
-    /// Physical files for each column
-    columns: HashMap<String, ColumnFiles>,
-
-    /// Fragment-level statistics
-    stats: FragmentStatistics,
-}
-
-pub struct FragmentStatistics {
-    /// Row count
-    num_rows: u64,
-
-    /// Per-column statistics
-    column_stats: HashMap<String, ColumnStats>,
-}
-
-pub struct ColumnStats {
-    null_count: u64,
-    min_value: Option<ScalarValue>,
-    max_value: Option<ScalarValue>,
-    distinct_count: Option<u64>,
-}
-```
+A table is a list of fragments, each a set of rows in one or more data files. Lance keeps statistics of the values in each part of a column, with which a filtered scan skips parts that cannot match. An update or delete never changes a data file: Uni appends rows and tombstones, and compaction merges them.
 
 ---
 
@@ -403,6 +349,8 @@ storage/
 ```
 
 Table names come from `crates/uni-store/src/backend/table_names.rs` (`vertex_table_name`, `main_vertex_table_name`).
+
+**A file can have another name than its table.** A file system may ignore case, so only names in the usual style are used as they are: `Paper` for a label, `CITES` for a relationship type. Any other name is marked with a hash of its exact spelling: the rows of the label `ResearchPaper` are in `c<hash>-vertices_ResearchPaper.lance`. A long name is cut after the hash. To find the tables of a store, ask Uni for its labels (`CALL uni.schema.labels()`), not the directory.
 
 **Vertex Schema:**
 
@@ -556,6 +504,8 @@ carry the edge-type name for replay across schemaless registry changes.
 Labels are resolved explicitly, never decoded from VID bits. Property values
 use the `cv_props` codec to preserve engine types through JSON serialization.
 
+**A damaged segment.** A crash can cut off the last segment. A writable open that finds the last segment unreadable moves it aside and goes on: no commit in it had returned to its caller. An unreadable segment with others after it is damage to commits that had returned, so the store does not open.
+
 
 ---
 
@@ -611,95 +561,21 @@ A flush manifest records the read cut but no restore point. `Uni::create_snapsho
 
 ## Index Storage
 
-### Vector Index Storage
+### Vector, Scalar and Text Indexes
 
-Vector indexes (HNSW, IVF_PQ) are stored within Lance datasets:
+These are Lance indexes on a column of a label's table, in the `_indices/` directory of its dataset:
 
-!!! warning "Illustrative, not the real API"
-    The struct shown below is a **sketch**, not a type in the codebase.
-    `L2Layer`, `L0ManagerConfig`, `LanceFragment`, `FragmentStatistics`,
-    `ColumnStats`, `VectorIndexStorage` and `ScalarIndexStorage` do not exist
-    anywhere in the workspace. Read it as a shape description; consult
-    `crates/uni-store/src/` for the actual types.
+| Index | Built as |
+|-------|----------|
+| Vector | IVF with flat, SQ, PQ or RQ storage, or HNSW with flat, SQ or PQ storage |
+| Scalar | BTree, bitmap or hash |
+| Full text | Lance's inverted index, scored with BM25 |
 
-```rust
-pub struct VectorIndexStorage {
-    /// Lance dataset with index
-    dataset: Dataset,
+`IndexManager` (`crates/uni-store/src/storage/index_manager.rs`) builds them, resolves the defaults of a declaration first, and records the status in the catalog. A property whose column cannot take a scalar index, such as a `DATETIME`, is indexed through a derived key column.
 
-    /// Index configuration
-    config: VectorIndexConfig,
-}
+### Inverted and Sparse Indexes
 
-impl VectorIndexStorage {
-    pub async fn create_index(
-        dataset: &mut Dataset,
-        column: &str,
-        config: VectorIndexConfig,
-    ) -> Result<()> {
-        match config.index_type {
-            IndexType::Hnsw => {
-                dataset.create_index()
-                    .column(column)
-                    .index_type("IVF_HNSW_SQ")
-                    .metric_type(config.metric.to_lance())
-                    .build()
-                    .await?;
-            }
-            IndexType::IvfPq => {
-                dataset.create_index()
-                    .column(column)
-                    .index_type("IVF_PQ")
-                    .metric_type(config.metric.to_lance())
-                    .num_partitions(config.num_partitions)
-                    .num_sub_vectors(config.num_sub_vectors)
-                    .build()
-                    .await?;
-            }
-        }
-
-        Ok(())
-    }
-}
-```
-
-### Scalar Index Storage
-
-Scalar indexes use Lance's built-in index support:
-
-!!! warning "Illustrative, not the real API"
-    The struct shown below is a **sketch**, not a type in the codebase.
-    `L2Layer`, `L0ManagerConfig`, `LanceFragment`, `FragmentStatistics`,
-    `ColumnStats`, `VectorIndexStorage` and `ScalarIndexStorage` do not exist
-    anywhere in the workspace. Read it as a shape description; consult
-    `crates/uni-store/src/` for the actual types.
-
-```rust
-pub struct ScalarIndexStorage {
-    /// Index metadata
-    metadata: ScalarIndexMetadata,
-}
-
-impl ScalarIndexStorage {
-    pub async fn create_index(
-        dataset: &mut Dataset,
-        column: &str,
-        index_type: ScalarIndexType,
-    ) -> Result<()> {
-        dataset.create_index()
-            .column(column)
-            .index_type(match index_type {
-                ScalarIndexType::BTree => "BTREE",
-                ScalarIndexType::Hash => "HASH",
-                ScalarIndexType::Bitmap => "BITMAP",
-            })
-            .build()
-            .await?;
-
-        Ok(())
-    }
-}
-```
+The postings of an inverted index (`ANY(x IN n.tags WHERE x IN [...])`) and of a sparse vector index are Lance datasets of their own under `indexes/`.
 
 ---
 
@@ -755,6 +631,17 @@ typed column of the label, the scan operator (`df_graph/scan.rs`) reads the
 `uni_store::runtime::columnar_scan`), producing an ordinary column for the
 operators above it.
 
+<!-- doc-run: setup
+import uni_db
+
+db = uni_db.Uni.in_memory()
+session = db.session()
+with session.tx() as tx:
+    tx.execute("CREATE LABEL Person (name STRING)")
+    tx.execute("CREATE (:Person {name: 'Alice', city: 'NYC', verified: true, age: 30})")
+    tx.commit()
+-->
+<!-- doc-run: cypher -->
 ```cypher
 // Schema: Person has 'name'; 'city' is not declared
 MATCH (p:Person) WHERE p.city = 'NYC' RETURN p.name, p.city
@@ -809,9 +696,9 @@ The planner:
 |--------|------------------|---------------------|
 | **Filtering** | ⚡ Fast (columnar predicate pushdown) | 🟡 Good (blob decoding) |
 | **Sorting** | ⚡ Fast (native type sorting) | 🟡 Slower (extract then sort) |
-| **Compression** | ⚡ Type-specific (5-20x) | 🔴 Limited (binary blob) |
+| **Compression** | ⚡ Type-specific | 🔴 Limited (binary blob) |
 | **Indexing** | ✅ Supported (BTree, Vector, etc.) | ❌ Not indexed |
-| **Schema Evolution** | ⚠️ Requires migration | ✅ No migration needed |
+| **Schema Evolution** | ✅ Declare at any time; stored values are carried over | ✅ No declaration needed |
 
 ### Usage Guidelines
 
@@ -1023,35 +910,9 @@ let db = Uni::open("./local-wal")
 
 ---
 
-## Performance Characteristics
+## Performance
 
-### Write Performance
-
-| Operation | Latency | Throughput | Notes |
-|-----------|---------|------------|-------|
-| L0 insert (vertex) | ~50µs | ~20K/sec | Memory only |
-| L0 insert (edge) | ~30µs | ~33K/sec | Memory only |
-| L0 batch insert (1K) | ~550µs | ~1.8M/sec | Amortized |
-| L0 → L1 flush | ~6ms/1K | - | Lance write |
-| L1 → L2 compact | ~1s/100K | - | Background |
-
-### Read Performance
-
-| Operation | Latency | Notes |
-|-----------|---------|-------|
-| Point lookup (indexed) | ~2.9ms | BTree index |
-| Range scan (indexed) | ~5ms + 0.1ms/row | B-tree index |
-| Full scan | ~50ms/100K rows | Columnar |
-| Vector KNN (k=10) | ~1.8ms | HNSW index |
-
-### Storage Efficiency
-
-| Data Type | Compression | Ratio |
-|-----------|-------------|-------|
-| Integers | Dictionary + RLE | 5-20x |
-| Strings | Dictionary + LZ4 | 3-10x |
-| Vectors | No compression | 1x |
-| Booleans | Bitmap | 8x |
+See [Benchmarks](benchmarks.md) for measured figures, with their date and machine.
 
 ---
 

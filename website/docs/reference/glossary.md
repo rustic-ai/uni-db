@@ -22,11 +22,11 @@ A columnar memory format for flat and hierarchical data. Uni uses Arrow internal
 
 ## B
 
-### Batch
-A group of rows processed together in vectorized execution. Typical batch sizes are 1024-8192 rows, chosen to fit in CPU cache. See [Vectorized Execution](../internals/vectorized-execution.md).
-
 ### B-Tree Index
 A balanced tree data structure for ordered data. Used for range queries (`<`, `>`, `BETWEEN`). See [Indexing](../concepts/indexing.md).
+
+### Batch
+A group of rows processed together in vectorized execution. Typical batch sizes are 1024-8192 rows, chosen to fit in CPU cache. See [Vectorized Execution](../internals/vectorized-execution.md).
 
 ---
 
@@ -56,7 +56,7 @@ An Apache Arrow-native query engine. Uni uses DataFusion for columnar processing
 
 ### Direction
 The orientation of an edge traversal:
-- **Outgoing** (`-[r]->`)**: From source to target
+- **Outgoing** (`-[r]->`): From source to target
 - **Incoming** (`<-[r]-`): From target to source
 - **Both** (`-[r]-`): Either direction
 
@@ -101,7 +101,7 @@ A database optimized for storing and querying connected data. Models data as ver
 ## H
 
 ### Hash Index
-A scalar index type for O(1) equality lookups on high-cardinality columns.
+A name for a scalar index meant for equality lookups. It is accepted in `CREATE INDEX` and the schema builders and stored as a B-tree, so it finds a value in logarithmic time and also serves ranges. See [Indexing](../concepts/indexing.md).
 
 ### HNSW (Hierarchical Navigable Small World)
 A graph-based algorithm for approximate nearest neighbor search. Uni supports three HNSW variants: **HNSW-Flat** (no quantization), **HNSW-SQ** (scalar quantization, default), and **HNSW-PQ** (product quantization). All support optional IVF partitioning for very large datasets. See [Indexing](../concepts/indexing.md).
@@ -112,13 +112,6 @@ A graph-based algorithm for approximate nearest neighbor search. Uni supports th
 
 ### IVF (Inverted File)
 A partition-based vector index family. Uni supports **IVF-Flat** (no compression), **IVF-SQ** (scalar quantization), **IVF-PQ** (product quantization), and **IVF-RQ** (RaBitQ quantization).
-
----
-
-## L
-
-### LabelList Index
-A scalar index type for `List<T>` columns that enables efficient `array_contains_any` and `array_contains_all` queries. Created via `"LABEL_LIST"` in the procedure API.
 
 ---
 
@@ -149,6 +142,9 @@ The base storage layer containing fully compacted, indexed data. Most data resid
 
 ### Label
 A type classifier for vertices (e.g., `Paper`, `Author`). Similar to a table name in relational databases. A vertex can carry several labels.
+
+### LabelList Index
+A scalar index type for `List<T>` columns. No query on a property uses it yet; for `ANY(x IN n.tags WHERE x IN [...])` create an inverted index. Created with `CREATE INDEX ... OPTIONS {type: 'label_list'}`, the schema builders, or `uni.schema.createIndex` with `type: 'LABEL_LIST'`.
 
 ### Lance
 A columnar data format optimized for ML workloads. Features native vector indexing, versioning, and cloud storage support. Uni uses Lance as its primary storage format. See [Storage Engine](../internals/storage-engine.md).
@@ -190,14 +186,14 @@ An open standard for the Cypher query language. Uni implements a substantial sub
 
 ## P
 
-### Prepared Statement
-A pre-parsed and pre-planned query for repeated execution with different parameters. Created via `session.prepare()` (Cypher) or `session.prepare_locy()` (Locy). Avoids re-parsing and re-planning overhead on each invocation.
-
 ### Predicate Pushdown
 An optimization that pushes filter conditions down to the storage layer. Reduces I/O by filtering at scan time rather than after loading. See [Query Planning](../internals/query-planning.md).
 
+### Prepared Statement
+A pre-parsed and pre-planned query for repeated execution with different parameters. Created via `session.prepare()` (Cypher) or `session.prepare_locy()` (Locy). Avoids re-parsing and re-planning overhead on each invocation.
+
 ### Profile
-Running a query with `query_with(...).profile()`, which executes it and returns the result with a `ProfileOutput`: total time, planning time, peak memory and per-operator timing and row counts. More informative than EXPLAIN. There is no `PROFILE` keyword.
+Running a query with `query_with(...).profile()`, which executes it and returns the result with a `ProfileOutput`: total time, planning time, peak memory and per-operator timing and row counts. More informative than EXPLAIN. The language has no `PROFILE` keyword; the command line accepts one before a statement and prints the plan, the total time and the peak memory.
 
 ### Property
 A key-value attribute on a vertex or edge. Properties have defined types (String, Int32, Vector, etc.) in the schema.
@@ -216,27 +212,18 @@ The sequence of operations that will execute a query. Includes logical plan (wha
 
 ## R
 
-### RuleRegistry
-Session-scoped or transaction-scoped store of pre-compiled Locy rules. Accessed via `session.rules()`. Rules registered in the registry are available to all Locy evaluations within that session without re-compilation.
-
 ### RecordBatch
 An Apache Arrow data structure containing a batch of columnar data with a shared schema. The fundamental data unit in vectorized execution.
 
 ### Relationship
 See [Edge](#edge).
 
+### RuleRegistry
+Session-scoped or transaction-scoped store of pre-compiled Locy rules. Accessed via `session.rules()`. Rules registered in the registry are available to all Locy evaluations within that session without re-compilation.
+
 ---
 
 ## S
-
-### Session
-The primary read scope for all database access. Created via `db.session()`. Cheap, sync, and `Arc`-based — sessions can be cloned and shared across threads. All queries, Locy evaluations, and transaction creation go through a session.
-
-### SessionHook
-A trait for intercepting query and commit events. Registered with `Uni::add_plugin(BuiltinHookPlugin::new(name, hook))`; `session.add_hook()` is deprecated. Hooks receive callbacks before/after queries and commits, enabling logging, metrics, and custom middleware patterns.
-
-### SessionTemplate
-A pre-configured session factory for repeated session creation with identical parameters, rules, and hooks. Useful when many sessions share the same configuration.
 
 ### Schema
 The structure definition for a graph, including:
@@ -247,6 +234,15 @@ The structure definition for a graph, including:
 
 ### Selection Vector
 A bitmap or index array marking which rows in a batch are "active" after filtering. Avoids copying data when filtering.
+
+### Session
+The primary read scope for all database access. Created via `db.session()`. Cheap, sync, and `Arc`-based — sessions can be cloned and shared across threads. All queries, Locy evaluations, and transaction creation go through a session.
+
+### SessionHook
+A trait for intercepting query and commit events. Registered with `Uni::add_plugin(BuiltinHookPlugin::new(name, hook))`; `session.add_hook()` is deprecated. Hooks receive callbacks before/after queries and commits, enabling logging, metrics, and custom middleware patterns.
+
+### SessionTemplate
+A pre-configured session factory for repeated session creation with identical parameters, rules, and hooks. Useful when many sessions share the same configuration.
 
 ### SIMD (Single Instruction, Multiple Data)
 CPU instructions that operate on multiple data elements simultaneously. Arrow compute kernels use SIMD for fast filtering and arithmetic.
@@ -261,11 +257,11 @@ A concurrency model where each reader sees a consistent snapshot. Readers don't 
 
 ## T
 
-### Transaction
-An explicit write scope with ACID guarantees. Created via `session.tx()`. Each transaction owns a private L0 buffer and uses commit-time serialization — writes accumulate without holding a global lock, and conflicts are detected at commit time.
-
 ### Tombstone
 A marker indicating deleted data. Soft deletes mark rows as deleted; compaction removes tombstoned data.
+
+### Transaction
+An explicit write scope with ACID guarantees. Created via `session.tx()`. Each transaction owns a private L0 buffer and uses commit-time serialization — writes accumulate without holding a global lock, and conflicts are detected at commit time.
 
 ### Traversal
 Following edges from vertices to discover connected vertices. A fundamental graph operation.
@@ -273,6 +269,9 @@ Following edges from vertices to discover connected vertices. A fundamental grap
 ---
 
 ## U
+
+### UniId
+A content-addressed identifier using SHA3-256 hash (32 bytes). Used for provenance tracking and distributed synchronization with CRDT systems. See [Identity Model](../concepts/identity.md).
 
 ### UNWIND
 A Cypher clause that expands a list into multiple rows. Useful for batch operations and working with array properties.
@@ -303,17 +302,14 @@ A 64-bit identifier for vertices, allocated from one database-wide auto-incremen
 ### WAL (Write-Ahead Log)
 A durability mechanism that logs mutations before applying them. Enables recovery after crashes.
 
-### WriteLease
-How a store keeps to one writable handle at a time. `Local` (the default) holds a local store with an OS lock and an object store with a renewed lease object, `catalog/writer_lease.json`. `Custom` calls a user-provided `WriteLeaseProvider`. `Unenforced` takes nothing (one writer by convention). `DynamoDB` is not implemented and fails the open. A second writable open fails with `StoreLocked`; a handle that loses its lease fails writes with `WriterFenced`.
-
-### UniId
-A content-addressed identifier using SHA3-256 hash (32 bytes). Used for provenance tracking and distributed synchronization with CRDT systems. See [Identity Model](../concepts/identity.md).
-
 ### WITH
 A Cypher clause that pipes results from one query part to another. Enables subquery-like behavior and intermediate aggregations.
 
 ### Working Graph
 An in-memory graph materialized from storage for algorithm execution: a `GraphProjection`, a dense CSR (compressed sparse row) structure.
+
+### WriteLease
+How a store keeps to one writable handle at a time. `Local` (the default) holds a local store with an OS lock and an object store with a renewed lease object, `catalog/writer_lease.json`. `Custom` calls a user-provided `WriteLeaseProvider`. `Unenforced` takes nothing (one writer by convention). `DynamoDB` is not implemented and fails the open. A second writable open fails with `StoreLocked`; a handle that loses its lease fails writes with `WriterFenced`.
 
 ---
 
@@ -346,5 +342,5 @@ A Cypher clause used with CALL to specify which columns to return from a procedu
 ## Next Steps
 
 - [Architecture](../concepts/architecture.md) — System overview
-- [Rust API Reference](rust-api.md) — Complete API documentation
+- [Rust API Reference](rust-api.md) — Guide to the Rust API
 - [Configuration Reference](configuration.md) — All configuration options

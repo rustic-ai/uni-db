@@ -35,9 +35,14 @@ back into the `.ipynb` files. Do not commit those output changes.
 website/
 ├── docs/                    # Documentation source files
 │   ├── index.md            # Home page
-│   ├── getting-started/    # Installation, quickstart, CLI
+│   ├── why-uni.md          # What Uni is for
+│   ├── getting-started/    # Installation, quickstart, CLI, programming guide
+│   ├── features/           # One page per feature
 │   ├── concepts/           # Architecture, data model, etc.
-│   ├── guides/             # Cypher, vector search, ingestion
+│   ├── guides/             # Cypher, vector search, ingestion, upgrading
+│   ├── locy/               # Locy rules and reasoning
+│   ├── use-cases/          # Worked scenarios
+│   ├── examples/           # Notebooks (Python, Rust, Pydantic)
 │   ├── internals/          # Implementation details
 │   ├── reference/          # API, config, troubleshooting
 │   └── assets/             # Custom CSS and JS

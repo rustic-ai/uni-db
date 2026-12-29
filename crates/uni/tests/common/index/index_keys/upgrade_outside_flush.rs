@@ -15,7 +15,7 @@
 
 // Rust guideline compliant
 
-use super::harness::run;
+use super::harness::{record_btree, run};
 use anyhow::Result;
 use uni_db::{Uni, UniConfig};
 
@@ -75,13 +75,13 @@ async fn used(db: &Uni) -> Result<bool> {
         .any(|u| u.property == "ts" && u.used))
 }
 
-/// An index declared while `ts` was undeclared, then `ts` typed DATETIME:
-/// recorded without a key, over a flushed table.
+/// An index recorded while `ts` was undeclared, as an earlier release did, then
+/// `ts` typed DATETIME: without a key, over a flushed table.
 async fn declare_unkeyed(db: &Uni) -> Result<()> {
     run(db, "CREATE LABEL Event (id INT)").await?;
     run(db, "CREATE (:Event {id: 0})").await?;
     db.flush().await?;
-    run(db, "CREATE INDEX idx_ts FOR (e:Event) ON (e.ts)").await?;
+    record_btree(db, "idx_ts", "Event", "ts")?;
     run(db, "ALTER LABEL Event ADD PROPERTY ts DATETIME").await?;
     assert!(!keyed(db), "the scenario needs an unkeyed index");
     Ok(())

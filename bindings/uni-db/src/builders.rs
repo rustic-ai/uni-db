@@ -1113,12 +1113,12 @@ impl Session {
                 builder = builder.param(&k, val);
             }
             py.detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(builder.run()))
-                .map_err(crate::exceptions::uni_error_to_pyerr)?
+                .map_err(crate::exceptions::locy_error_to_pyerr)?
         } else {
             py.detach(|| {
                 pyo3_async_runtimes::tokio::get_runtime().block_on(self.inner.locy(program))
             })
-            .map_err(crate::exceptions::uni_error_to_pyerr)?
+            .map_err(crate::exceptions::locy_error_to_pyerr)?
         };
         convert::locy_result_to_py_class(py, result)
     }
@@ -1154,7 +1154,7 @@ impl Session {
         let compiled = self
             .inner
             .compile_locy(program)
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
         Ok(crate::types::PyCompiledProgram { inner: compiled })
     }
 
@@ -1438,7 +1438,7 @@ impl Session {
             .detach(|| {
                 pyo3_async_runtimes::tokio::get_runtime().block_on(self.inner.prepare_locy(program))
             })
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
         Ok(crate::types::PyPreparedLocy {
             inner: std::sync::Arc::new(prepared),
         })
@@ -1493,7 +1493,7 @@ impl Session {
         let compiled = self
             .inner
             .compile_locy_with_config(program, &config)
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
         Ok(crate::types::PyCompiledProgram { inner: compiled })
     }
 
@@ -1813,7 +1813,7 @@ impl SessionLocyBuilder {
         // the GIL through tokio would deadlock the callback's reacquire.
         let result = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(builder.run()))
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
         convert::locy_result_to_py_class(py, result)
     }
 
@@ -1857,7 +1857,7 @@ impl SessionLocyBuilder {
         }
         let result = builder
             .explain()
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
         Ok(convert::locy_explain_to_py_class(result))
     }
 
@@ -1898,7 +1898,7 @@ impl SessionLocyBuilder {
         // Python; see `run`).
         let (result, profile) = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(builder.profile()))
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
         Ok((
             convert::locy_result_to_py_class(py, result)?,
             convert::locy_profile_to_py_class(profile),
@@ -2307,7 +2307,7 @@ impl PyTxLocyBuilder {
         // the GIL through tokio would deadlock the callback's reacquire.
         let result = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(builder.run()))
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
         convert::locy_result_to_py_class(py, result)
     }
 
@@ -2344,7 +2344,7 @@ impl PyTxLocyBuilder {
         }
         let (result, profile) = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(builder.profile()))
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
         Ok((
             convert::locy_result_to_py_class(py, result)?,
             convert::locy_profile_to_py_class(profile),

@@ -1137,10 +1137,12 @@ fn as_bytes(value: &Value) -> Option<&[u8]> {
 }
 
 /// The days since the epoch of a value a date column can hold.
+///
+/// A number is no date. One that an earlier release recorded is made a date by
+/// [`DataType::recorded_form`] before a column is built of it.
 fn date_days(value: &Value) -> Option<i32> {
     match value {
         Value::Temporal(TemporalValue::Date { days_since_epoch }) => Some(*days_since_epoch),
-        Value::Int(days) => i32::try_from(*days).ok(),
         Value::String(text) => days_of(text),
         _ => None,
     }

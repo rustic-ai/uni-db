@@ -33,7 +33,7 @@ Locy programs execute in two phases with different engines:
 - `DERIVE` iterates rows and generates Cypher CREATE/MERGE mutations.
 - `ABDUCE` uses savepoint-rollback loops for counterfactual reasoning.
 - `ASSUME` tests hypothetical mutations and re-evaluates strata.
-- WHERE filters use `eval_expr()`, a lightweight row-level evaluator.
+- WHERE filters use `eval_bound_condition()`, a row-level evaluator.
 - Expression functions are limited to pure computation (e.g., vector cosine for `similar_to()`).
 
 !!! note "Expression capabilities differ by phase"
@@ -53,9 +53,9 @@ Locy programs execute in two phases with different engines:
 | `LocyProgramExec` | Yes | Yes | Strata evaluation, graph scans |
 | `FixpointExec` | Yes | Yes | Recursive fixpoint iteration |
 | `NativeExecutionAdapter` | Yes | Yes | `execute_mutation()`, `re_evaluate_strata()` |
-| `eval_expr()` / `eval_function()` | Not threaded through | No | Command WHERE filters |
+| `eval_bound()` / `eval_bound_condition()` | Not threaded through | No | Command WHERE filters |
 
-The `NativeExecutionAdapter` holds both contexts and uses them for mutations and strata re-evaluation (ABDUCE/ASSUME). However, these contexts are not currently passed to `eval_expr()`, which is why command WHERE expressions have limited function support.
+The `NativeExecutionAdapter` holds both contexts and uses them for mutations and strata re-evaluation (ABDUCE/ASSUME). However, these contexts are not passed to `eval_bound()`, which is why command WHERE expressions have limited function support.
 
 ## Why This Shape
 

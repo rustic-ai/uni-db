@@ -6,7 +6,7 @@ Uni supports full-text search over string properties and JSON documents, plus JS
 
 - Full-text indexes for string properties.
 - JSON full-text search with path targeting.
-- `CONTAINS` predicates on JSON documents.
+- [Predicates on JSON paths](#predicates-on-json-paths): `=`, `CONTAINS` and others on a nested value.
 - `CALL uni.fts.query(...)` for BM25-scored search with relevance ranking.
 
 `uni.fts.query` also searches undeclared string properties. It computes BM25
@@ -15,6 +15,8 @@ as an unindexed declared property. Buffered replacements and deletes are
 applied before scoring; flushing does not change the ranking or scores.
 This path scans the visible corpus rather than using a persistent text index.
 Schemaless search does not accept a pushed-down property filter.
+
+<!-- doc-run: cypher -->
 
 ## Example
 
@@ -63,7 +65,8 @@ Schemaless search does not accept a pushed-down property filter.
 For BM25-scored search with normalized relevance scores:
 
 ```cypher
-// Declare the label (an index on an undeclared label fails with "Label 'Article' not found")
+// Declare the label first: an index on an undeclared one is refused with
+// "index '..': label '..' is not declared; declare the label before its index"
 CREATE LABEL Article (title STRING, content STRING, doc JSON)
 
 // Create a fulltext index
@@ -94,6 +97,8 @@ YIELD node, score
 RETURN node.title, score
 ```
 
+A full-text index can cover several properties, `ON EACH [a.title, a.content]`. A search names one of them and uses the index.
+
 **Parameters:**
 
 - `label` - Node label to search
@@ -112,6 +117,23 @@ Arguments are positional: to set `threshold`, pass `null` for `filter` first, fo
 - `score` - Normalized BM25 score (0-1)
 - `rerank_score` - Reranker score; `null` when no reranker is configured
 - `node` - Full node with properties
+
+## Predicates on JSON Paths
+
+A path into a `JSON` property works like any property in `WHERE`, `RETURN` and `ORDER BY`; list elements are reached with `[i]`:
+
+```cypher
+CREATE (:Article {
+  title: 'Planner notes',
+  doc: {author: {name: 'Ada'}, body: 'a graph query planner', tags: ['graph', 'planner']}
+})
+
+MATCH (a:Article)
+WHERE a.doc.author.name = 'Ada' AND a.doc.body CONTAINS 'planner'
+RETURN a.title, a.doc.tags[0] AS first_tag
+```
+
+`CONTAINS` compares one string, so it needs the path to a string. On the whole document it finds nothing: `a.doc CONTAINS 'planner'` is null for a map. To search all strings of a document, use `uni.fts.query` with a JSON full-text index as above. That index also speeds up `CONTAINS` on a path, see [Querying with CONTAINS](../concepts/indexing.md#querying-with-contains).
 
 ## How It Works
 

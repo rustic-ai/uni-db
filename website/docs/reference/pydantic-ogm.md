@@ -61,7 +61,16 @@ adults = session.query(Person).filter(Person.age >= 18).all()
 
 Base class for graph vertices. Subclass to define your node types.
 
+<!-- doc-run: fresh -->
+<!-- doc-run: setup
+from datetime import date
+from uni_pydantic import Field, Relationship, UniEdge, UniNode, Vector
+-->
+
 ```python
+class Company(UniNode):
+    name: str
+
 class Person(UniNode):
     """A person in the social graph."""
     __label__ = "Person"  # Optional, defaults to class name
@@ -70,13 +79,17 @@ class Person(UniNode):
     name: str                           # Required string
     age: int | None = None              # Optional int
     email: str = Field(unique=True)     # Unique constraint
-    bio: str = Field(index="fulltext")  # Fulltext indexed
-    embedding: Vector[768]              # Vector with auto-index
+    bio: str | None = Field(default=None, index="fulltext")  # Fulltext indexed
+    tags: list[str] = Field(default_factory=list)
+    embedding: Vector[768] | None = None  # Vector with auto-index
 
     # Relationships (lazy-loaded)
     friends: list["Person"] = Relationship("FRIEND_OF", direction="both")
     company: "Company | None" = Relationship("WORKS_AT")
 ```
+
+A field without a default and without `None` is required: the model demands it, and the
+database refuses a node without it on every other route too.
 
 **Class Attributes:**
 
@@ -90,18 +103,20 @@ class Person(UniNode):
 | Property | Type | Description |
 |----------|------|-------------|
 | `vid` | `int \| None` | Vertex ID assigned by database |
-| `uid` | `str \| None` | Content-addressed identifier (lookup index, not a uniqueness constraint) |
+| `uid` | `str \| None` | Content id passed to `from_properties`. The session does not fill it in, and `session.get(..., uid=...)` raises `QueryError`: use `vid` or a unique property |
 | `is_persisted` | `bool` | Whether saved to database |
 | `is_dirty` | `bool` | Whether has unsaved changes |
 
 **Methods:**
 
 ```python
+person = Person(name="Alice", email="alice@example.com")
+
 # Convert to property dict for storage
 props = person.to_properties()
 
 # Create from property dict
-person = Person.from_properties({"name": "Alice", "age": 30}, vid=123)
+person = Person.from_properties({"name": "Alice", "email": "alice@example.com"}, vid=123)
 
 # Get property fields (excluding relationships)
 fields = Person.get_property_fields()
@@ -178,7 +193,12 @@ class Article(UniNode):
 Plus all standard Pydantic Field options (`default`, `default_factory`, `alias`, `description`, etc.).
 A field with an `alias` is stored under its field name and loaded back by that name.
 
-**Note:** Scalar indexes are currently built as BTree under the hood; `hash` is accepted for forward compatibility.
+**Note:** `hash` is accepted and built as a B-tree, which serves equality as well.
+
+!!! note "The default metric differs from Cypher"
+    A vector index that a model declares measures by `"l2"` unless `metric=` is given.
+    `CREATE VECTOR INDEX` in Cypher uses `cosine` by default. Give the metric that your
+    embedding model was trained for.
 
 ---
 
@@ -237,7 +257,7 @@ class Document(UniNode):
     embedding: Vector[1536]
 
     # With custom metric
-    embedding: Vector[768] = Field(metric="cosine")
+    title_embedding: Vector[768] = Field(metric="cosine")
 ```
 
 At runtime, vectors are stored as `list[float]`. The dimension is validated on assignment.
@@ -282,6 +302,34 @@ class Article(UniNode):
 
 Session for database operations.
 
+<!-- doc-run: fresh -->
+<!-- doc-run: setup
+from datetime import date
+from uni_pydantic import Field, Relationship, SparseVector, UniEdge, UniNode, Vector
+
+class Company(UniNode):
+    __label__ = "Company"
+    name: str
+
+class Person(UniNode):
+    __label__ = "Person"
+    name: str
+    age: int | None = None
+    email: str = Field(unique=True)
+    bio: str | None = Field(default=None, index="fulltext")
+    tags: list[str] = Field(default_factory=list)
+    embedding: Vector[768] | None = None
+    friends: list["Person"] = Relationship("FRIEND_OF", direction="both")
+    company: "Company | None" = Relationship("WORKS_AT")
+
+class FriendshipEdge(UniEdge):
+    __edge_type__ = "FRIEND_OF"
+    __from__ = Person
+    __to__ = Person
+    since: date
+    strength: float = 1.0
+-->
+
 ```python
 from uni_pydantic import UniSession
 import uni_db
@@ -313,12 +361,13 @@ as `__cause__`, and nothing of that sync is applied.
 
 ```python
 # Create
-alice = Person(name="Alice", age=30)
-session.add(alice)
+alice = Person(name="Alice", age=30, email="alice@example.com")
+bob = Person(name="Bob", age=25, email="bob@example.com")
+session.add_all([alice, bob])
 session.commit()
 
-# Read by ID
-person = session.get(Person, vid=12345)
+# Read by ID; None if there is no such person
+person = session.get(Person, vid=alice.vid)
 
 # Read by property
 person = session.get(Person, email="alice@example.com")
@@ -327,17 +376,17 @@ person = session.get(Person, email="alice@example.com")
 alice.age = 31
 session.commit()  # Auto-detects dirty fields
 
-# Delete
-session.delete(alice)
-session.commit()
+# Refresh from database
+session.refresh(alice)
 
-# Bulk create
-people = [Person(name=f"User{i}") for i in range(1000)]
+# Create many
+people = [Person(name=f"User{i}", email=f"user{i}@example.com") for i in range(1000)]
 session.add_all(people)
 session.commit()
 
-# Refresh from database
-session.refresh(alice)
+# Delete
+session.delete(people[0])
+session.commit()
 ```
 
 `commit()` writes every pending insert, update and delete in one database
@@ -375,7 +424,7 @@ is raised. A commit cancelled earlier is rolled back.
 
 ```python
 # Create edge between nodes
-session.create_edge(alice, "FRIEND_OF", bob, {"since": 2020})
+session.create_edge(alice, "FRIEND_OF", bob, {"since": date(2020, 1, 1), "strength": 1.0})
 
 # With edge model
 friendship = FriendshipEdge(since=date.today(), strength=0.9)
@@ -384,7 +433,18 @@ session.create_edge(alice, "FRIEND_OF", bob, friendship)
 # Update or read the edges between two nodes
 session.update_edge(alice, "FRIEND_OF", bob, {"strength": 1.0})  # -> edges updated
 session.get_edge(alice, "FRIEND_OF", bob, edge_model=FriendshipEdge)
+
+# Delete the edges between two nodes
+session.delete_edge(alice, "FRIEND_OF", bob)  # -> edges deleted
 ```
+
+When an edge model is registered for the edge type, a dict given to `create_edge` is
+validated by it and gets its defaults, as an instance of the model would; no properties
+at all count as an empty dict. `update_edge` checks each value against its field and
+changes only the properties you name: it fills in no defaults and does not run the
+validators of the whole model. Either raises pydantic's `ValidationError`. Without a
+registered model the dict is stored as it is. Each of these methods is a transaction of its own;
+`create_edge` of a [transaction](#transactions) is part of that.
 
 The OGM writes labels, edge types and property keys into the Cypher text, so
 each must be a plain identifier (letters, digits and underscores, not starting
@@ -413,6 +473,50 @@ people = session.cypher(
     result_type=Person
 )
 ```
+
+### Bulk Loading
+
+`bulk_add` writes many new nodes with the bulk writer, which is faster than `add_all` and
+`commit()`. The whole call is one load: all nodes are stored or none. It returns their
+vertex ids.
+
+```python
+from uni_pydantic import BulkLoadError
+
+newcomers = [Person(name=f"New{i}", email=f"new{i}@example.com") for i in range(5000)]
+try:
+    vids = session.bulk_add(newcomers)
+except BulkLoadError:
+    ...  # nothing was stored, so the call can be repeated
+```
+
+`BulkLoadError` means that nothing was stored. After `uni_db.UniBulkCommitIncompleteError`
+the load is committed, so do not repeat it; after `uni_db.UniBulkCommitOutcomeUnknownError`
+open the database again and ask `bulk_load_applied(error.load_id)`.
+
+### Plans, Rules and Schema Files
+
+```python
+plan = session.explain("MATCH (p:Person) WHERE p.age > 18 RETURN p.name AS name")
+print(plan.plan_text)
+
+rows, profile = session.profile("MATCH (p:Person) RETURN count(p) AS people")
+print(rows[0]["people"], profile.total_time_ms)
+
+# Evaluate a Locy program; the result is a uni_db.LocyResult
+result = session.locy(
+    "CREATE RULE adult AS MATCH (p:Person) WHERE p.age >= 18 YIELD KEY p.name AS name"
+)
+print(len(result.derived["adult"]))
+
+# Write the database's schema to a file, and declare what a file holds
+session.save_schema("schema.json")
+session.load_schema("schema.json")
+```
+
+`session.db` is the `uni_db.Uni` below. `session.close()` forgets every pending change;
+used as `with UniSession(db) as session:`, the session closes itself. The database stays
+open: end it with `db.shutdown()`.
 
 ---
 
@@ -466,6 +570,38 @@ model. `traverse()` returns the nodes at the end of the traversal, hydrated as t
 `target_model` argument or else as the relationship's target model.
 
 After a `traverse()`, a condition applies to the node its property belongs to:
+
+<!-- doc-run: setup
+class Author(UniNode):
+    name: str
+    books: list["Book"] = Relationship("WROTE")
+
+class Book(UniNode):
+    title: str
+    year: int
+
+class Wrote(UniEdge):
+    __edge_type__ = "WROTE"
+    __from__ = Author
+    __to__ = Book
+
+class Document(UniNode):
+    title: str
+    content: str = Field(index="fulltext")
+    year: int
+    embedding: Vector[3] = Field(metric="cosine")
+    splade: SparseVector[100] = Field(index="sparse")
+
+session.register(Author, Book, Wrote, Document)
+session.sync_schema()
+session.add_all([
+    Document(title="Q1", content="quarterly revenue", year=2024,
+             embedding=[1.0, 0.0, 0.0], splade={1: 1.0}),
+])
+session.commit()
+query_vec = [1.0, 0.0, 0.0]
+sparse_vec = {1: 1.4, 7: 0.9}
+-->
 
 ```python
 # Books since 2000 of the authors named Ann
@@ -608,13 +744,13 @@ updated = session.query(Person).filter(Person.name == "Alice").update(age=31)
 ```python
 # Context manager (auto-commit/rollback)
 with session.transaction() as tx:
-    alice = Person(name="Alice", email="alice@example.com")
-    bob = Person(name="Bob", email="bob@example.com")
-    tx.add(alice)
-    tx.add(bob)
+    dana = Person(name="Dana", email="dana@example.com")
+    eli = Person(name="Eli", email="eli@example.com")
+    tx.add(dana)
+    tx.add(eli)
     # Commit creates the added nodes before the edges, so an edge may join
     # nodes added in the same transaction as well as persisted ones
-    tx.create_edge(alice, "FRIEND_OF", bob)
+    tx.create_edge(dana, "FRIEND_OF", eli, FriendshipEdge(since=date.today()))
     # Auto-commits on success, rolls back on exception
 
 # Manual control
@@ -632,6 +768,41 @@ transaction rolls back and the nodes it had created get their unsaved state back
 (no `vid`, not in the session's identity map), so they can be added again. A
 transaction that has ended, or is being committed, takes nothing more: `add` and
 `create_edge` raise `TransactionError`.
+
+---
+
+## Async
+
+`AsyncUniSession` works on a `uni_db.AsyncUni` and has the methods of `UniSession`. Those
+that reach the database are awaited; `register`, `query`, `add`, `add_all`, `delete` and
+`close` are not. `AsyncQueryBuilder` is built the same way, and what ends it (`all`,
+`first`, `one`, `count`, `exists`, `delete`, `update`) is awaited.
+
+```python
+import asyncio
+from uni_pydantic import AsyncUniSession
+
+async def main():
+    db = await uni_db.AsyncUni.in_memory()
+    async with AsyncUniSession(db) as session:
+        session.register(Person, Company, FriendshipEdge)
+        await session.sync_schema()
+
+        session.add(Person(name="Alice", age=30, email="alice@example.com"))
+        await session.commit()
+
+        async with await session.transaction() as tx:  # an AsyncUniTransaction
+            tx.add(Person(name="Bob", age=25, email="bob@example.com"))
+
+        adults = await session.query(Person).filter(Person.age >= 18).all()
+        print([person.name for person in adults])
+    await db.shutdown()
+
+asyncio.run(main())
+```
+
+Attribute access cannot be awaited, so a relationship is not loaded lazily here: ask for
+it with `eager_load()` or `eager=True`.
 
 ---
 
@@ -740,8 +911,16 @@ from uni_pydantic import (
     ValidationError,     # A stored row does not satisfy its model
     NotRegisteredError,  # A relationship's target model is not registered
     RelationshipError,   # Unknown relationship name (eager_load)
+    BulkLoadError,       # bulk_add failed and stored nothing
+    CypherInjectionError,  # A name that is no plain identifier
 )
 ```
+
+They extend one another: `NotPersisted`, `NotRegisteredError` and `TransactionError` are
+`SessionError`s, `TypeMappingError` is a `SchemaError`, `LazyLoadError` a
+`RelationshipError` and `CypherInjectionError` a `QueryError`. Errors of the database
+itself, such as a broken constraint, are raised as the classes of `uni_db`
+([Errors](errors.md)).
 
 `NotTrackedError` is deprecated (nothing raises it; accessing it warns) and is removed in
 8.0.0.
@@ -750,6 +929,7 @@ from uni_pydantic import (
 
 ## Complete Example
 
+<!-- doc-run: fresh -->
 ```python
 from datetime import date
 from uni_pydantic import (

@@ -540,9 +540,9 @@ fn determine_scoring_mode(source: &Value, query: &Value) -> Result<ScoringMode, 
             Err("FTS source cannot be scored against a vector query".to_string())
         }
         _ => Err(format!(
-            "unsupported source/query type combination: {:?} vs {:?}",
-            std::mem::discriminant(source),
-            std::mem::discriminant(query)
+            "unsupported source/query type combination: {} vs {}",
+            source.type_name(),
+            query.type_name()
         )),
     }
 }

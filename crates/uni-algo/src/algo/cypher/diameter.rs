@@ -3,7 +3,7 @@
 
 //! uni.algo.diameter procedure implementation.
 
-use crate::algo::algorithms::{Algorithm, GraphMetrics, GraphMetricsConfig};
+use crate::algo::algorithms::{Algorithm, Diameter, GraphMetricsConfig};
 use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter, negative_cycle};
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::Result;
@@ -13,14 +13,15 @@ pub struct DiameterAdapter;
 
 impl GraphAlgoAdapter for DiameterAdapter {
     const NAME: &'static str = "uni.algo.diameter";
-    type Algo = GraphMetrics;
+    type Algo = Diameter;
 
     fn specific_args() -> Vec<(&'static str, ValueType, Option<Value>)> {
         vec![("weightProperty", ValueType::String, Some(Value::Null))]
     }
 
     fn yields() -> Vec<(&'static str, ValueType)> {
-        vec![("diameter", ValueType::Float), ("path", ValueType::Path)]
+        // The ids of the nodes, as the other algorithms give a path.
+        vec![("diameter", ValueType::Float), ("path", ValueType::List)]
     }
 
     fn to_config(_args: Vec<Value>) -> Result<GraphMetricsConfig> {
@@ -29,8 +30,9 @@ impl GraphAlgoAdapter for DiameterAdapter {
 
     fn map_result(result: <Self::Algo as Algorithm>::Result) -> Result<Vec<AlgoResultRow>> {
         let result = result.map_err(|e| negative_cycle::<Self>(&e))?;
+        let path: Vec<u64> = result.path.iter().map(|vid| vid.as_u64()).collect();
         Ok(vec![AlgoResultRow {
-            values: vec![json!(result.diameter), Value::Null],
+            values: vec![json!(result.diameter), json!(path)],
         }])
     }
 

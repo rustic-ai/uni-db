@@ -961,6 +961,142 @@ async fn batch_resolve_primary_by_ext_id<Q: ForkQueryHost + ?Sized>(
     Ok(out)
 }
 
+/// One end of a fork edge, by every identity it can have on primary.
+struct Endpoint {
+    label: String,
+    /// The content UID of the fork's row, `ext_id` included.
+    uid: UniId,
+    ext_id: Option<String>,
+    /// The content UID the row has on primary when an insert-only promote put
+    /// it there as a copy without the `ext_id`, which primary already held.
+    /// `None` when primary does not hold the `ext_id`.
+    copy_uid: Option<UniId>,
+}
+
+impl Endpoint {
+    fn of(
+        node: &uni_common::Node,
+        fork_ext_ids: &HashMap<Vid, String>,
+        held_on_primary: &HashSet<&str>,
+    ) -> Option<Self> {
+        let label = node.labels.first()?.clone();
+        let ext_id = ext_id_for(fork_ext_ids, node.vid);
+        Some(Self {
+            uid: content_uid_with_ext_id(&label, ext_id, &node.properties),
+            copy_uid: copy_uid(&label, ext_id, &node.properties, held_on_primary),
+            ext_id: ext_id.map(str::to_owned),
+            label,
+        })
+    }
+
+    fn key(&self) -> (String, UniId) {
+        (self.label.clone(), self.uid)
+    }
+}
+
+/// The content UID of the copy an insert-only promote makes of a row whose
+/// `ext_id` primary holds; `None` when it holds no such `ext_id`.
+fn copy_uid(
+    label: &str,
+    ext_id: Option<&str>,
+    props: &Properties,
+    held_on_primary: &HashSet<&str>,
+) -> Option<UniId> {
+    if !held_on_primary.contains(ext_id?) {
+        return None;
+    }
+    let mut props = props.clone();
+    props.remove("ext_id");
+    Some(content_uid_with_ext_id(label, None, &props))
+}
+
+/// Find the primary vertex each endpoint stands for, by `(label, uid)`.
+///
+/// `placed` holds what the vertex patterns of this call inserted or matched;
+/// a query on primary does not see the open transaction. An endpoint that is
+/// not among them is looked up by content, then by `ext_id` when `by_ext_id`
+/// (the row was edited on the fork, and an upsert knows it all the same), then
+/// as the copy an earlier insert-only promote made. An endpoint missing from
+/// the answer is not on primary.
+///
+/// # Errors
+///
+/// When a lookup against primary fails.
+async fn resolve_endpoints<Q: ForkQueryHost + ?Sized>(
+    primary: &Q,
+    primary_storage: &Arc<uni_store::storage::manager::StorageManager>,
+    primary_ext_ids: &HashMap<Vid, String>,
+    placed: &HashMap<(String, UniId), Vid>,
+    endpoints: &[&Endpoint],
+    by_ext_id: bool,
+) -> Result<HashMap<(String, UniId), Vid>> {
+    let mut found: HashMap<(String, UniId), Vid> = HashMap::new();
+    let mut open: HashMap<&str, HashMap<UniId, &Endpoint>> = HashMap::new();
+    for endpoint in endpoints {
+        let key = endpoint.key();
+        if let Some(vid) = placed.get(&key) {
+            found.insert(key, *vid);
+        } else {
+            open.entry(&endpoint.label)
+                .or_default()
+                .insert(endpoint.uid, endpoint);
+        }
+    }
+    for (label, mut open) in open {
+        let uids: Vec<UniId> = open.keys().copied().collect();
+        let by_content =
+            batch_resolve_primary_vids(primary, primary_storage, label, &uids, primary_ext_ids)
+                .await?;
+        open.retain(|uid, _| !by_content.contains_key(uid));
+        for (uid, vid) in by_content {
+            found.insert((label.to_owned(), uid), vid);
+        }
+        if by_ext_id {
+            let ext_ids: HashSet<String> = open.values().filter_map(|e| e.ext_id.clone()).collect();
+            let edited =
+                batch_resolve_primary_by_ext_id(primary, primary_ext_ids, label, &ext_ids).await?;
+            open.retain(|uid, endpoint| {
+                let vid = endpoint.ext_id.as_ref().and_then(|e| edited.get(e));
+                if let Some((vid, _)) = vid {
+                    found.insert((label.to_owned(), *uid), *vid);
+                }
+                vid.is_none()
+            });
+        }
+        let copies: Vec<UniId> = open.values().filter_map(|e| e.copy_uid).collect();
+        let copies =
+            batch_resolve_primary_vids(primary, primary_storage, label, &copies, primary_ext_ids)
+                .await?;
+        for (uid, endpoint) in open {
+            if let Some(vid) = endpoint.copy_uid.and_then(|copy| copies.get(&copy)) {
+                found.insert((label.to_owned(), uid), *vid);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// What tells one primary edge of a type from another: its ends and its
+/// properties.
+///
+/// The ends are the vertices themselves, not their content: the fork's row of
+/// an endpoint may differ from primary's, which this very promote may be
+/// updating, and the edge between them is still the same edge.
+fn edge_identity(
+    src: Vid,
+    dst: Vid,
+    edge_type: &str,
+    properties: &Properties,
+) -> (Vid, Vid, UniId) {
+    use uni_store::storage::main_edge::MainEdgeDataset;
+    let no_uid = UniId::from_bytes([0; 32]);
+    (
+        src,
+        dst,
+        MainEdgeDataset::compute_edge_uid(&no_uid, &no_uid, edge_type, properties),
+    )
+}
+
 /// The error for a promote that could not find out what primary already holds.
 ///
 /// `what` names the rows in question. The promote stops there: inserting on a
@@ -984,11 +1120,14 @@ pub const PROMOTE_LOOKUP_STAGE: &str = "promote_lookup";
 
 /// Scan a fork session for matches per pattern, then bulk-insert the
 /// matched vertices on primary (deduplicated by content-derived UID)
-/// and edges (deduplicated by `(src_uid, dst_uid, edge_type)`).
+/// and edges (deduplicated by their primary endpoints, type and properties).
 ///
-/// Edges whose endpoints don't exist on primary by UID are skipped and
-/// counted in `edges_skipped_no_endpoint` — promote the missing
-/// vertices first via a vertex pattern, then re-run.
+/// Vertex patterns run before edge patterns, whatever their order in
+/// `patterns`. An edge's endpoint is the vertex this call inserted, updated or
+/// matched for it, else the one primary holds: by content UID, and with
+/// [`PromoteOptions::upsert`] by `(label, ext_id)`. Edges with an endpoint that
+/// is not on primary are skipped and counted in `edges_skipped_no_endpoint`:
+/// promote the missing vertices with a vertex pattern.
 ///
 /// If the call contains no edge patterns, incidental edges on the fork
 /// are counted in `edges_skipped` and a tracing warning is emitted.
@@ -1018,6 +1157,7 @@ where
 {
     use uni_store::storage::vertex::VertexDataset;
 
+    let by_ext_id = options.upsert;
     let mut report = PromoteReport {
         per_pattern_inserted: vec![0usize; patterns.len()],
         ..Default::default()
@@ -1034,15 +1174,28 @@ where
     let primary_ext_ids = vertex_ext_ids(primary)
         .await
         .map_err(|e| lookup_failed(fork_name, "its vertices' ext_ids", e))?;
-    let mut any_edge_pattern = false;
+    // An `ext_id` is unique across the graph: a row that carries one of these
+    // is inserted without it.
+    let held_on_primary: HashSet<&str> = primary_ext_ids.values().map(String::as_str).collect();
+    let any_edge_pattern = patterns.iter().any(PromotePattern::is_edge);
     // Cache of vertices just promoted inside this call. Edge patterns
     // check this before falling back to primary's UidIndex + Cypher
     // verify — pending tx_l0 writes aren't visible to a primary
     // Cypher round-trip until commit, so without this cache an edge
     // pattern in the same call wouldn't see endpoints we just added.
     let mut just_inserted: HashMap<(String, UniId), Vid> = HashMap::new();
+    // The primary vertex of each fork row the vertex patterns matched without
+    // inserting it: updated, left as it is, or found by content. An updated
+    // row's fork UID is not on primary before the commit, so an edge cannot
+    // find it there.
+    let mut matched: HashMap<(String, UniId), Vid> = HashMap::new();
+    // The fork edges this call inserted. Two edge patterns may select the same
+    // one, and primary does not show it yet.
+    let mut inserted_edges: HashSet<uni_common::core::id::Eid> = HashSet::new();
 
-    for (idx, pattern) in patterns.iter().enumerate() {
+    let (edges, vertices): (Vec<_>, Vec<_>) =
+        patterns.iter().enumerate().partition(|(_, p)| p.is_edge());
+    for (idx, pattern) in vertices.into_iter().chain(edges) {
         match pattern {
             PromotePattern::Vertex {
                 label,
@@ -1117,16 +1270,17 @@ where
                 // Partition: ext_id matches become in-place upserts; every
                 // other candidate flows through the content-UID
                 // insert-or-skip path (unchanged legacy behavior).
-                let mut uid_candidates: Vec<(UniId, Properties)> =
+                let mut uid_candidates: Vec<(UniId, Properties, Option<String>)> =
                     Vec::with_capacity(candidates.len());
                 for (uid, props, ext_id) in candidates {
                     let resolved = ext_id
                         .as_ref()
                         .and_then(|e| ext_resolved.get(e).map(|r| (e.clone(), r)));
                     let Some((eid, (pvid, pprops))) = resolved else {
-                        uid_candidates.push((uid, props));
+                        uid_candidates.push((uid, props, ext_id));
                         continue;
                     };
+                    matched.insert((label.clone(), uid), *pvid);
                     let restarted =
                         restarted_crdts(declared, &props, fork_point.and_then(|m| m.get(&eid)))?;
                     match label_baseline.and_then(|m| m.get(&eid)) {
@@ -1171,7 +1325,19 @@ where
                 // Batch-resolve the remaining candidates by content-UID.
                 // Two queries total per pattern (UidIndex.resolve_uids +
                 // Cypher IN-clause verify) instead of 2N.
-                let uids_to_check: Vec<UniId> = uid_candidates.iter().map(|(u, _)| *u).collect();
+                // An edited row whose `ext_id` primary holds may be there as the
+                // copy an earlier insert-only promote made of it.
+                let uid_candidates: Vec<(UniId, Option<UniId>, Properties)> = uid_candidates
+                    .into_iter()
+                    .map(|(uid, props, ext_id)| {
+                        let copy = copy_uid(label, ext_id.as_deref(), &props, &held_on_primary);
+                        (uid, copy, props)
+                    })
+                    .collect();
+                let uids_to_check: Vec<UniId> = uid_candidates
+                    .iter()
+                    .flat_map(|(uid, copy, _)| std::iter::once(*uid).chain(*copy))
+                    .collect();
                 let on_primary = batch_resolve_primary_vids(
                     primary,
                     &primary_storage,
@@ -1189,12 +1355,14 @@ where
                 // drop a flushed labelled vertex's `ext_id`, so every twin went
                 // without it and so did every fork-only vertex — the latter
                 // silently.)
-                let held_on_primary: HashSet<&str> =
-                    primary_ext_ids.values().map(String::as_str).collect();
                 let mut to_insert: Vec<Properties> = Vec::with_capacity(uid_candidates.len());
                 let mut insert_uids: Vec<UniId> = Vec::with_capacity(uid_candidates.len());
-                for (uid, mut props) in uid_candidates {
-                    if on_primary.contains_key(&uid) {
+                for (uid, copy, mut props) in uid_candidates {
+                    let there = on_primary
+                        .get(&uid)
+                        .or_else(|| copy.and_then(|copy| on_primary.get(&copy)));
+                    if let Some(vid) = there {
+                        matched.insert((label.clone(), uid), *vid);
                         report.vertices_skipped_uid_conflict += 1;
                     } else {
                         if props
@@ -1223,7 +1391,6 @@ where
                 edge_type,
                 where_clause,
             } => {
-                any_edge_pattern = true;
                 let cypher = match where_clause {
                     Some(w) => format!(
                         "MATCH (a)-[r:{}]->(b) WHERE {} RETURN a, r, b",
@@ -1241,17 +1408,13 @@ where
                     continue;
                 }
 
-                use uni_store::storage::main_edge::MainEdgeDataset;
-
                 // First pass: extract every fork edge into a typed
                 // record so we can batch-resolve endpoints and
                 // pre-fetch primary parallel edges in one shot each.
                 struct ForkEdgeRow {
-                    a_label: String,
-                    b_label: String,
-                    src_uid: UniId,
-                    dst_uid: UniId,
-                    edge_uid: UniId,
+                    eid: uni_common::core::id::Eid,
+                    src: Endpoint,
+                    dst: Endpoint,
                     edge_props: Properties,
                 }
                 let mut fork_edges: Vec<ForkEdgeRow> = Vec::with_capacity(result.rows().len());
@@ -1261,90 +1424,57 @@ where
                     else {
                         continue;
                     };
-                    let (Some(a_label), Some(b_label)) = (a.labels.first(), b.labels.first())
-                    else {
+                    let (Some(src), Some(dst)) = (
+                        Endpoint::of(a, &fork_ext_ids, &held_on_primary),
+                        Endpoint::of(b, &fork_ext_ids, &held_on_primary),
+                    ) else {
+                        // A vertex without a label: no pattern can promote it.
+                        report.edges_skipped_no_endpoint += 1;
                         continue;
                     };
-                    let (a_label, b_label) = (a_label.clone(), b_label.clone());
-                    let src_uid = VertexDataset::compute_vertex_uid(
-                        &a_label,
-                        ext_id_for(&fork_ext_ids, a.vid),
-                        &a.properties,
-                    );
-                    let dst_uid = VertexDataset::compute_vertex_uid(
-                        &b_label,
-                        ext_id_for(&fork_ext_ids, b.vid),
-                        &b.properties,
-                    );
-                    let edge_uid = MainEdgeDataset::compute_edge_uid(
-                        &src_uid,
-                        &dst_uid,
-                        edge_type,
-                        &edge.properties,
-                    );
                     fork_edges.push(ForkEdgeRow {
-                        a_label,
-                        b_label,
-                        src_uid,
-                        dst_uid,
-                        edge_uid,
+                        eid: edge.eid,
+                        src,
+                        dst,
                         edge_props: edge.properties.clone(),
                     });
                 }
 
-                // Group endpoints by label so we can batch-resolve
-                // each label's UIDs in a single round-trip.
-                let mut to_resolve: HashMap<String, HashSet<UniId>> = HashMap::new();
-                for fe in &fork_edges {
-                    if !just_inserted.contains_key(&(fe.a_label.clone(), fe.src_uid)) {
-                        to_resolve
-                            .entry(fe.a_label.clone())
-                            .or_default()
-                            .insert(fe.src_uid);
-                    }
-                    if !just_inserted.contains_key(&(fe.b_label.clone(), fe.dst_uid)) {
-                        to_resolve
-                            .entry(fe.b_label.clone())
-                            .or_default()
-                            .insert(fe.dst_uid);
-                    }
-                }
-                let mut endpoint_resolved: HashMap<(String, UniId), Vid> = HashMap::new();
-                for (lbl, uid_set) in to_resolve {
-                    let uid_vec: Vec<UniId> = uid_set.into_iter().collect();
-                    let resolved = batch_resolve_primary_vids(
-                        primary,
-                        &primary_storage,
-                        &lbl,
-                        &uid_vec,
-                        &primary_ext_ids,
+                let endpoints: Vec<&Endpoint> = fork_edges
+                    .iter()
+                    .flat_map(|fe| [&fe.src, &fe.dst])
+                    .collect();
+                let mut placed = matched.clone();
+                placed.extend(just_inserted.iter().map(|(key, vid)| (key.clone(), *vid)));
+                let endpoint_resolved = resolve_endpoints(
+                    primary,
+                    &primary_storage,
+                    &primary_ext_ids,
+                    &placed,
+                    &endpoints,
+                    by_ext_id,
+                )
+                .await
+                .map_err(|e| {
+                    lookup_failed(
+                        fork_name,
+                        &format!("the endpoints of `{edge_type}` edges"),
+                        e,
                     )
-                    .await
-                    .map_err(|e| {
-                        let what = format!("the `{lbl}` endpoints of `{edge_type}` edges");
-                        lookup_failed(fork_name, &what, e)
-                    })?;
-                    for (uid, vid) in resolved {
-                        endpoint_resolved.insert((lbl.clone(), uid), vid);
-                    }
-                }
-                // Seed with just_inserted cache hits.
-                for ((lbl, uid), vid) in just_inserted.iter() {
-                    endpoint_resolved.insert((lbl.clone(), *uid), *vid);
-                }
+                })?;
 
                 // Pre-fetch primary's parallel edges for dedup: one
                 // query covering every (src_vid, dst_vid) pair across
-                // all resolved fork edges. Hash by computed edge UID.
+                // all resolved fork edges.
                 let mut resolved_pairs: HashSet<(Vid, Vid)> = HashSet::new();
                 for fe in &fork_edges {
-                    let s = endpoint_resolved.get(&(fe.a_label.clone(), fe.src_uid));
-                    let d = endpoint_resolved.get(&(fe.b_label.clone(), fe.dst_uid));
+                    let s = endpoint_resolved.get(&fe.src.key());
+                    let d = endpoint_resolved.get(&fe.dst.key());
                     if let (Some(s), Some(d)) = (s, d) {
                         resolved_pairs.insert((*s, *d));
                     }
                 }
-                let mut primary_edge_uids: HashSet<UniId> = HashSet::new();
+                let mut on_primary: HashSet<(Vid, Vid, UniId)> = HashSet::new();
                 if !resolved_pairs.is_empty() {
                     let src_vids: HashSet<u64> =
                         resolved_pairs.iter().map(|(s, _)| s.as_u64()).collect();
@@ -1365,47 +1495,30 @@ where
                     for row in rs.rows() {
                         let (
                             Some(Value::Edge(existing)),
-                            Some(Value::Node(ea)),
-                            Some(Value::Node(eb)),
+                            Some(Value::Node(src)),
+                            Some(Value::Node(dst)),
                         ) = (row.value("r"), row.value("a"), row.value("b"))
                         else {
                             continue;
                         };
-                        let ea_label = ea.labels.first().cloned().unwrap_or_default();
-                        let eb_label = eb.labels.first().cloned().unwrap_or_default();
-                        let esrc = VertexDataset::compute_vertex_uid(
-                            &ea_label,
-                            ext_id_for(&primary_ext_ids, ea.vid),
-                            &ea.properties,
-                        );
-                        let edst = VertexDataset::compute_vertex_uid(
-                            &eb_label,
-                            ext_id_for(&primary_ext_ids, eb.vid),
-                            &eb.properties,
-                        );
-                        let euid = MainEdgeDataset::compute_edge_uid(
-                            &esrc,
-                            &edst,
+                        on_primary.insert(edge_identity(
+                            src.vid,
+                            dst.vid,
                             edge_type,
                             &existing.properties,
-                        );
-                        primary_edge_uids.insert(euid);
+                        ));
                     }
                 }
 
                 // Second pass: classify each fork edge against the
-                // resolved endpoints and primary edge-UID set. Edges
+                // resolved endpoints and the edges primary has. Edges
                 // are accumulated and bulk-inserted in one call.
                 let mut edges_to_insert: Vec<(Vid, Vid, Properties)> =
                     Vec::with_capacity(fork_edges.len());
                 let mut pattern_inserted = 0usize;
                 for fe in fork_edges {
-                    let src_vid = endpoint_resolved
-                        .get(&(fe.a_label.clone(), fe.src_uid))
-                        .copied();
-                    let dst_vid = endpoint_resolved
-                        .get(&(fe.b_label.clone(), fe.dst_uid))
-                        .copied();
+                    let src_vid = endpoint_resolved.get(&fe.src.key()).copied();
+                    let dst_vid = endpoint_resolved.get(&fe.dst.key()).copied();
                     let (src_vid, dst_vid) = match (src_vid, dst_vid) {
                         (Some(s), Some(d)) => (s, d),
                         _ => {
@@ -1413,7 +1526,8 @@ where
                             continue;
                         }
                     };
-                    if primary_edge_uids.contains(&fe.edge_uid) {
+                    let identity = edge_identity(src_vid, dst_vid, edge_type, &fe.edge_props);
+                    if on_primary.contains(&identity) || !inserted_edges.insert(fe.eid) {
                         report.edges_skipped_duplicate += 1;
                         continue;
                     }

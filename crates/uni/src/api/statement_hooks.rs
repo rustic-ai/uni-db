@@ -32,6 +32,7 @@ use crate::api::UniInner;
 use crate::api::hooks::{HookContext, QueryType, SessionHook};
 use crate::api::locy_result::{LocyExplainOutput, LocyProfileOutput, LocyResult};
 use crate::api::session::SessionMetricsInner;
+use crate::api::statement::SessionParams;
 
 /// The language of a statement as the phased hooks name it.
 pub(crate) fn hook_query_type(kind: QueryType) -> HookQueryType {
@@ -42,7 +43,8 @@ pub(crate) fn hook_query_type(kind: QueryType) -> HookQueryType {
     }
 }
 
-/// The hooks and counters a session's statements report to.
+/// What surrounds the statements of a session: the parameters they read as
+/// `$session`, and the hooks and counters they report to.
 #[derive(Clone)]
 pub(crate) struct StatementObserver(Arc<Observer>);
 
@@ -53,6 +55,8 @@ struct Observer {
     session_id: String,
     /// `None` for an evaluation no session owns.
     counters: Option<(Arc<UniInner>, Arc<SessionMetricsInner>)>,
+    /// Empty for an evaluation no session owns.
+    params: SessionParams,
 }
 
 impl std::fmt::Debug for StatementObserver {
@@ -71,12 +75,14 @@ impl StatementObserver {
         hooks: Vec<Arc<dyn SessionHook>>,
         session_id: String,
         metrics: Arc<SessionMetricsInner>,
+        params: SessionParams,
     ) -> Self {
         Self(Arc::new(Observer {
             registry: Arc::clone(&db.plugin_registry),
             hooks,
             session_id,
             counters: Some((db, metrics)),
+            params,
         }))
     }
 
@@ -87,7 +93,21 @@ impl StatementObserver {
             hooks: Vec::new(),
             session_id: String::new(),
             counters: None,
+            params: SessionParams::default(),
         }))
+    }
+
+    /// The parameters of a statement starting now, for which the caller bound
+    /// `own`: these and the session's; see [`SessionParams::bind`].
+    ///
+    /// # Errors
+    ///
+    /// As [`SessionParams::bind`].
+    pub(crate) fn bind_params(
+        &self,
+        own: HashMap<String, Value>,
+    ) -> Result<HashMap<String, Value>> {
+        self.0.params.bind(own)
     }
 
     /// Runs the before hooks of a statement that a policy has allowed.
@@ -108,6 +128,7 @@ impl StatementObserver {
             hooks,
             session_id,
             counters: _,
+            params: _,
         } = &*self.0;
         let registered = registry.hooks();
         // Text and parameters are copied for a hook only.

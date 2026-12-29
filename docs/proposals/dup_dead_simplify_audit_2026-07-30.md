@@ -1,5 +1,7 @@
 # Duplication / dead-code / simplification audit — 2026-07-30
 
+> **State on 2026-12-29:** Partly carried out in 3.2.0 and 3.3.0; the rest was dropped or taken over by `cleanup_sweep_2026-07-31.md`.
+
 Source: 14-agent workflow (7 domain scouts + 7 adversarial verifiers) over the
 full Rust workspace. 56 findings raised, **24 CONFIRMED, 31 PARTIAL, 1 REFUTED**.
 Every finding was re-verified against the source by a second agent whose default
@@ -174,7 +176,3 @@ These are real but large enough that the *approach* is the question, not the edi
 6. **Tier 2** in the order listed; each wants its own test-green-before-and-after cycle.
 7. **Tier 3 visitor/`TreeNode` trait** — design first. Highest leverage (~800 LOC across three
    findings) but touches the planner core.
-
-Raw per-finding evidence, verifier reasoning and refined actions:
-workflow run `wf_7777710d-9fc`, journal at
-`~/.claude/projects/-home-rohit-work-dragonscale-uni/<session>/subagents/workflows/wf_7777710d-9fc/journal.jsonl`.

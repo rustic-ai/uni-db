@@ -1,5 +1,7 @@
 # Constrained hypothetical queries for #317
 
+> **State on 2026-12-29:** Proposed. Nothing is built; issue #317 is open.
+
 Status: revised design. The earlier request-scoped business-action catalog is
 withdrawn, as are the conversational YAML and `CREATE ACTION` suggestions.
 There is no proposed `Action` database type, registry or second expression DSL.

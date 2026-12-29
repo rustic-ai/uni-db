@@ -53,6 +53,9 @@ struct PreparedQueryInner {
 /// transaction ended, expired or became rollback-only, `execute` is refused as
 /// a live statement is, and a failed `execute` makes it rollback-only.
 ///
+/// Each execution reads the session's parameters as `$session.<key>`, with the
+/// values set when it starts.
+///
 /// All methods take `&self`, so a `PreparedQuery` can be shared across
 /// threads via `Arc<PreparedQuery>`.
 pub struct PreparedQuery {
@@ -72,7 +75,8 @@ pub struct PreparedQuery {
     /// execution is authorized for its principal and resolves plugins in its
     /// registries, as a live statement is.
     plugins: uni_query::PluginContext,
-    /// Shows every execution to the hooks, as a live statement is shown.
+    /// Gives every execution the session's parameters and shows it to the hooks,
+    /// as a live statement is.
     observer: StatementObserver,
     /// Every parameter the query references, checked on each execution.
     parameters: Vec<String>,
@@ -103,20 +107,23 @@ impl PreparedQuery {
         query_timeout: Option<std::time::Duration>,
         replacement_scans: bool,
     ) -> Result<Self> {
-        let (ast, parameters) = parse_cypher_with_parameters(cypher)?;
-        // Session-prepared queries must be read-only, mirroring `Session::query`
-        // — including its procedure classification, so a registered write
-        // procedure is refused here as it is there.
-        check_session_read_only(&ast, cypher, &plugins)?;
-        Self::build(
-            db,
-            cypher,
-            (ast, parameters),
-            None,
-            (plugins, observer),
-            (cancel, query_timeout),
-            replacement_scans,
-        )
+        // Everything that walks the syntax tree, its drop on an error included.
+        deep_stack::run(stack_for(cypher), || {
+            let (ast, parameters) = parse_cypher_with_parameters(cypher)?;
+            // Session-prepared queries must be read-only, mirroring `Session::query`
+            // — including its procedure classification, so a registered write
+            // procedure is refused here as it is there.
+            check_session_read_only(&ast, cypher, &plugins)?;
+            Self::build(
+                db,
+                cypher,
+                (ast, parameters),
+                None,
+                (plugins, observer),
+                (cancel, query_timeout),
+                replacement_scans,
+            )
+        })
     }
 
     /// Create a transaction-bound prepared query (mutations allowed, routed to
@@ -129,21 +136,27 @@ impl PreparedQuery {
         cancel: CancelScope,
         query_timeout: Option<std::time::Duration>,
     ) -> Result<Self> {
-        let parsed = parse_cypher_with_parameters(cypher)?;
-        // A transaction's statements plan with replacement scans off, as its
-        // other paths do.
-        Self::build(
-            db,
-            cypher,
-            parsed,
-            Some(gate),
-            (plugins, observer),
-            (cancel, query_timeout),
-            false,
-        )
+        // As in `new`.
+        deep_stack::run(stack_for(cypher), || {
+            let parsed = parse_cypher_with_parameters(cypher)?;
+            // A transaction's statements plan with replacement scans off, as its
+            // other paths do.
+            Self::build(
+                db,
+                cypher,
+                parsed,
+                Some(gate),
+                (plugins, observer),
+                (cancel, query_timeout),
+                false,
+            )
+        })
     }
 
     /// Plan `ast` and assemble the prepared query.
+    ///
+    /// The caller runs it on the stack `cypher` needs: planning, the search for
+    /// new types and the drop of `ast` all recurse as deep as the statement.
     fn build(
         db: Arc<UniInner>,
         cypher: &str,
@@ -158,13 +171,25 @@ impl PreparedQuery {
         // until execution instead of failing as "not a constant integer".
         let env = db.planner_env(uni_query::ParamBinding::Deferred, replacement_scans);
         // Planned under the caller's plugin context, as a live statement is.
-        let stack = stack_for(cypher);
         let limits = QueryOverrides::new(query_timeout, None).limits(&db.config, &cancel);
         let plan = plugins
-            .sync_scope(|| {
-                limits.enter(|| deep_stack::run(stack, || env.planner().plan(ast.clone())))
-            })
+            .sync_scope(|| limits.enter(|| env.planner().plan_statement(ast.clone())))
             .map_err(|e| crate::api::impl_query::into_query_error(e, cypher))?;
+        // Planned again with the types it writes and reads back, all known now.
+        let types = db.new_types_read_back(&ast, &env.schema);
+        if !types.is_empty() {
+            db.name_types(&types)
+                .map_err(|e| crate::api::impl_query::into_query_error(e, cypher))?;
+            return Self::build(
+                db,
+                cypher,
+                (ast, parameters),
+                tx,
+                (plugins, observer),
+                (cancel, query_timeout),
+                replacement_scans,
+            );
+        }
 
         Ok(Self {
             db,
@@ -182,7 +207,7 @@ impl PreparedQuery {
                     env,
                     version,
                 },
-                stack,
+                stack_for(cypher),
             )),
         })
     }
@@ -232,6 +257,7 @@ impl PreparedQuery {
                 .judge(self.plugins.clone())
                 .statement(&self.query_text, &inner.ast)
         })?;
+        let params = self.observer.bind_params(params)?;
         let observation = self
             .observer
             .start(&self.query_text, QueryType::Cypher, &params)?;
@@ -341,7 +367,7 @@ impl PreparedQuery {
         );
         inner.plan = env
             .planner()
-            .plan(inner.ast.clone())
+            .plan_statement(inner.ast.clone())
             .map_err(|e| crate::api::impl_query::into_query_error(e, &self.query_text))?;
         inner.env = env;
         inner.version = current;
@@ -429,6 +455,9 @@ struct PreparedLocyInner {
 /// does, except that a failed execution makes the transaction rollback-only
 /// only if it had written.
 ///
+/// Each execution reads the session's parameters as `$session.<key>`, with the
+/// values set when it starts.
+///
 /// All methods take `&self`, so a `PreparedLocy` can be shared across
 /// threads via `Arc<PreparedLocy>`.
 pub struct PreparedLocy {
@@ -445,12 +474,13 @@ pub struct PreparedLocy {
     /// program: it is compiled against its registries, every execution runs
     /// under it and is authorized for its principal.
     plugins: uni_query::PluginContext,
-    /// Shows every execution to the hooks, as a live program is shown.
+    /// Gives every execution the session's parameters and shows it to the hooks,
+    /// as a live program is.
     observer: StatementObserver,
     /// The default query timeout of the session or transaction that
     /// prepared it, the evaluation timeout when none is set.
     query_timeout: Option<std::time::Duration>,
-    inner: std::sync::RwLock<PreparedLocyInner>,
+    inner: std::sync::RwLock<DropOnStack<PreparedLocyInner>>,
 }
 
 impl PreparedLocy {
@@ -515,11 +545,14 @@ impl PreparedLocy {
             plugins,
             observer,
             query_timeout,
-            inner: std::sync::RwLock::new(PreparedLocyInner {
-                compiled,
-                parameters,
-                version,
-            }),
+            inner: std::sync::RwLock::new(DropOnStack::new(
+                PreparedLocyInner {
+                    compiled,
+                    parameters,
+                    version,
+                },
+                stack_for_locy(program),
+            )),
         })
     }
 
@@ -567,6 +600,7 @@ impl PreparedLocy {
         statement: Option<&Statement>,
         params: HashMap<String, Value>,
     ) -> Result<LocyResult> {
+        let params = self.observer.bind_params(params)?;
         let observation = ProgramObservation::new(self.observer.clone());
         let result = self
             .plugins
@@ -583,20 +617,26 @@ impl PreparedLocy {
         params: HashMap<String, Value>,
         observation: &ProgramObservation,
     ) -> Result<LocyResult> {
-        self.ensure_compiled_fresh()?;
+        // A copy recurses as deep as the program and the rules merged into it.
+        let registered = self.rule_registry.read().unwrap().stack();
+        let stack = stack_for_locy(&self.program_text).max(registered);
+        let compiled = deep_stack::run(stack, || {
+            self.ensure_compiled_fresh()?;
 
-        // Clone the compiled program and merge rules
-        let (mut compiled, parameters) = {
-            let inner = self.inner.read().unwrap();
-            (inner.compiled.clone(), inner.parameters.clone())
-        };
+            // Clone the compiled program and merge rules
+            let (mut compiled, parameters) = {
+                let inner = self.inner.read().unwrap();
+                (inner.compiled.clone(), inner.parameters.clone())
+            };
 
-        // Merge registered rules (same logic as evaluate_with_config)
-        merge_registered_rules(&mut compiled, &self.rule_registry.read().unwrap())
-            .map_err(map_compile_error)?;
-        // Before evaluation, every missing name at once, the merged rules'
-        // included (as `evaluate_with_config` does).
-        crate::api::impl_locy::check_program_parameters(&parameters, &compiled, &params)?;
+            // Merge registered rules (same logic as evaluate_with_config)
+            merge_registered_rules(&mut compiled, &self.rule_registry.read().unwrap())
+                .map_err(map_compile_error)?;
+            // Before evaluation, every missing name at once, the merged rules'
+            // included (as `evaluate_with_config` does).
+            crate::api::impl_locy::check_program_parameters(&parameters, &compiled, &params)?;
+            Ok::<_, UniError>(compiled)
+        })?;
 
         // Build config with params and session-level semantics
         let config = LocyConfig {
@@ -622,6 +662,8 @@ impl PreparedLocy {
     }
 
     /// Re-compile if the schema or a plugin has changed.
+    ///
+    /// The caller runs it on the stack the program needs, to drop the old one.
     fn ensure_compiled_fresh(&self) -> Result<()> {
         let current = self.db.plan_version(&self.plugins);
 
@@ -655,21 +697,22 @@ fn compile_locy_with_registry(
     rule_registry: &std::sync::RwLock<LocyRuleRegistry>,
     plugins: &uni_query::PluginContext,
 ) -> Result<(uni_locy::CompiledProgram, Vec<String>)> {
-    let (ast, parameters) =
-        uni_cypher::parse_locy_with_parameters(program).map_err(|e| UniError::Parse {
-            message: format!("LocyParseError: {e}"),
-            position: None,
-            line: None,
-            column: None,
-            context: None,
-        })?;
+    // To parse, compile and drop the syntax tree.
+    deep_stack::run(stack_for_locy(program), || {
+        let (ast, parameters) =
+            uni_cypher::parse_locy_with_parameters(program).map_err(|e| UniError::Parse {
+                message: format!("LocyParseError: {e}"),
+                position: None,
+                line: None,
+                column: None,
+                context: None,
+            })?;
 
-    let registry = rule_registry.read().unwrap();
-    let external_names: Vec<String> = registry.rules.keys().cloned().collect();
-    let modules = registry.modules.clone();
-    drop(registry);
-    let compiled = deep_stack::run(stack_for_locy(program), || {
-        uni_locy::compile_with_oracles_and_config(
+        let registry = rule_registry.read().unwrap();
+        let external_names: Vec<String> = registry.rules.keys().cloned().collect();
+        let modules = registry.modules.clone();
+        drop(registry);
+        let compiled = uni_locy::compile_with_oracles_and_config(
             &ast,
             &modules,
             &external_names,
@@ -681,12 +724,12 @@ fn compile_locy_with_registry(
             &|name: &str| plugins.locy_direction(name),
             &|name: &str| plugins.is_plugin_aggregate(name),
         )
+        .map_err(|e| UniError::Query {
+            message: format!("LocyCompileError: {e}"),
+            query: None,
+        })?;
+        Ok((compiled, parameters))
     })
-    .map_err(|e| UniError::Query {
-        message: format!("LocyCompileError: {e}"),
-        query: None,
-    })?;
-    Ok((compiled, parameters))
 }
 
 /// Fluent parameter builder for executing a [`PreparedLocy`].

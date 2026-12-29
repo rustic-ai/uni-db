@@ -161,6 +161,15 @@ fn dispatch_common_locy_clause<'a>(
         LocyRule::clause => {
             // Standard Cypher clause — accumulate its text
             cypher_clause_texts.push(inner.as_str().to_string());
+            // `RETURN` ends a Cypher statement, so what follows is the next
+            // command, not a part of this one.
+            let ends_statement = inner
+                .into_inner()
+                .next()
+                .is_some_and(|clause| clause.as_rule() == LocyRule::return_clause);
+            if ends_statement {
+                flush_cypher_clauses(cypher_clause_texts, statements)?;
+            }
         }
         _ => return Ok(Some(inner)),
     }

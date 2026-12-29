@@ -1,6 +1,7 @@
 # RFC: 7.0.2, the 29 reproduced bugs and the classes behind them
 
-- **Status:** proposed. Nothing is implemented, except a prototype of C14.
+> **State on 2026-12-29:** Carried out in 7.0.2 (not released yet). What it leaves for 8.0.0 is open.
+
 - **Date:** 2026-12-28
 - **Baseline:** 7.0.1 (main `017e19e34`)
 - **Target:** 7.0.2. No breaking change of the Rust or Python API, no new store format.

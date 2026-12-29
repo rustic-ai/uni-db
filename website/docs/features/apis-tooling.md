@@ -6,7 +6,8 @@ Uni provides first-class Rust and Python APIs, plus a CLI for exploration and sc
 
 - Rust async API (`uni_db` crate).
 - Python sync and async APIs (`uni_db` module).
-- CLI with REPL, query, and snapshot commands.
+- [Pydantic OGM](../guides/pydantic-ogm.md) (`uni_pydantic` package): nodes and relationships as Python classes.
+- CLI with the commands `repl`, `query`, `import`, `snapshot`, `fork check` (are the files of every fork there?) and `plugin install` (does a plugin load with these grants?). See the [CLI reference](../getting-started/cli-reference.md).
 
 ## Example
 
@@ -30,9 +31,33 @@ Uni provides first-class Rust and Python APIs, plus a CLI for exploration and sc
 
     db = uni_db.Uni.open("./my_db")
     session = db.session()
-    rows = session.query("MATCH (n) RETURN count(n)")
-    print(rows)
+    rows = session.query("MATCH (n) RETURN count(n) AS nodes")
+    print(rows[0]["nodes"])
     ```
+
+=== "Python (async)"
+    <!-- doc-run: fresh -->
+    ```python
+    import asyncio
+
+    import uni_db
+
+    async def main():
+        db = await uni_db.AsyncUni.open("./my_db")
+        session = db.session()
+        rows = await session.query("MATCH (n) RETURN count(n) AS nodes")
+        print(rows[0]["nodes"])
+        await db.shutdown()
+
+    asyncio.run(main())
+    ```
+
+=== "CLI"
+    ```bash
+    uni query "MATCH (n) RETURN count(n) AS nodes" --path ./my_db
+    ```
+
+The full lists are in the [Rust API](../reference/rust-api.md) and [Python API](../reference/python-api.md) references.
 
 ## Use Cases
 

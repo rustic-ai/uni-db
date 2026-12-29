@@ -17,6 +17,7 @@ use uni_locy::{
     LocyError, LocyStats, RuntimeWarning, RuntimeWarningCode,
 };
 use uni_query::QueryMetrics;
+use uni_query::deep_stack::{self, DropOnStack, OnStack};
 
 use crate::api::impl_query::{QueryOverrides, query_timed_out_error};
 use crate::api::locy_result::LocyResult;
@@ -39,7 +40,9 @@ use uni_store::storage::store_state::SeenState;
 /// Rules registered here are automatically merged into subsequent `evaluate()`
 /// calls, eliminating the need to redeclare rules across multiple evaluations
 /// (e.g., baseline, EXPLAIN, ASSUME, ABDUCE in notebooks).
-#[derive(Debug, Default, Clone)]
+///
+/// A copy and the drop get the stack that the deepest rule needs.
+#[derive(Debug, Default)]
 pub struct LocyRuleRegistry {
     /// Compiled rules indexed by rule name.
     pub rules: HashMap<String, uni_locy::types::CompiledRule>,
@@ -57,7 +60,37 @@ pub struct LocyRuleRegistry {
     pub modules: HashMap<String, Vec<String>>,
 }
 
+impl Clone for LocyRuleRegistry {
+    fn clone(&self) -> Self {
+        deep_stack::run(self.stack(), || Self {
+            rules: self.rules.clone(),
+            strata: self.strata.clone(),
+            sources: self.sources.clone(),
+            modules: self.modules.clone(),
+        })
+    }
+}
+
+impl Drop for LocyRuleRegistry {
+    fn drop(&mut self) {
+        deep_stack::run(self.stack(), || {
+            self.rules.clear();
+            self.strata.clear();
+        });
+    }
+}
+
 impl LocyRuleRegistry {
+    /// The extra stack that copying, dropping or running the rules takes; 0
+    /// for all but very deep ones.
+    pub(crate) fn stack(&self) -> usize {
+        self.sources
+            .iter()
+            .map(|registered| stack_for_locy(&registered.source))
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Records the rules a program declaring `module` added, under that module.
     ///
     /// `rule_names` are catalog keys; only those qualified by `module` belong
@@ -248,22 +281,23 @@ pub(crate) fn rebuild_registry_reporting_source(
                 error,
             })
         };
-        let ast = uni_cypher::parse_locy(&src.source)
-            .map_err(map_parse_error)
-            .map_err(failed)?;
         let external_names: Vec<String> = registry.rules.keys().cloned().collect();
         // A source may `USE` a module an earlier source declared, so it
         // compiles against the modules recorded so far.
-        let compiled = uni_locy::compile_with_oracles_and_config(
-            &ast,
-            &registry.modules,
-            &external_names,
-            &config,
-            &oracle,
-            &direction,
-            &aggregate,
-        )
-        .map_err(map_compile_error)
+        let (compiled, module) = deep_stack::run(stack_for_locy(&src.source), || {
+            let ast = uni_cypher::parse_locy(&src.source).map_err(map_parse_error)?;
+            let compiled = uni_locy::compile_with_oracles_and_config(
+                &ast,
+                &registry.modules,
+                &external_names,
+                &config,
+                &oracle,
+                &direction,
+                &aggregate,
+            )
+            .map_err(map_compile_error)?;
+            Ok::<_, UniError>((compiled, declared_module(&ast)))
+        })
         .map_err(failed)?;
         let base_id = registry.strata.len();
         let mut this_names: Vec<String> = Vec::with_capacity(compiled.rule_catalog.len());
@@ -271,7 +305,7 @@ pub(crate) fn rebuild_registry_reporting_source(
             this_names.push(name.clone());
             registry.rules.insert(name, rule);
         }
-        registry.record_module(declared_module(&ast).as_deref(), &this_names);
+        registry.record_module(module.as_deref(), &this_names);
         for mut stratum in compiled.strata {
             stratum.id += base_id;
             stratum.depends_on = stratum.depends_on.iter().map(|d| base_id + d).collect();
@@ -436,7 +470,6 @@ fn compile_defined_names(
     modules: &HashMap<String, Vec<String>>,
     plugins: &uni_query::PluginContext,
 ) -> Result<Vec<String>> {
-    let ast = uni_cypher::parse_locy(program).map_err(map_parse_error)?;
     let external: Vec<String> = existing
         .iter()
         .flat_map(|s| s.rule_names.iter().cloned())
@@ -444,19 +477,22 @@ fn compile_defined_names(
     let oracle = |name: &str| plugins.locy_monotonicity(name);
     let direction = |name: &str| plugins.locy_direction(name);
     let aggregate = |name: &str| plugins.is_plugin_aggregate(name);
-    let compiled = uni_locy::compile_with_oracles_and_config(
-        &ast,
-        modules,
-        &external,
-        &registration_config(),
-        &oracle,
-        &direction,
-        &aggregate,
-    )
-    .map_err(map_compile_error)?;
-    let mut names: Vec<String> = compiled.rule_catalog.keys().cloned().collect();
-    names.sort();
-    Ok(names)
+    deep_stack::run(stack_for_locy(program), || {
+        let ast = uni_cypher::parse_locy(program).map_err(map_parse_error)?;
+        let compiled = uni_locy::compile_with_oracles_and_config(
+            &ast,
+            modules,
+            &external,
+            &registration_config(),
+            &oracle,
+            &direction,
+            &aggregate,
+        )
+        .map_err(map_compile_error)?;
+        let mut names: Vec<String> = compiled.rule_catalog.keys().cloned().collect();
+        names.sort();
+        Ok(names)
+    })
 }
 
 /// Returns an invocation hint when `program` is a bare registered rule name.
@@ -743,7 +779,7 @@ impl<'a> LocyEngine<'a> {
         program: &str,
         config: &LocyConfig,
     ) -> Result<CompiledProgram> {
-        uni_query::deep_stack::run(stack_for_locy(program), || {
+        deep_stack::run(stack_for_locy(program), || {
             self.compile_with_parameters(program, config)
                 .map(|(compiled, _)| compiled)
         })
@@ -795,9 +831,11 @@ impl<'a> LocyEngine<'a> {
     /// redeclaring the full rule set each time.
     pub fn register(&self, program: &str) -> Result<()> {
         let compiled = self.compile_only(program)?;
-        let module = uni_cypher::parse_locy(program)
-            .map_err(map_parse_error)
-            .map(|ast| declared_module(&ast))?;
+        let module = deep_stack::run(stack_for_locy(program), || {
+            uni_cypher::parse_locy(program)
+                .map_err(map_parse_error)
+                .map(|ast| declared_module(&ast))
+        })?;
         let mut registry = self.db.locy_rule_registry.write().unwrap();
         let names: Vec<String> = compiled.rule_catalog.keys().cloned().collect();
         registry.record_module(module.as_deref(), &names);
@@ -875,7 +913,8 @@ impl<'a> LocyEngine<'a> {
         config: &LocyConfig,
         profile_capture: Option<&Arc<std::sync::Mutex<Option<uni_query::LocyExecProfile>>>>,
     ) -> Result<LocyResult> {
-        run_program(program, &config.params, self.limits(config), async {
+        let stack = self.stack_for(program);
+        run_program(stack, &config.params, self.limits(config), async {
             let (mut compiled, parameters) = self.compile_with_parameters(program, config)?;
 
             // Merge registered rules into the compiled program.
@@ -889,6 +928,11 @@ impl<'a> LocyEngine<'a> {
                 .await
         })
         .await
+    }
+
+    /// The extra stack `program` needs with the registered rules merged.
+    fn stack_for(&self, program: &str) -> usize {
+        stack_for_locy(program).max(self.rules.read().unwrap().stack())
     }
 
     /// The limits a program starting now is held to.
@@ -956,7 +1000,7 @@ impl<'a> LocyEngine<'a> {
         profile_capture: Option<&Arc<std::sync::Mutex<Option<uni_query::LocyExecProfile>>>>,
     ) -> Result<LocyResult> {
         run_program(
-            program,
+            self.stack_for(program),
             &config.params,
             self.limits(config),
             self.evaluate_compiled_capturing_on_stack(compiled, program, config, profile_capture),
@@ -1005,7 +1049,7 @@ impl<'a> LocyEngine<'a> {
         };
         // A caller's node is the caller's claim about one: a map from here on.
         let config = &LocyConfig {
-            params: crate::api::session::detached_params(config.params.clone()),
+            params: crate::api::statement::detached_params(config.params.clone()),
             ..config.clone()
         };
         let done = tokio::select! {
@@ -1132,10 +1176,17 @@ impl<'a> LocyEngine<'a> {
             }
             None => Vec::new(),
         };
-        // The snapshot every read of this evaluation (and of the left-out
+        // The left-out rules whose facts the result still owes: derived on
+        // first read, unless `returned_rules` leaves them out.
+        let promised: Vec<String> = left_out
+            .iter()
+            .filter(|rule| config.returned_rules.includes(rule))
+            .cloned()
+            .collect();
+        // The snapshot every read of this evaluation (and of the promised
         // rules' later derivation) sees. A database without a writer cannot
         // change, and needs none.
-        let read_snapshot = if !lazy_capable || left_out.is_empty() || self.read_snapshot.is_some()
+        let read_snapshot = if !lazy_capable || promised.is_empty() || self.read_snapshot.is_some()
         {
             self.read_snapshot.clone()
         } else {
@@ -1198,7 +1249,7 @@ impl<'a> LocyEngine<'a> {
                     config.deterministic_best_by,
                     config.strict_probability_domain,
                     config.probability_epsilon,
-                    config.exact_probability,
+                    semiring_kind.is_exact(),
                     config.max_bdd_variables,
                     config.top_k_proofs,
                     semiring_kind,
@@ -1215,15 +1266,21 @@ impl<'a> LocyEngine<'a> {
         // fact can share a proof, which the plan shows: such a program runs
         // without a tracker, as a program with no fold does. Exact and top-k
         // inference correct the facts of a rule without a fold too, so there
-        // any PROB column needs its lineage.
-        let records_annotations = compiled.reads_derivations() || config.top_k_proofs > 0;
-        let default_inference = !config.exact_probability
-            && matches!(
-                semiring_kind,
-                uni_locy::SemiringKind::AddMultProb | uni_locy::SemiringKind::MaxMinProb
-            );
-        let mut needs_tracker = compiled.needs_provenance_tracker()
-            || (!default_inference && compiled.derives_probabilities());
+        // any PROB column needs its lineage. Default inference keeps the
+        // values of such facts, and analyses their lineage only to warn of
+        // the ones that independence gets wrong.
+        let default_inference = matches!(
+            semiring_kind,
+            uni_locy::SemiringKind::AddMultProb | uni_locy::SemiringKind::MaxMinProb
+        );
+        let probabilities = compiled.derives_probabilities();
+        let reads_lineage =
+            compiled.needs_provenance_tracker() || (!default_inference && probabilities);
+        let warns_only =
+            !reads_lineage && probabilities && semiring_kind == uni_locy::SemiringKind::AddMultProb;
+        let records_annotations =
+            compiled.reads_derivations() || (config.top_k_proofs > 0 && !warns_only);
+        let mut needs_tracker = reads_lineage || warns_only;
         let mut logical = build_plan(needs_tracker)?;
         if needs_tracker
             && !records_annotations
@@ -1456,12 +1513,14 @@ impl<'a> LocyEngine<'a> {
         // ASSUME / ABDUCE may reuse these facts for the strata their mutations
         // cannot affect. Not when a provenance tracker ran: it can change PROB
         // values (shared-proof BDD) in ways a hypothetical re-evaluation,
-        // which runs without one, does not reproduce.
+        // which runs without one, does not reproduce. One that only warns
+        // changes none.
         let hypothetical = compiled
             .commands
             .iter()
             .any(|c| matches!(c, CompiledCommand::Assume(_) | CompiledCommand::Abduce(_)));
-        let offer_baseline = tracker.is_none();
+        let changes_values = tracker.is_some() && !warns_only;
+        let offer_baseline = !changes_values;
         let orch_store = Arc::new(orch_store);
         // The raw facts, kept only when something can reuse them: a later
         // state after a write, or a hypothetical command.
@@ -1483,8 +1542,9 @@ impl<'a> LocyEngine<'a> {
         *native_ctx.locy_l0.lock().unwrap() = self.locy_l0.clone();
         *native_ctx.sequenced_tracker.lock().unwrap() = tracker.clone();
         // Every later evaluation of the program records provenance when its
-        // own run did, and shares what remains of its budget.
-        let mut native_ctx = native_ctx.with_budget(tracker.is_some(), start, limits.timeout);
+        // own run did, and shares what remains of its budget. A hypothetical
+        // state's warnings are not reported, so it needs no tracker for them.
+        let mut native_ctx = native_ctx.with_budget(changes_values, start, limits.timeout);
         native_ctx.records_annotations = records_annotations;
         native_ctx.id_reservoir = self.id_reservoir.clone();
         native_ctx.max_memory = self.max_memory;
@@ -1912,11 +1972,15 @@ impl<'a> LocyEngine<'a> {
         }
         let lazy = match (&original, &self.handle) {
             (Some(original), Some(handle))
-                if lazy_capable && incomplete.is_none() && !left_out.is_empty() =>
+                if lazy_capable && incomplete.is_none() && !promised.is_empty() =>
             {
                 let materializer = SnapshotMaterializer {
                     db: handle.clone(),
-                    program: uni_locy::magic::materialization_program(original, &left_out),
+                    program: DropOnStack::new(
+                        uni_locy::magic::materialization_program(original, &promised),
+                        deep_stack::needed(),
+                    ),
+                    stack: deep_stack::needed(),
                     config: LocyConfig {
                         goal_directed: uni_locy::GoalDirected::Off,
                         allow_partial: false,
@@ -1931,10 +1995,7 @@ impl<'a> LocyEngine<'a> {
                     plugins: self.plugins.clone(),
                     notices: std::sync::Mutex::default(),
                 };
-                Some(uni_locy::LazyDerived::new(
-                    left_out.clone(),
-                    Arc::new(materializer),
-                ))
+                Some(uni_locy::LazyDerived::new(promised, Arc::new(materializer)))
             }
             _ => None,
         };
@@ -1996,6 +2057,13 @@ impl<'a> LocyEngine<'a> {
                     .map(|r| r.positions.clone())
                     .unwrap_or_default(),
             );
+        let semiring_kind = config
+            .resolve()
+            .map_err(|e| UniError::Query {
+                message: format!("LocyConfigError: {e}"),
+                query: None,
+            })?
+            .kind;
         // Planned as the program's own run is, model invocations included:
         // a rule calling a classifier derives the same facts here.
         let logical = plan_builder
@@ -2007,16 +2075,10 @@ impl<'a> LocyEngine<'a> {
                 config.deterministic_best_by,
                 config.strict_probability_domain,
                 config.probability_epsilon,
-                config.exact_probability,
+                semiring_kind.is_exact(),
                 config.max_bdd_variables,
                 config.top_k_proofs,
-                config
-                    .resolve()
-                    .map_err(|e| UniError::Query {
-                        message: format!("LocyConfigError: {e}"),
-                        query: None,
-                    })?
-                    .kind,
+                semiring_kind,
                 std::sync::Arc::new(config.classifier_registry.clone()),
                 config.classifier_cache.clone().or_else(|| {
                     Some(std::sync::Arc::new(uni_locy::ModelInvocationCache::new(
@@ -2346,7 +2408,8 @@ struct NativeExecutionAdapter<'a> {
     sequenced_approximate: std::sync::Mutex<Option<HashMap<String, Vec<String>>>>,
     /// Warnings raised while deriving the facts again after a write.
     sequenced_warnings: std::sync::Mutex<Vec<RuntimeWarning>>,
-    /// Whether the program's own run recorded provenance (see
+    /// Whether the program's own run recorded provenance that its values or
+    /// its EXPLAIN depend on, not only its warnings (see
     /// [`CompiledProgram::needs_provenance_tracker`]): every re-evaluation
     /// then records it too, a hypothetical one included, since exact
     /// probabilities and EXPLAIN both depend on it, and reuses no stratum.
@@ -4111,7 +4174,9 @@ fn in_program_rules(
 /// again.
 struct SnapshotMaterializer {
     db: std::sync::Weak<crate::api::UniInner>,
-    program: CompiledProgram,
+    program: DropOnStack<CompiledProgram>,
+    /// The stack the evaluation had, which the derivation needs too.
+    stack: usize,
     config: LocyConfig,
     read_snapshot: Option<uni_store::runtime::SnapshotView>,
     /// The state the snapshot was taken of. An open snapshot keeps a restore
@@ -4156,17 +4221,20 @@ impl uni_locy::DerivedMaterializer for SnapshotMaterializer {
                 self.plugins.clone(),
             )
         };
-        let run = async {
-            tokio::select! {
-                biased;
-                () = engine.cancel.cancelled() => Err(UniError::Cancelled),
-                res = engine.evaluate_compiled_capturing_inner(
-                    self.program.clone(),
-                    &self.config,
-                    None,
-                ) => res,
-            }
-        };
+        let run = OnStack::new(
+            async {
+                tokio::select! {
+                    biased;
+                    () = engine.cancel.cancelled() => Err(UniError::Cancelled),
+                    res = engine.evaluate_compiled_capturing_inner(
+                        self.program.clone(),
+                        &self.config,
+                        None,
+                    ) => res,
+                }
+            },
+            self.stack,
+        );
         self.state_seen.check()?;
         let result = whole(&self.state_seen, self.plugins.scope(run).await)?;
         let mut inner = result.into_inner();
@@ -4323,11 +4391,36 @@ fn map_parse_error(e: uni_cypher::ParseError) -> UniError {
     }
 }
 
+/// What the message of a program that does not compile starts with.
+const COMPILE_ERROR: &str = "LocyCompileError: ";
+
 pub(crate) fn map_compile_error(e: LocyCompileError) -> UniError {
     UniError::Query {
-        message: format!("LocyCompileError: {e}"),
+        message: format!("{COMPILE_ERROR}{e}"),
         query: None,
     }
+}
+
+/// Whether `error` says that a Locy program does not compile.
+///
+/// Such a program is refused with [`UniError::Query`] before it runs anything.
+///
+/// # Examples
+///
+/// ```
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), uni_db::UniError> {
+/// use uni_db::locy::is_compile_error;
+///
+/// let session = uni_db::Uni::in_memory().build().await?.session();
+/// assert!(is_compile_error(&session.compile_locy("QUERY nope").unwrap_err()));
+/// assert!(!is_compile_error(&session.query("RETURN 1 / 0").await.unwrap_err()));
+/// # Ok(())
+/// # }
+/// ```
+#[must_use]
+pub fn is_compile_error(error: &UniError) -> bool {
+    matches!(error, UniError::Query { message, .. } if message.starts_with(COMPILE_ERROR))
 }
 
 /// The budgets a Locy evaluation's executor runs under.

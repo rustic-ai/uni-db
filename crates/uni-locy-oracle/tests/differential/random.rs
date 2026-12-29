@@ -625,6 +625,9 @@ fn floor_failures(cases: &[Case]) -> Vec<String> {
         "mfb",
         "mpa",
         "mpb",
+        // BEST BY beside a column spelled like its criterion.
+        "nea",
+        "pic",
         // Facts keyed by integers and floats.
         "mxw",
         "mxb",

@@ -9,7 +9,7 @@
 use crate::query::df_graph::GraphExecutionContext;
 use crate::query::df_graph::common::{
     arrow_err, collect_all_partitions, compute_plan_properties, execute_locy_clause_body,
-    operator_reservation,
+    execute_subplan_with_properties, operator_reservation,
 };
 use crate::query::df_graph::locy_best_by::{BestByExec, SortCriterion};
 use crate::query::df_graph::locy_errors::LocyRuntimeError;
@@ -24,6 +24,7 @@ use crate::query::df_graph::locy_profile::{
 };
 use crate::query::df_graph::locy_program::interruption;
 use crate::query::executor::core::OperatorStats;
+use crate::query::locy_names::{OuterNames, reads_plain_columns, replace_outer_names};
 use crate::query::planner::LogicalPlan;
 use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema as ArrowSchema, SchemaRef};
@@ -43,7 +44,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use uni_common::Value;
 use uni_common::core::schema::Schema as UniSchema;
-use uni_cypher::ast::Expr;
+use uni_cypher::ast::{BinaryOp, Expr};
+use uni_cypher::visit::{Visitor, reads_of, walk_expr};
 use uni_locy::{
     ClassifierRegistry, ModelInvocation, RuntimeWarning, RuntimeWarningCode, SemiringKind,
 };
@@ -385,8 +387,8 @@ fn extract_f64(col: &dyn arrow_array::Array, row_idx: usize) -> Option<f64> {
 
 /// `facts`, a non-recursive rule's rows, with each row kept once.
 ///
-/// A derived fact is a row, not a derivation (whole-row deduplication, Locy
-/// reference §6.2). The fixpoint gets this from its delta computation; a
+/// A derived fact is a row, not a derivation (whole-row deduplication,
+/// "Which Rows Are One Fact" in `website/docs/locy/rule-semantics.md`). The fixpoint gets this from its delta computation; a
 /// non-recursive rule, evaluated in one pass, has none, so three parallel edges
 /// derived `(a, b)` three times. Rows compare exactly: only a fixpoint rounds
 /// (see [`super::locy_keys`]).
@@ -531,10 +533,12 @@ struct FoldViewState {
     /// self-reference reads. Empty for a rule that carries no `REQUIRE`, in
     /// which case the stage is skipped entirely.
     require: Vec<Expr>,
-    /// The query's bound parameters, so a `REQUIRE` that references `$name`
-    /// resolves on the per-iteration snapshot exactly as it does on the final
-    /// answer (#273).
-    params: uni_common::Params,
+    /// The rule's KEY columns that hold nodes, which `require` may read.
+    node_keys: Vec<String>,
+    /// What `require` is evaluated with, the query's parameters included, so
+    /// that it answers on the per-iteration snapshot exactly as it does on
+    /// the final answer (#273).
+    post_fold: PostFoldCtx,
     /// KEY-grouped snapshot of `facts`, in the rule's contribution schema.
     folded: Vec<RecordBatch>,
     /// Whole-row set from the previous merge, for change detection.
@@ -618,20 +622,22 @@ impl FixpointState {
     }
 
     /// Turn on the per-iteration folded view for this rule.
-    pub fn enable_fold_view(
+    fn enable_fold_view(
         &mut self,
         bindings: Vec<FoldBinding>,
         has_priority: bool,
         probability_epsilon: f64,
         require: Vec<Expr>,
-        params: uni_common::Params,
+        node_keys: Vec<String>,
+        post_fold: PostFoldCtx,
     ) {
         self.fold_view = Some(FoldViewState {
             bindings,
             has_priority,
             probability_epsilon,
             require,
-            params,
+            node_keys,
+            post_fold,
             folded: Vec::new(),
             prev_rows: HashSet::new(),
             folded_delta: Vec::new(),
@@ -1081,15 +1087,22 @@ impl FixpointState {
         // (`check_require_direction`); a predicate that could turn back off
         // would let a fact be withdrawn, which the change test below reads as
         // progress rather than oscillation.
-        let (require, params) = self
-            .fold_view
-            .as_ref()
-            .map(|fv| (fv.require.clone(), fv.params.clone()))
-            .unwrap_or_default();
-        let folded = if require.is_empty() {
-            vec![folded]
-        } else {
-            apply_having_filter(vec![folded], &require, &self.schema, task_ctx, &params)?
+        let folded = match self.fold_view.as_ref() {
+            Some(fv) if !fv.require.is_empty() => {
+                filter_groups(
+                    vec![folded],
+                    &fv.require,
+                    &self.schema,
+                    GroupedRule {
+                        name: &self.rule_name,
+                        node_keys: &fv.node_keys,
+                    },
+                    task_ctx,
+                    &fv.post_fold,
+                )
+                .await?
+            }
+            _ => vec![folded],
         };
         self.install_folded(folded)
     }
@@ -1871,6 +1884,9 @@ pub struct FixpointRulePlan {
     /// lists every yield column in schema order and the post-fixpoint chain
     /// applies it after BEST BY to build the final output. Empty otherwise.
     pub yield_projection: Vec<(String, Expr)>,
+    /// The KEY columns that hold nodes, by their VIDs, if an expression after
+    /// the FOLD may read them: it reads their properties, not the VID.
+    pub node_keys: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1911,6 +1927,13 @@ async fn run_fixpoint_loop(
 ) -> DFResult<Vec<RecordBatch>> {
     let start = Instant::now();
     let task_ctx = session_ctx.read().task_ctx();
+    let post_fold = PostFoldCtx {
+        params: params.clone(),
+        graph_ctx: Arc::clone(&graph_ctx),
+        session_ctx: Arc::clone(&session_ctx),
+        storage: Arc::clone(&storage),
+        schema_info: Arc::clone(&schema_info),
+    };
 
     // IMPORTANT: per rollout D-9 the FuzzyNotProbabilistic warning emitted
     // below is unsuppressible — do not gate on any suppression mechanism.
@@ -1984,7 +2007,8 @@ async fn run_fixpoint_loop(
                     rule.has_priority,
                     probability_epsilon,
                     rule.require.clone(),
-                    params.clone(),
+                    rule.node_keys.clone(),
+                    post_fold.clone(),
                 );
                 if profile_collector.is_some() {
                     state.collect_fold_ops();
@@ -2010,7 +2034,7 @@ async fn run_fixpoint_loop(
             let rule = &rules[rule_idx];
 
             // Update derived scan handles for this rule's clauses
-            update_derived_scan_handles(&registry, &states, rule_idx, &rules);
+            update_derived_scan_handles(&registry, &states, rule_idx, &rules)?;
 
             // Evaluate clause bodies, tracking per-clause candidates for provenance.
             let mut all_candidates = Vec::new();
@@ -2111,7 +2135,7 @@ async fn run_fixpoint_loop(
                         }
                     }
                     // Back to the resting views negation and provenance read.
-                    update_derived_scan_handles(&registry, &states, rule_idx, &rules);
+                    update_derived_scan_handles(&registry, &states, rule_idx, &rules)?;
                 }
 
                 // A PROB rule without a fold: its derivation rows, read
@@ -2129,21 +2153,24 @@ async fn run_fixpoint_loop(
             // For BEST BY rules, use a specialized merge that keeps only the
             // best row per KEY group, enabling convergence on cyclic graphs.
             let merge_started = Instant::now();
-            let merge_op = if rule.has_best_by && !rule.best_by_criteria.is_empty() {
-                "LocyBestByMerge"
-            } else if states[rule_idx].has_fold_view() {
+            //
+            // Not for a rule whose folded view a reference reads: the view
+            // folds the rows of every derivation, and has one per KEY itself.
+            let merge_op = if states[rule_idx].has_fold_view() {
                 "LocyFoldMerge"
+            } else if rule.has_best_by && !rule.best_by_criteria.is_empty() {
+                "LocyBestByMerge"
             } else {
                 "LocyFactDedup"
             };
-            let changed = if rule.has_best_by && !rule.best_by_criteria.is_empty() {
-                states[rule_idx].merge_best_by(all_candidates, &rule.best_by_criteria)?
-            } else if states[rule_idx].has_fold_view() {
+            let changed = if states[rule_idx].has_fold_view() {
                 // Issue #162: replace contributions per derivation key and
                 // refresh the folded snapshot the self-refs read.
                 states[rule_idx]
                     .merge_fold_contributions(all_candidates, &task_ctx)
                     .await?
+            } else if rule.has_best_by && !rule.best_by_criteria.is_empty() {
+                states[rule_idx].merge_best_by(all_candidates, &rule.best_by_criteria)?
             } else {
                 states[rule_idx].merge_delta(all_candidates)?
             };
@@ -2278,7 +2305,7 @@ async fn run_fixpoint_loop(
             semiring_kind,
             // See the call below.
             None,
-            &params,
+            &post_fold,
         )
         .await?;
         let processed = match derivation_tracker {
@@ -2315,7 +2342,7 @@ async fn run_fixpoint_loop(
                         task_ctx: &task_ctx,
                         strict_probability_domain,
                         probability_epsilon,
-                        params: &params,
+                        post_fold: &post_fold,
                     },
                 )
                 .await?
@@ -2348,7 +2375,7 @@ struct FoldRuleCtx<'a> {
     task_ctx: &'a Arc<TaskContext>,
     strict_probability_domain: bool,
     probability_epsilon: f64,
-    params: &'a uni_common::Params,
+    post_fold: &'a PostFoldCtx,
 }
 
 /// A converged rule's published facts: its pre-fold rows corrected by
@@ -2399,7 +2426,7 @@ async fn fold_rule_output(
         // non-recursive path in `locy_program.rs` is where these operators
         // become observable (#177).
         None,
-        ctx.params,
+        ctx.post_fold,
     )
     .await
 }
@@ -2525,7 +2552,7 @@ async fn record_provenance(
     let features = transient_features(rule, clause_candidates)?;
 
     for delta_batch in state.all_delta() {
-        let (hash_indices, key_indices) = yield_positions_in(rule, &delta_batch.schema())?;
+        let (hash_indices, key_indices) = row_positions_in(rule, &delta_batch.schema())?;
         let key_columns = KeyColumns::new(delta_batch, &key_indices);
         let resolver = super::locy_lineage::RefResolver::new(
             rule,
@@ -2536,8 +2563,13 @@ async fn record_provenance(
             derivation_hash_indices(rule, &hash_indices, &delta_batch.schema());
         let derivations = KeyColumns::new(delta_batch, &derivation_indices);
         let candidates = KeyColumns::new(delta_batch, &hash_indices);
+        let whole_fact = whole_fact_columns(rule, delta_batch, &hash_indices);
         for row_idx in 0..delta_batch.num_rows() {
             let row_hash = named_fact(&rule.name, &derivations, row_idx)?;
+            if let Some(columns) = &whole_fact {
+                let fact = super::locy_row_hash::row_hash(columns, row_idx)?;
+                tracker.name_whole_fact(row_hash.clone(), fact.to_vec());
+            }
             let fact_row = batch_row_to_value_map(delta_batch, row_idx)?;
             let candidate_key = candidates.key(row_idx)?;
             let clause_index = find_clause_for_row(rule, &attribution, &candidate_key)?;
@@ -2920,7 +2952,7 @@ fn derivation_weight_column(rule: &FixpointRulePlan) -> Option<&str> {
         .iter()
         .find(|fb| fb.aggregate.is_probability_aggregate())
     {
-        Some(fold) => pre_fold_column_name(rule, fold.input_col_index),
+        Some(fold) => fold_input_column(rule, fold),
         None => rule.prob_column_name.as_deref(),
     }
 }
@@ -2965,7 +2997,7 @@ fn transient_support(
         if resolver.is_empty() {
             continue;
         }
-        let (indices, _) = yield_positions_in(rule, &batch.schema())?;
+        let (indices, _) = row_positions_in(rule, &batch.schema())?;
         let keys = KeyColumns::new(batch, &indices);
         for row in 0..batch.num_rows() {
             let key = keys.key(row)?;
@@ -3026,7 +3058,7 @@ fn transient_features(
         if columns.is_empty() {
             continue;
         }
-        let (indices, _) = yield_positions_in(rule, &schema)?;
+        let (indices, _) = row_positions_in(rule, &schema)?;
         let keys = KeyColumns::new(batch, &indices);
         for row in 0..batch.num_rows() {
             let key = keys.key(row)?;
@@ -3119,6 +3151,29 @@ pub(crate) fn named_fact(rule_name: &str, columns: &KeyColumns, row: usize) -> D
     Ok(key)
 }
 
+/// The columns of `batch`, rows of `rule`, that name a whole fact of it for
+/// EXPLAIN, as the reference to it hashed them (see `SupportRef`); `None` for a
+/// rule with a FOLD, where the KEY does. `yields` are its yield columns.
+fn whole_fact_columns(
+    rule: &FixpointRulePlan,
+    batch: &RecordBatch,
+    yields: &[usize],
+) -> Option<KeyColumns> {
+    if rule.has_fold {
+        return None;
+    }
+    let schema = batch.schema();
+    let columns: Vec<usize> = yields
+        .iter()
+        .copied()
+        .filter(|&i| {
+            let name = schema.field(i).name();
+            Some(name.as_str()) != rule.prob_column_name.as_deref() && !is_hidden_column(name)
+        })
+        .collect();
+    Some(KeyColumns::new(batch, &columns))
+}
+
 /// The columns a derivation's provenance is recorded under.
 ///
 /// A rule with derivation discriminators (a recursive `FOLD` / `ALONG` rule,
@@ -3126,47 +3181,71 @@ pub(crate) fn named_fact(rule_name: &str, columns: &KeyColumns, row: usize) -> D
 /// derivation columns (`__deriv_*`, which the plan's yield schema may already
 /// list), but neither a fold input nor a referenced probability. A fold input is a derivation's value, which changes
 /// as the fixpoint refines the facts it references, not its identity. Any
-/// other rule is recorded per yield row, its identity.
+/// other rule is recorded per yield row, its identity; a non-recursive one with
+/// a FOLD per body row ([`record_provenance_nonrecursive`]).
 ///
 /// Keyed by the yield columns alone, two derivations of one fact through
 /// different referenced facts that happened to carry the same value were one
 /// provenance entry, and EXPLAIN silently showed one of them.
+///
+/// `row_indices` are the row's columns, the hidden ones included
+/// ([`row_positions_in`]).
 fn derivation_hash_indices(
     rule: &FixpointRulePlan,
-    yield_indices: &[usize],
+    row_indices: &[usize],
     schema: &SchemaRef,
 ) -> Vec<usize> {
     use crate::query::planner_locy_types::{
-        DERIV_ISPROB_COL_PREFIX, FOLD_DISCRIMINATOR_COL_PREFIX,
+        DERIV_ISPROB_COL_PREFIX, DERIV_RANK_COL_PREFIX, FOLD_DISCRIMINATOR_COL_PREFIX,
     };
     let discriminated = schema
         .index_of(&format!("{FOLD_DISCRIMINATOR_COL_PREFIX}clause"))
         .is_ok();
+    // What ranks a row is not part of what it derives.
+    let ranks = |i: &usize| schema.field(*i).name().starts_with(DERIV_RANK_COL_PREFIX);
     if !discriminated {
-        return yield_indices.to_vec();
+        return row_indices.iter().copied().filter(|i| !ranks(i)).collect();
     }
     let fold_inputs: HashSet<usize> = rule
         .fold_bindings
         .iter()
-        .filter_map(|fb| yield_indices.get(fb.input_col_index).copied())
+        .filter_map(|fb| schema.index_of(fold_input_column(rule, fb)?).ok())
         .collect();
     let extra = schema
         .fields()
         .iter()
         .enumerate()
         .filter(|(i, f)| {
-            f.name().starts_with(FOLD_DISCRIMINATOR_COL_PREFIX) && !yield_indices.contains(i)
+            f.name().starts_with(FOLD_DISCRIMINATOR_COL_PREFIX) && !row_indices.contains(i)
         })
         .map(|(i, _)| i);
-    yield_indices
+    row_indices
         .iter()
         .copied()
         .chain(extra)
         .filter(|i| {
             !fold_inputs.contains(i)
+                && !ranks(i)
                 && !schema.field(*i).name().starts_with(DERIV_ISPROB_COL_PREFIX)
         })
         .collect()
+}
+
+/// The FOLD whose output yield column `name` of `rule` shows as it is.
+fn fold_shown_as<'r>(rule: &'r FixpointRulePlan, name: &str) -> Option<&'r FoldBinding> {
+    // A YIELD may show one output under several names, of which the binding
+    // has one; the projection after the fold tells the others.
+    let output = rule
+        .yield_projection
+        .iter()
+        .find_map(|(column, expr)| match expr {
+            Expr::Variable(output) if column == name => Some(output.as_str()),
+            _ => None,
+        })
+        .unwrap_or(name);
+    rule.fold_bindings
+        .iter()
+        .find(|fb| fb.output_name == output)
 }
 
 /// The name yield column `pos` of `rule` carries in a pre-fold fact batch.
@@ -3175,16 +3254,33 @@ fn derivation_hash_indices(
 /// a YIELD may rename it (`FOLD risk = MNOR(e.p) YIELD risk AS risk_out`), so
 /// the pre-fold name is the binding's input column name, not the yield name.
 pub(crate) fn pre_fold_column_name(rule: &FixpointRulePlan, pos: usize) -> Option<&str> {
-    rule.fold_bindings
-        .iter()
-        .find(|fb| fb.input_col_index == pos)
-        .and_then(|fb| fb.input_col_name.as_deref())
-        .or_else(|| {
-            rule.yield_schema
-                .fields()
-                .get(pos)
-                .map(|f| f.name().as_str())
-        })
+    let name = rule.yield_schema.fields().get(pos)?.name().as_str();
+    Some(
+        fold_shown_as(rule, name)
+            .and_then(|fb| fb.input_col_name.as_deref())
+            .unwrap_or(name),
+    )
+}
+
+/// The pre-fold column that `fold`, one of `rule`'s, aggregates.
+///
+/// Its output need not be yielded, so it is not looked for among the YIELD
+/// columns when the binding names it.
+pub(crate) fn fold_input_column<'r>(
+    rule: &'r FixpointRulePlan,
+    fold: &'r FoldBinding,
+) -> Option<&'r str> {
+    fold.input_col_name
+        .as_deref()
+        .or_else(|| pre_fold_column_name(rule, fold.input_col_index))
+}
+
+/// Whether the column `name` of a rule's rows is the engine's own, which says
+/// how a row was derived or ranked: no YIELD column, and gone once the rule's
+/// facts are published.
+pub(crate) fn is_hidden_column(name: &str) -> bool {
+    name.starts_with(crate::query::planner_locy_types::FOLD_DISCRIMINATOR_COL_PREFIX)
+        || name == "__priority"
 }
 
 /// Where `rule`'s yield columns sit in the fact batch `schema`, resolved by
@@ -3198,6 +3294,9 @@ pub(crate) fn pre_fold_column_name(rule: &FixpointRulePlan, pos: usize) -> Optio
 /// looked up under its pre-fold name ([`pre_fold_column_name`]), then its
 /// yield name.
 ///
+/// The hidden columns that a rule's rows carry until they are published are no
+/// yield columns ([`is_hidden_column`]); see [`row_positions_in`].
+///
 /// # Errors
 ///
 /// Fails when a yield column is missing from `schema`. Hashing or grouping on
@@ -3206,14 +3305,48 @@ pub(crate) fn yield_positions_in(
     rule: &FixpointRulePlan,
     schema: &SchemaRef,
 ) -> DFResult<(Vec<usize>, Vec<usize>)> {
-    let yield_fields = rule.yield_schema.fields();
+    // The hidden ones follow the YIELD columns.
+    let visible = rule
+        .yield_schema
+        .fields()
+        .iter()
+        .take_while(|f| !is_hidden_column(f.name()))
+        .count();
+    positions_in(rule, schema, visible)
+}
+
+/// As [`yield_positions_in`], with the hidden columns after the yield columns.
+///
+/// For the rows a clause derives and the fixpoint keeps, two of which may
+/// differ in nothing else. Published facts do not have these columns.
+///
+/// # Errors
+///
+/// Fails when a column is missing from `schema`.
+fn row_positions_in(
+    rule: &FixpointRulePlan,
+    schema: &SchemaRef,
+) -> DFResult<(Vec<usize>, Vec<usize>)> {
+    positions_in(rule, schema, rule.yield_schema.fields().len())
+}
+
+/// Where the first `columns` columns of `rule`'s rows sit in `schema`.
+fn positions_in(
+    rule: &FixpointRulePlan,
+    schema: &SchemaRef,
+    columns: usize,
+) -> DFResult<(Vec<usize>, Vec<usize>)> {
+    let yield_fields = &rule.yield_schema.fields()[..columns];
     // A row count (`COUNT()`, `COUNT(*)`, `MCOUNT()`) reads no input column, so
     // a pre-fold batch carries nothing for it; it is left out of the
     // positions, as a fold output is not part of a pre-fold fact.
-    let counts_rows = |name: &str| {
-        rule.fold_bindings
+    let counts_rows =
+        |name: &str| fold_shown_as(rule, name).is_some_and(|fb| fb.input_col_name.is_none());
+    // Nor for a column computed from the fold outputs (`t + 1 AS k`).
+    let computed_later = |name: &str| {
+        rule.yield_projection
             .iter()
-            .any(|fb| fb.input_col_name.is_none() && fb.output_name == name)
+            .any(|(column, expr)| column == name && !matches!(expr, Expr::Variable(_)))
     };
     let positions = yield_fields
         .iter()
@@ -3222,7 +3355,7 @@ pub(crate) fn yield_positions_in(
             let found = pre_fold_column_name(rule, pos)
                 .and_then(|name| schema.index_of(name).ok())
                 .or_else(|| schema.index_of(field.name()).ok());
-            if found.is_none() && counts_rows(field.name()) {
+            if found.is_none() && (counts_rows(field.name()) || computed_later(field.name())) {
                 return Ok(None);
             }
             found.map(Some).ok_or_else(|| {
@@ -3275,11 +3408,15 @@ pub(crate) async fn record_provenance_nonrecursive(
     let weight_column = derivation_weight_column(rule);
     let mut topk_acc = TopKProofAccumulator::new();
     let shown = shown_spellings(rule, tagged_clause_facts)?;
+    // The FOLD adds up every row, equal ones too, so each is a derivation of
+    // its own. Its values need not tell it from another: two edges of one
+    // weight do not, nor do the rows that `COUNT(*)` counts.
+    let mut folded_rows = 0_u64;
 
     // Record provenance for each clause's facts.
     for (clause_index, batches) in tagged_clause_facts {
         for batch in batches {
-            let (hash_indices, key_indices) = yield_positions_in(rule, &batch.schema())?;
+            let (hash_indices, key_indices) = row_positions_in(rule, &batch.schema())?;
             let key_columns = KeyColumns::new(batch, &key_indices);
             let resolver = super::locy_lineage::RefResolver::new(
                 rule,
@@ -3288,8 +3425,13 @@ pub(crate) async fn record_provenance_nonrecursive(
             )?;
             let derivation_indices = derivation_hash_indices(rule, &hash_indices, &batch.schema());
             let derivations = KeyColumns::new(batch, &derivation_indices);
+            let whole_fact = whole_fact_columns(rule, batch, &hash_indices);
             for row_idx in 0..batch.num_rows() {
-                let row_hash = named_fact(&rule.name, &derivations, row_idx)?;
+                let mut row_hash = named_fact(&rule.name, &derivations, row_idx)?;
+                if let Some(columns) = &whole_fact {
+                    let fact = super::locy_row_hash::row_hash(columns, row_idx)?;
+                    tracker.name_whole_fact(row_hash.clone(), fact.to_vec());
+                }
                 // The body row: the model call is looked up by its features,
                 // which the fact the annotation describes does not carry.
                 let invocation_row = batch_row_to_value_map(batch, row_idx)?;
@@ -3300,6 +3442,10 @@ pub(crate) async fn record_provenance_nonrecursive(
                     .collect();
                 if let Some(spelling) = shown.get(&row_hash) {
                     fact_row.extend(spelling.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
+                if rule.has_fold {
+                    row_hash.extend_from_slice(&folded_rows.to_be_bytes());
+                    folded_rows += 1;
                 }
 
                 let (support, fact_key) = row_provenance(&resolver, &key_columns, row_idx)?;
@@ -3372,7 +3518,8 @@ fn shown_spellings(
     let mut batches = Vec::new();
     for batch in tagged_clause_facts.iter().flat_map(|(_, batches)| batches) {
         let (yields, _) = yield_positions_in(rule, &batch.schema())?;
-        let derivations = derivation_hash_indices(rule, &yields, &batch.schema());
+        let (row, _) = row_positions_in(rule, &batch.schema())?;
+        let derivations = derivation_hash_indices(rule, &row, &batch.schema());
         let values = KeyColumns::new(batch, &yields);
         batches.push((batch, yields, KeyColumns::new(batch, &derivations), values));
     }
@@ -3430,7 +3577,7 @@ fn clause_attribution(
     let mut attribution: HashMap<Vec<u8>, usize> = HashMap::new();
     for (clause_idx, batches) in clause_candidates.iter().enumerate() {
         for batch in batches.iter().filter(|b| b.num_rows() > 0) {
-            let (indices, _) = yield_positions_in(rule, &batch.schema())?;
+            let (indices, _) = row_positions_in(rule, &batch.schema())?;
             let keys = KeyColumns::new(batch, &indices);
             for row in 0..batch.num_rows() {
                 attribution.entry(keys.key(row)?).or_insert(clause_idx);
@@ -5007,12 +5154,17 @@ fn extract_feature_value(
 /// what negation, provenance and the post-fixpoint chain read through the
 /// registry. While a clause runs, [`feed_stratum_scans`] overrides the scans
 /// that clause reads with their semi-naive feed and restores them after.
+///
+/// # Errors
+///
+/// When a scan declares a column that its rule's rows do not have
+/// ([`in_declared_order`]).
 fn update_derived_scan_handles(
     registry: &DerivedScanRegistry,
     states: &[FixpointState],
     current_rule_idx: usize,
     rules: &[FixpointRulePlan],
-) {
+) -> DFResult<()> {
     let current_rule_name = &rules[current_rule_idx].name;
 
     for entry in &registry.entries {
@@ -5067,6 +5219,12 @@ fn update_derived_scan_handles(
             // refs in one clause — Δ×Δ would miss Δ×F_old): inject full facts
             states[source_idx].all_facts().to_vec()
         };
+        // A later stratum's scan is written again once the facts are final.
+        let data = if entry.is_self_ref {
+            in_declared_order(data, &rules[source_idx], &entry.schema)?
+        } else {
+            data
+        };
 
         // If empty, write an empty batch so the scan returns zero rows
         let data = if data.is_empty() || data.iter().all(|b| b.num_rows() == 0) {
@@ -5078,6 +5236,58 @@ fn update_derived_scan_handles(
         let mut guard = entry.data.write();
         *guard = data;
     }
+    Ok(())
+}
+
+/// `rows`, which `rule` has derived so far, with the columns of `declared`, the
+/// schema of a scan of them, in its order.
+///
+/// A scan reads its columns by position. The rows of a rule with a FOLD carry
+/// its inputs in FOLD order, under the FOLD variables, where the scan declares
+/// them in YIELD order; read as they came, `YIELD KEY b, t, u` after `FOLD u =
+/// .., t = ..` gave each reference `u` for `t`.
+///
+/// # Errors
+///
+/// A column that only exists once the recursion has ended: one computed from a
+/// FOLD's output.
+fn in_declared_order(
+    rows: Vec<RecordBatch>,
+    rule: &FixpointRulePlan,
+    declared: &SchemaRef,
+) -> DFResult<Vec<RecordBatch>> {
+    let Some(schema) = rows
+        .iter()
+        .find(|b| b.num_rows() > 0)
+        .map(RecordBatch::schema)
+    else {
+        return Ok(rows);
+    };
+    let columns = declared
+        .fields()
+        .iter()
+        .map(|field| {
+            let name = field.name();
+            let carried = fold_shown_as(rule, name)
+                .and_then(|fold| fold.input_col_name.as_deref())
+                .unwrap_or(name);
+            schema.index_of(carried).map_err(|_| {
+                datafusion::error::DataFusionError::Plan(format!(
+                    "rule '{}': its column '{name}' is computed after its FOLD and has no value \
+                     yet where the rule is read in its own recursion. Compute it in a rule of \
+                     its own, which reads this one",
+                    rule.name
+                ))
+            })
+        })
+        .collect::<DFResult<Vec<usize>>>()?;
+    if columns.iter().copied().eq(0..schema.fields().len()) {
+        return Ok(rows);
+    }
+    rows.iter()
+        .filter(|b| b.num_rows() > 0)
+        .map(|b| b.project(&columns).map_err(arrow_err))
+        .collect()
 }
 
 /// What a semi-naive pass feeds one stratum scan.
@@ -5135,6 +5345,7 @@ fn feed_stratum_scans(
             )));
         };
         let data = stratum_scan_view(&states[source], entry.view, feed)?;
+        let data = in_declared_order(data, &rules[source], &entry.schema)?;
         let rows: usize = data.iter().map(RecordBatch::num_rows).sum();
         if skip_empty_delta && feed == ScanFeed::Delta && rows == 0 {
             return Ok(false);
@@ -5329,6 +5540,8 @@ fn translation_context_for_params(
 /// Converts each Cypher HAVING expression to a DataFusion physical expression
 /// via `cypher_expr_to_df` → type coercion → `create_physical_expr`, evaluates
 /// against the FOLD output, and keeps only rows where all conditions hold.
+///
+/// Only for conditions that read plain columns; [`filter_groups`] takes any.
 fn apply_having_filter(
     batches: Vec<RecordBatch>,
     having_exprs: &[Expr],
@@ -5449,14 +5662,18 @@ fn apply_having_filter(
 
 /// Apply the post-fold YIELD projection to aggregated batches.
 ///
-/// Evaluates each `(name, expr, target_type)` spec against the post-fold batch
-/// (KEY columns + FOLD outputs) and assembles the final output batch in yield
-/// order, coerced to the declared column types. Used for YIELD columns that are
+/// Evaluates each `(name, expr)` spec against the post-fold batch (KEY columns +
+/// FOLD outputs) and assembles the output batch in their order. A column that
+/// `declared` holds as a Cypher value is encoded, whatever it computes: the
+/// facts are read by that type. Used for YIELD columns that are
 /// computed expressions over FOLD outputs (e.g. `total * 2.0 AS score`), which
 /// cannot be produced in the pre-fold body. Modeled on [`apply_having_filter`].
+///
+/// Only for expressions that read plain columns; [`project_groups`] takes any.
 fn apply_post_fold_projection(
     batches: Vec<RecordBatch>,
     specs: &[(String, Expr)],
+    declared: &SchemaRef,
     schema: &SchemaRef,
     task_ctx: &Arc<TaskContext>,
     params: &uni_common::Params,
@@ -5523,7 +5740,15 @@ fn apply_post_fold_projection(
                 }
                 _ => df_expr,
             };
-            create_physical_expr(&coerced, &df_schema, &props)
+            let computed = create_physical_expr(&coerced, &df_schema, &props)?;
+            let encodes = declared_type(declared, name)
+                == Some(&arrow_schema::DataType::LargeBinary)
+                && computed.data_type(schema)? != arrow_schema::DataType::LargeBinary;
+            Ok(if encodes {
+                crate::query::df_graph::expr_compiler::to_cypher_value_expr(computed)
+            } else {
+                computed
+            })
         })
         .collect::<DFResult<Vec<_>>>()?;
 
@@ -5563,6 +5788,380 @@ fn apply_post_fold_projection(
     Ok(result)
 }
 
+/// The type `declared` gives the column `name`, if it has one.
+fn declared_type<'s>(declared: &'s SchemaRef, name: &str) -> Option<&'s arrow_schema::DataType> {
+    declared.field_with_name(name).ok().map(Field::data_type)
+}
+
+/// What an expression after the FOLD is evaluated with.
+///
+/// One that reads a property of a KEY node, or has a scope of its own (a
+/// comprehension, a subquery), is planned and run as a clause's is.
+#[derive(Clone)]
+pub(crate) struct PostFoldCtx {
+    /// The query's parameters.
+    pub params: uni_common::Params,
+    /// The graph the rule's clauses read.
+    pub graph_ctx: Arc<GraphExecutionContext>,
+    /// The session they are planned in.
+    pub session_ctx: Arc<RwLock<datafusion::prelude::SessionContext>>,
+    /// The storage they read.
+    pub storage: Arc<StorageManager>,
+    /// The catalog they are planned against.
+    pub schema_info: Arc<UniSchema>,
+}
+
+/// The rule whose groups an expression after the FOLD reads.
+#[derive(Clone, Copy)]
+struct GroupedRule<'a> {
+    /// The rule's name.
+    name: &'a str,
+    /// Its KEY columns that hold nodes, by their VIDs.
+    node_keys: &'a [String],
+}
+
+impl<'a> GroupedRule<'a> {
+    fn of(rule: &'a FixpointRulePlan) -> Self {
+        Self {
+            name: &rule.name,
+            node_keys: &rule.node_keys,
+        }
+    }
+
+    /// Whether the column `name` holds nodes.
+    fn is_node(&self, name: &str) -> bool {
+        self.node_keys.iter().any(|key| key == name)
+    }
+}
+
+/// The groups of `batches` for which all of `conditions` hold.
+///
+/// `conditions` are those of a `REQUIRE` or of a `WHERE` after the FOLD.
+///
+/// # Errors
+///
+/// A condition that does not evaluate, or is no boolean.
+async fn filter_groups(
+    batches: Vec<RecordBatch>,
+    conditions: &[Expr],
+    schema: &SchemaRef,
+    rule: GroupedRule<'_>,
+    task_ctx: &Arc<TaskContext>,
+    ctx: &PostFoldCtx,
+) -> DFResult<Vec<RecordBatch>> {
+    let (plain, scoped): (Vec<Expr>, Vec<Expr>) = conditions
+        .iter()
+        .cloned()
+        .partition(|condition| reads_plain_columns(condition, &|name| rule.is_node(name)));
+    let batches = if plain.is_empty() {
+        batches
+    } else {
+        apply_having_filter(batches, &plain, schema, task_ctx, &ctx.params)?
+    };
+    if scoped.is_empty() {
+        return Ok(batches);
+    }
+    let groups = arrow::compute::concat_batches(schema, &batches).map_err(arrow_err)?;
+    if groups.num_rows() == 0 {
+        return Ok(Vec::new());
+    }
+    let answers = evaluate_over_groups(&groups, &scoped, Vec::new(), rule, ctx).await?;
+    let mut kept = Vec::with_capacity(groups.num_rows());
+    for row in 0..groups.num_rows() {
+        let mut holds = true;
+        for answer in &answers {
+            holds = holds && condition_holds(answer.as_ref(), row, rule.name)?;
+        }
+        kept.push(holds);
+    }
+    let kept = arrow_array::BooleanArray::from(kept);
+    let filtered = arrow::compute::filter_record_batch(&groups, &kept).map_err(arrow_err)?;
+    Ok(if filtered.num_rows() == 0 {
+        Vec::new()
+    } else {
+        vec![filtered]
+    })
+}
+
+/// Whether the condition that computed `answers` holds in `row`.
+///
+/// # Errors
+///
+/// A value that does not decode, or is no boolean.
+fn condition_holds(answers: &dyn arrow_array::Array, row: usize, rule: &str) -> DFResult<bool> {
+    let value = uni_store::storage::arrow_convert::arrow_to_value(answers, row, None)
+        .map_err(crate::typed_error::df_error)?;
+    let truth = uni_common::semantics::truth(&value).map_err(|e| {
+        datafusion::error::DataFusionError::Execution(format!(
+            "TypeError: InvalidArgumentType - rule '{rule}': a condition after the FOLD must be \
+             a boolean, got {}",
+            e.found()
+        ))
+    })?;
+    Ok(truth == Some(true))
+}
+
+/// The rule's YIELD columns, computed from its groups `batches`.
+///
+/// # Errors
+///
+/// An expression that does not evaluate.
+async fn project_groups(
+    batches: Vec<RecordBatch>,
+    rule: &FixpointRulePlan,
+    schema: &SchemaRef,
+    task_ctx: &Arc<TaskContext>,
+    ctx: &PostFoldCtx,
+) -> DFResult<Vec<RecordBatch>> {
+    let grouped = GroupedRule::of(rule);
+    // A bare name is the column itself, a node's VID included.
+    let is_plain = |expr: &Expr| {
+        matches!(expr, Expr::Variable(_))
+            || reads_plain_columns(expr, &|name| grouped.is_node(name))
+    };
+    let (plain, scoped): (Vec<_>, Vec<_>) = rule
+        .yield_projection
+        .iter()
+        .cloned()
+        .partition(|(_, expr)| is_plain(expr));
+    if scoped.is_empty() {
+        return apply_post_fold_projection(
+            batches,
+            &plain,
+            &rule.yield_schema,
+            schema,
+            task_ctx,
+            &ctx.params,
+        );
+    }
+    let groups = arrow::compute::concat_batches(schema, &batches).map_err(arrow_err)?;
+    if groups.num_rows() == 0 {
+        return Ok(Vec::new());
+    }
+    let mut columns: HashMap<String, (Field, arrow_array::ArrayRef)> = HashMap::new();
+    for batch in apply_post_fold_projection(
+        vec![groups.clone()],
+        &plain,
+        &rule.yield_schema,
+        schema,
+        task_ctx,
+        &ctx.params,
+    )? {
+        for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+            columns.insert(
+                field.name().clone(),
+                (field.as_ref().clone(), Arc::clone(column)),
+            );
+        }
+    }
+    let types = scoped
+        .iter()
+        .map(|(name, _)| {
+            declared_type(&rule.yield_schema, name)
+                .cloned()
+                .unwrap_or(arrow_schema::DataType::LargeBinary)
+        })
+        .collect();
+    let (names, exprs): (Vec<String>, Vec<Expr>) = scoped.into_iter().unzip();
+    let computed = evaluate_over_groups(&groups, &exprs, types, grouped, ctx).await?;
+    for (name, column) in names.into_iter().zip(computed) {
+        let field = Field::new(&name, column.data_type().clone(), true);
+        columns.insert(name, (field, column));
+    }
+    let (fields, arrays): (Vec<Field>, Vec<arrow_array::ArrayRef>) = rule
+        .yield_projection
+        .iter()
+        .map(|(name, _)| {
+            columns.get(name).cloned().ok_or_else(|| {
+                datafusion::error::DataFusionError::Internal(format!(
+                    "rule '{}': its YIELD column '{name}' was not computed",
+                    rule.name
+                ))
+            })
+        })
+        .collect::<DFResult<Vec<_>>>()?
+        .into_iter()
+        .unzip();
+    let out = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), arrays);
+    Ok(vec![out.map_err(arrow_err)?])
+}
+
+/// The names of the properties that expressions read, of any variable.
+#[derive(Default)]
+struct PropertyNames(HashSet<String>);
+
+impl PropertyNames {
+    /// The names in `exprs`, those in their subqueries included, without the
+    /// engine's own, which a scan adds itself.
+    fn of(exprs: &[Expr]) -> HashSet<String> {
+        let mut names = Self::default();
+        for expr in exprs {
+            names.visit_expr(expr);
+        }
+        names
+            .0
+            .retain(|name| !uni_common::core::schema::is_reserved_property_name(name));
+        names.0
+    }
+}
+
+impl Visitor for PropertyNames {
+    fn visit_expr(&mut self, expr: &Expr) {
+        if let Expr::Property(_, name) = expr {
+            self.0.insert(name.clone());
+        }
+        walk_expr(self, expr);
+    }
+}
+
+/// The value of each of `exprs` for each row of `groups`, a FOLD's output.
+///
+/// The groups are the input of a plan like a clause's: a node KEY is scanned by
+/// its VID under its own name, and every other column that is read has a name
+/// no scope inside the expression can bind, as the columns of an `IS`
+/// reference have. `types` are the types to compute, one per expression, or
+/// empty to keep what each computes.
+///
+/// # Errors
+///
+/// An expression that does not plan or evaluate, or a KEY node that is not in
+/// the graph.
+async fn evaluate_over_groups(
+    groups: &RecordBatch,
+    exprs: &[Expr],
+    types: Vec<arrow_schema::DataType>,
+    rule: GroupedRule<'_>,
+    ctx: &PostFoldCtx,
+) -> DFResult<Vec<arrow_array::ArrayRef>> {
+    const ROW: &str = "__group_row";
+    let schema = groups.schema();
+    let physical = |index: usize| format!("__group_{index}");
+    let names = || schema.fields().iter().map(|f| f.name().as_str());
+    let read: HashSet<&str> = exprs.iter().flat_map(|e| reads_of(e, names())).collect();
+
+    let mut fields = Vec::new();
+    let mut columns = Vec::new();
+    for (index, field) in schema.fields().iter().enumerate() {
+        if read.contains(field.name().as_str()) {
+            fields.push(field.as_ref().clone().with_name(physical(index)));
+            columns.push(Arc::clone(groups.column(index)));
+        }
+    }
+    fields.push(Field::new(ROW, arrow_schema::DataType::UInt64, false));
+    columns.push(Arc::new(arrow_array::UInt64Array::from_iter_values(
+        0..groups.num_rows() as u64,
+    )));
+    let input =
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).map_err(arrow_err)?;
+    let mut plan = LogicalPlan::LocyDerivedScan {
+        // No entry of the program's registry feeds this scan.
+        scan_index: usize::MAX,
+        rule_name: rule.name.to_string(),
+        schema: input.schema(),
+        data: Arc::new(RwLock::new(vec![input])),
+    };
+    for (index, field) in schema.fields().iter().enumerate() {
+        let name = field.name();
+        if !rule.is_node(name) || !read.contains(name.as_str()) {
+            continue;
+        }
+        // The shape the planner reads as a lookup by VID, as for a node that
+        // an `IS` reference binds.
+        plan = LogicalPlan::Filter {
+            input: Box::new(LogicalPlan::CrossJoin {
+                left: Box::new(plan),
+                right: Box::new(LogicalPlan::ScanAll {
+                    variable: name.clone(),
+                    filter: None,
+                    optional: false,
+                }),
+            }),
+            predicate: Expr::BinaryOp {
+                left: Box::new(Expr::Property(
+                    Box::new(Expr::Variable(name.clone())),
+                    "_vid".to_string(),
+                )),
+                op: BinaryOp::Eq,
+                right: Box::new(Expr::Variable(physical(index))),
+            },
+            optional_variables: HashSet::new(),
+        };
+    }
+    // A subquery can read a KEY under a name its `WITH` gives it, also one that
+    // `replace_outer_names` put there, and the planner looks for the properties
+    // of a node only under the node's own name. So each node is read with every
+    // property the expressions name: one it lacks is null and is read by none.
+    let named = PropertyNames::of(exprs);
+    let node_properties: HashMap<String, HashSet<String>> = schema
+        .fields()
+        .iter()
+        .map(|field| field.name())
+        .filter(|name| rule.is_node(name) && read.contains(name.as_str()))
+        .map(|name| (name.clone(), named.clone()))
+        .collect();
+    // In a block of its own: what it borrows cannot be held over the await.
+    let mut projections: Vec<(Expr, Option<String>)> = {
+        let outer = OuterNames {
+            replace: &|name| {
+                let index = schema.index_of(name).ok()?;
+                (!rule.is_node(name)).then(|| Expr::Variable(physical(index)))
+            },
+            bound: &|name| schema.index_of(name).is_ok(),
+        };
+        exprs
+            .iter()
+            .enumerate()
+            .map(|(i, expr)| {
+                (
+                    replace_outer_names(expr.clone(), outer),
+                    Some(format!("__group_answer_{i}")),
+                )
+            })
+            .collect()
+    };
+    // Last, since it has no type in `types`.
+    projections.push((Expr::Variable(ROW.to_string()), Some(ROW.to_string())));
+    let plan = LogicalPlan::LocyProject {
+        input: Box::new(plan),
+        projections,
+        target_types: types,
+    };
+    let answers = execute_subplan_with_properties(
+        &plan,
+        &ctx.params,
+        &HashMap::new(),
+        &ctx.graph_ctx,
+        &ctx.session_ctx,
+        &ctx.storage,
+        &ctx.schema_info,
+        None,
+        &node_properties,
+    )
+    .await?;
+
+    // A join gives the rows in any order: put them back in that of `groups`.
+    let answered: usize = answers.iter().map(RecordBatch::num_rows).sum();
+    let answers = match answers.first() {
+        Some(first) if answered == groups.num_rows() => {
+            arrow::compute::concat_batches(&first.schema(), &answers).map_err(arrow_err)?
+        }
+        _ => {
+            return Err(datafusion::error::DataFusionError::Execution(format!(
+                "rule '{}': an expression after the FOLD read {answered} of {} groups; a KEY \
+                 names a node that is not in the graph",
+                rule.name,
+                groups.num_rows()
+            )));
+        }
+    };
+    let rows = answers.column(exprs.len());
+    let order = arrow::compute::sort_to_indices(rows, None, None).map_err(arrow_err)?;
+    answers.columns()[..exprs.len()]
+        .iter()
+        .map(|column| arrow::compute::take(column.as_ref(), &order, None).map_err(arrow_err))
+        .collect()
+}
+
 /// Runs the post-fixpoint chain, then drops the hidden derivation
 /// discriminators (issue #159).
 ///
@@ -5587,9 +6186,9 @@ pub(crate) async fn apply_post_fixpoint_chain(
     probability_epsilon: f64,
     semiring_kind: SemiringKind,
     post_ops: Option<&mut Vec<OperatorStats>>,
-    // The query's bound parameters, for the `$name` references a post-FOLD
-    // REQUIRE / WHERE / YIELD expression compiles at execution time (#273).
-    params: &uni_common::Params,
+    // What a post-FOLD REQUIRE / WHERE / YIELD expression is evaluated with
+    // at execution time, the query's bound parameters included (#273).
+    post_fold: &PostFoldCtx,
 ) -> DFResult<Vec<RecordBatch>> {
     let out = apply_post_fixpoint_chain_inner(
         facts,
@@ -5599,7 +6198,7 @@ pub(crate) async fn apply_post_fixpoint_chain(
         probability_epsilon,
         semiring_kind,
         post_ops,
-        params,
+        post_fold,
     )
     .await?;
     super::locy_complement::strip_derivation_discriminator_columns(out)
@@ -5623,7 +6222,7 @@ async fn apply_post_fixpoint_chain_inner(
     // collector otherwise walks — which is why the registry recorded them
     // unobservable however often they ran.
     mut post_ops: Option<&mut Vec<OperatorStats>>,
-    params: &uni_common::Params,
+    post_fold: &PostFoldCtx,
 ) -> DFResult<Vec<RecordBatch>> {
     if !rule.has_fold && !rule.has_best_by && !rule.has_priority && rule.having.is_empty() {
         return Ok(facts);
@@ -5736,8 +6335,15 @@ async fn apply_post_fixpoint_chain_inner(
         let batches =
             collect_all_partitions(&current, Arc::clone(task_ctx), &mut reservation).await?;
         record_post_ops(&current, post_ops.as_deref_mut());
-        let filtered =
-            apply_having_filter(batches, &rule.require, &current.schema(), task_ctx, params)?;
+        let filtered = filter_groups(
+            batches,
+            &rule.require,
+            &current.schema(),
+            GroupedRule::of(rule),
+            task_ctx,
+            post_fold,
+        )
+        .await?;
         if filtered.is_empty() {
             return Ok(filtered);
         }
@@ -5752,8 +6358,15 @@ async fn apply_post_fixpoint_chain_inner(
         let batches =
             collect_all_partitions(&current, Arc::clone(task_ctx), &mut reservation).await?;
         record_post_ops(&current, post_ops.as_deref_mut());
-        let filtered =
-            apply_having_filter(batches, &rule.having, &current.schema(), task_ctx, params)?;
+        let filtered = filter_groups(
+            batches,
+            &rule.having,
+            &current.schema(),
+            GroupedRule::of(rule),
+            task_ctx,
+            post_fold,
+        )
+        .await?;
         if filtered.is_empty() {
             return Ok(filtered);
         }
@@ -5762,12 +6375,29 @@ async fn apply_post_fixpoint_chain_inner(
         current
     };
 
-    // Apply BEST BY
-    let current: Arc<dyn ExecutionPlan> = if rule.has_best_by && !rule.best_by_criteria.is_empty() {
+    // Apply BEST BY. A FOLD left one row per KEY, among which there is nothing
+    // to choose; its criterion is for the fixpoint alone.
+    let ranks = rule.has_best_by && !rule.has_fold && !rule.best_by_criteria.is_empty();
+    let current: Arc<dyn ExecutionPlan> = if ranks {
+        // By name: PRIORITY took a column out in front of the hidden ones.
+        let columns = resolve_best_by_columns(
+            &rule.name,
+            current.schema().as_ref(),
+            &rule.best_by_criteria,
+        )?;
+        let criteria = rule
+            .best_by_criteria
+            .iter()
+            .zip(columns)
+            .map(|(criterion, (col_index, _))| SortCriterion {
+                col_index,
+                ..criterion.clone()
+            })
+            .collect();
         Arc::new(BestByExec::new(
             current,
             key_column_indices.clone(),
-            rule.best_by_criteria.clone(),
+            criteria,
             rule.deterministic,
         ))
     } else {
@@ -5783,13 +6413,7 @@ async fn apply_post_fixpoint_chain_inner(
         let batches =
             collect_all_partitions(&current, Arc::clone(task_ctx), &mut reservation).await?;
         record_post_ops(&current, post_ops.as_deref_mut());
-        return apply_post_fold_projection(
-            batches,
-            &rule.yield_projection,
-            &current.schema(),
-            task_ctx,
-            params,
-        );
+        return project_groups(batches, rule, &current.schema(), task_ctx, post_fold).await;
     }
 
     let mut reservation = operator_reservation("FixpointExec", 0, task_ctx);
@@ -6180,6 +6804,7 @@ impl ExecutionPlan for FixpointExec {
                     prob_column_name: r.prob_column_name.clone(),
                     non_linear: r.non_linear,
                     yield_projection: r.yield_projection.clone(),
+                    node_keys: r.node_keys.clone(),
                 }
             })
             .collect();
@@ -7032,6 +7657,7 @@ mod tests {
             prob_column_name: Some("p".into()),
             non_linear: false,
             yield_projection: Vec::new(),
+            node_keys: Vec::new(),
         }
     }
 

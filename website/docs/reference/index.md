@@ -20,8 +20,36 @@ Python bindings for direct database access.
 
 <div class="feature-card">
 
+### [Python Symbols](python-api-symbols.md)
+Every class, method and constant of `uni_db`, generated from the type stubs.
+
+</div>
+
+<div class="feature-card">
+
 ### [Pydantic OGM](pydantic-ogm.md)
 Type-safe Python models with Pydantic validation.
+
+</div>
+
+<div class="feature-card">
+
+### [Procedures](procedures.md)
+Every `CALL uni.*` procedure: arguments, options, defaults and columns.
+
+</div>
+
+<div class="feature-card">
+
+### [Functions](functions.md)
+Every function of Cypher expressions: arguments and result.
+
+</div>
+
+<div class="feature-card">
+
+### [Errors](errors.md)
+Every error, its Python class, when it occurs, and which are worth a retry.
 
 </div>
 
@@ -64,7 +92,7 @@ use uni_db::UniConfig;
 
 let mut config = UniConfig::default();
 config.cache_size = 1_000_000_000; // 1 GB
-config.parallelism = 4;
+config.parallelism = 4; // partitions per query plan
 ```
 
 ### Supported Data Types
@@ -101,6 +129,10 @@ config.parallelism = 4;
 | `AZURE_STORAGE_ACCOUNT` | Azure storage account |
 | `AZURE_STORAGE_ACCESS_KEY` | Azure access key |
 | `AZURE_STORAGE_SAS_TOKEN` | Azure SAS token |
+| `UNI_ASYNC_FLUSH`, `UNI_FLUSH_STREAM_TIMEOUT` | Defaults of `async_flush_enabled` and `flush_stream_timeout` |
+
+[Environment Variables](configuration.md#environment-variables) has them all, with the
+diagnostic ones.
 
 ## Next Steps
 

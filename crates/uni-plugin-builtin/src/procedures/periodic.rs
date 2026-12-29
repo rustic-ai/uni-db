@@ -16,12 +16,13 @@
 //! - `uni.periodic.schedule(qname, kind, schedule_arg)` — register a
 //!   job. `kind` is `"periodic"` (Periodic) | `"cron"` (Cron) |
 //!   `"manual"` (Manual). `schedule_arg` is the interval in seconds for
-//!   `periodic`, a cron expression (5- or 6-field) for `cron`, and
-//!   ignored for `manual`.
+//!   `periodic`, a cron expression of six fields, seconds first, for
+//!   `cron`, and ignored for `manual`, which runs the job once.
 //! - `uni.periodic.cancel(qname)` — cancel a job; yields `true` if the
 //!   job was found.
 //! - `uni.periodic.list()` — yield one row per known job with `qname`,
-//!   `status`, `consecutive_failures`.
+//!   `status`, `consecutive_failures`, and `last_error`: why the last run
+//!   failed, null if it did not.
 //! - `uni.periodic.submit(cypher)` — synchronously run one write-mode
 //!   Cypher body through the scheduler.
 //! - `uni.periodic.iterate(query, mutating_query, options_json)` — run
@@ -136,7 +137,10 @@ impl PeriodicProc {
                         names: uni_plugin::traits::procedure::ArgNames::Nothing,
                         ty: ArgType::Primitive(DataType::Utf8),
                         default: None,
-                        doc: "Interval seconds for `periodic`, cron expression for `cron`, ignored for `manual`.".to_owned(),
+                        doc: "Interval seconds for `periodic`, a cron expression of six fields \
+                              (seconds first) for `cron`, ignored for `manual`, which runs the \
+                              job once."
+                            .to_owned(),
                     },
                 ],
                 yields: vec![Field::new("registered", DataType::Boolean, false)],
@@ -167,6 +171,7 @@ impl PeriodicProc {
                     Field::new("qname", DataType::Utf8, false),
                     Field::new("status", DataType::Utf8, false),
                     Field::new("consecutive_failures", DataType::Int64, false),
+                    Field::new("last_error", DataType::Utf8, true),
                 ],
                 reads: uni_plugin::traits::procedure::GraphReads::Nothing,
                 mode: ProcedureMode::Read,
@@ -187,7 +192,8 @@ impl PeriodicProc {
                 mode: ProcedureMode::Write,
                 side_effects: uni_plugin::SideEffects::Writes,
                 null_handling: uni_plugin::traits::scalar::NullHandling::UserHandled,
-                docs: "Submit a one-shot Cypher body for synchronous write-mode execution.".to_owned(),
+                docs: "Submit a one-shot Cypher body for synchronous write-mode execution."
+                    .to_owned(),
             },
             Self::Iterate => ProcedureSignature {
                 args: vec![
@@ -409,6 +415,7 @@ fn list_invoke(scheduler: &dyn SchedulerControl) -> Result<SendableRecordBatchSt
         Field::new("qname", DataType::Utf8, false),
         Field::new("status", DataType::Utf8, false),
         Field::new("consecutive_failures", DataType::Int64, false),
+        Field::new("last_error", DataType::Utf8, true),
     ]));
     let qnames: Vec<String> = records.iter().map(|r| r.id.to_string()).collect();
     let statuses: Vec<String> = records.iter().map(|r| format!("{:?}", r.status)).collect();
@@ -419,10 +426,15 @@ fn list_invoke(scheduler: &dyn SchedulerControl) -> Result<SendableRecordBatchSt
         .iter()
         .map(|r| i64::from(r.consecutive_failures))
         .collect();
+    let errors: Vec<Option<String>> = records
+        .iter()
+        .map(|r| scheduler.last_error(&r.id))
+        .collect();
     let cols: Vec<Arc<dyn Array>> = vec![
         Arc::new(StringArray::from(qnames)),
         Arc::new(StringArray::from(statuses)),
         Arc::new(Int64Array::from(failures)),
+        Arc::new(StringArray::from(errors)),
     ];
     let batch = RecordBatch::try_new(schema, cols).map_err(|e| {
         FnError::new(
@@ -1039,14 +1051,16 @@ mod tests {
     fn list_signature_is_read_mode_with_three_yields() {
         let s = PeriodicProc::List.build_signature();
         assert_eq!(s.mode, ProcedureMode::Read);
-        assert_eq!(s.yields.len(), 3);
+        let names: Vec<&str> = s.yields.iter().map(|f| f.name().as_str()).collect();
+        let expected = ["qname", "status", "consecutive_failures", "last_error"];
+        assert_eq!(names, expected);
     }
 
     #[tokio::test]
     async fn submit_dispatches_cypher_to_scheduler() {
         let rec = Arc::new(RecordingScheduler::default());
         let p = plugin(PeriodicProc::Submit, rec.clone());
-        let args = vec![utf8("CREATE (:Job {at: timestamp()})")];
+        let args = vec![utf8("CREATE (:Job {at: datetime()})")];
         let rows = call(&p, ProcedureContext::default(), &args)
             .await
             .expect("submit");

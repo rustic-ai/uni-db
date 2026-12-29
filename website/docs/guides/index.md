@@ -69,6 +69,20 @@ Dense + lexical + learned-sparse fusion end to end with BGE-M3.
 
 <div class="feature-card">
 
+### [Upgrading](upgrading.md)
+Moving a store to a new release: what to back up, check and re-apply.
+
+</div>
+
+<div class="feature-card">
+
+### [Operations](operations.md)
+Running a store: backup and restore, forks, monitoring and security.
+
+</div>
+
+<div class="feature-card">
+
 ### [AI Skill](ai-skill.md)
 Using the packaged `uni-db` skill to drive coding agents against this API.
 
@@ -80,6 +94,19 @@ Using the packaged `uni-db` skill to drive coding agents against this API.
 
 ### Query Your Graph
 
+<!-- doc-run: cypher -->
+<!-- doc-run: setup
+import uni_db
+db = uni_db.Uni.temporary()
+query_vector = [1.0, 0.0]
+with db.session().tx() as tx:
+    tx.execute("CREATE LABEL Paper (title STRING, year INT, embedding VECTOR(2))")
+    tx.execute(
+        "CREATE (:Paper {title: 'A', year: 2021, embedding: [1.0, 0.0]})"
+        "-[:CITES]->(:Paper {title: 'B', year: 2019, embedding: [0.0, 1.0]})"
+    )
+    tx.commit()
+-->
 ```cypher
 MATCH (p:Paper)-[:CITES]->(cited:Paper)
 WHERE p.year > 2020
@@ -110,3 +137,4 @@ uni import semantic-scholar \
 - New to graph queries? Start with [Cypher Querying](cypher-querying.md)
 - Building AI features? See [Vector Search](vector-search.md)
 - Loading large datasets? Check [Data Ingestion](data-ingestion.md)
+- Running a store in production? Read [Operations](operations.md) and, before a new release, [Upgrading](upgrading.md)

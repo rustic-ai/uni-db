@@ -121,12 +121,11 @@ impl PyPluginLoader {
     /// # Errors
     ///
     /// - [`PyPluginError::ManifestInvalid`] if the module fails to
-    ///   exec, declares no entries, or declares an entry with an
-    ///   unknown type name.
+    ///   exec, declares no entries, declares an entry with an unknown
+    ///   type name or a name that is taken, or declares a procedure whose
+    ///   mode needs a capability that is not granted.
     /// - [`PyPluginError::PythonException`] (via `From<PyErr>`) for
     ///   Python errors raised by the module body.
-    /// - [`PyPluginError::RegistrarRejected`] if the registrar rejects
-    ///   an adapter (missing capability, duplicate qname).
     /// - [`PyPluginError::Limits`] if `registrar_caps` hold a quota that Python
     ///   cannot be held to ([`GuestLimits::resolve`]), or the module body goes
     ///   over a limit.
@@ -1257,6 +1256,34 @@ def plus1(x):
                 .expect("load");
             assert!(outcome.scalars_registered.is_empty());
             assert!(outcome.denied_capabilities.contains(&Capability::ScalarFn));
+        });
+    }
+
+    /// The procedure is not left out in silence, and the fault is the input's.
+    #[test]
+    fn a_write_procedure_without_its_grant_is_an_invalid_plugin() {
+        Python::initialize();
+        Python::attach(|py| {
+            let loader = PyPluginLoader::with_default_plugin_id("ai.test.writes");
+            let src = r#"
+@db.procedure("p", args=["int"], yields=["y:int"], mode="write")
+def p(a):
+    return [{"y": a}]
+"#;
+            let load = |caps: &[Capability]| {
+                let caps = CapabilitySet::from_iter_of(caps.iter().cloned());
+                let registry = PluginRegistry::new();
+                let id = PluginId::new("ai.test.placeholder");
+                let mut r = PluginRegistrar::new(id, &caps, &registry);
+                loader.load(py, src, "ai.test.writes", &mut r, &caps)
+            };
+            let err = load(&[Capability::Procedure]).expect_err("the grant is missing");
+            assert!(
+                matches!(&err, PyPluginError::ManifestInvalid(m) if m.contains("ProcedureWrites")),
+                "{err:?}"
+            );
+            let outcome = load(&[Capability::Procedure, Capability::ProcedureWrites]);
+            assert_eq!(outcome.expect("granted").procedures_registered.len(), 1);
         });
     }
 

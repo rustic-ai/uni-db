@@ -962,8 +962,8 @@ mod tests {
 
     // M6a.1.5: load() is now real. Smoke-test against garbage bytes —
     // pass-1 build_plugin fails with Instantiate. Full e2e against a
-    // real plugin lives in tests/instantiate_with_minimal_wasm.rs and
-    // (T#7) tests/example_extism_geo_e2e.rs.
+    // real plugin lives in tests/it/instantiate_with_minimal_wasm.rs and
+    // tests/it/example_extism_geo_e2e.rs.
 
     fn fs_cap() -> Capability {
         Capability::Filesystem {

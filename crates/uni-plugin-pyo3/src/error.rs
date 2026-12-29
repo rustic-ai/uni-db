@@ -31,12 +31,16 @@ pub enum PyPluginError {
     },
 
     /// The plugin's declared manifest did not pass validation (missing
-    /// required field, unknown type name, duplicate qname).
+    /// required field, unknown type name, duplicate qname), or needs a
+    /// capability the host does not grant.
     #[error("python plugin manifest invalid: {0}")]
     ManifestInvalid(String),
 
-    /// The host's `PluginRegistrar` rejected one of our adapters
-    /// (capability missing, qname namespace violation, duplicate).
+    /// The host's `PluginRegistrar` rejected an adapter for a reason that is
+    /// not the plugin's.
+    ///
+    /// This loader reports a missing capability and a duplicate name as
+    /// [`Self::ManifestInvalid`].
     #[error("python plugin registrar rejected: {0}")]
     RegistrarRejected(String),
 
@@ -105,12 +109,15 @@ impl PyPluginError {
 impl From<PluginError> for PyPluginError {
     fn from(err: PluginError) -> Self {
         match err {
+            // What the plugin declares and the host does not allow is a fault of
+            // the input, as in the Rhai loader, not of the host.
             PluginError::DuplicateRegistration(q) => {
-                PyPluginError::RegistrarRejected(format!("duplicate registration: {q}"))
+                PyPluginError::ManifestInvalid(format!("duplicate registration: {q}"))
             }
-            PluginError::CapabilityRequired(c) => {
-                PyPluginError::RegistrarRejected(format!("registrar caps missing: {c:?}"))
-            }
+            PluginError::CapabilityRequired(c) => PyPluginError::ManifestInvalid(format!(
+                "a registration needs the capability {}, which is not granted",
+                c.grant_name()
+            )),
             other => PyPluginError::Internal(format!("registrar: {other}")),
         }
     }

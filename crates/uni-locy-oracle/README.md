@@ -46,10 +46,11 @@ crate's reason to exist.
 
 ## Scope
 
-The oracle covers Locy's **monotone core** — plain rules, `IS` references, stratified
-`IS NOT`, and `YIELD`. Non-core constructs (`FOLD` non-`M` aggregates, `ALONG`,
-`BEST BY`, `DERIVE`, `ASSUME`, `PROB`, `HAVING`) are out of scope; the IR cannot
-represent them and the evaluator panics rather than silently mis-handling them.
+The oracle covers plain rules, `IS` references, stratified `IS NOT`, `YIELD`,
+`WHERE` comparisons, `FOLD` with the aggregates of `Agg` in `src/ir.rs`, `ALONG`,
+`BEST BY` and `PROB` columns. Out of scope are `DERIVE`, `ASSUME`, `ABDUCE`, `REQUIRE`
+and neural predicates: the IR cannot represent them. A program the evaluator does
+not accept is a panic, not a wrong answer.
 
 ## Running
 

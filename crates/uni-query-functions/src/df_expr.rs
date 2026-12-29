@@ -803,21 +803,32 @@ fn translate_null_check(
     })
 }
 
+/// Whether every value of `expr` that has components is a duration.
+///
+/// `expr.days` is an integer then. Any other expression may give a node, a
+/// relationship or a map, whose `days` is what its writer stored there:
+/// `head(collect(n))`, `coalesce(n, m)`, `{days: 'x'}`.
+#[must_use]
+pub fn is_computed_duration(expr: &Expr) -> bool {
+    match expr {
+        Expr::FunctionCall { name, .. } => crate::functions::returns_duration(name),
+        // No operator answers with a map or an entity.
+        Expr::BinaryOp { .. } | Expr::Literal(CypherLiteral::String(_)) => true,
+        _ => false,
+    }
+}
+
 /// `base.prop` as the component of a temporal value, `base_expr` being `base`.
 ///
-/// `None` if no temporal value has a component called `prop`. A map in `base`
-/// answers with its own key of that name.
+/// `None` if no temporal value has a component called `prop`. A map, a node or
+/// a relationship in `base` answers with its own property of that name.
 fn try_temporal_accessor(base: &Expr, base_expr: &DfExpr, prop: &str) -> Option<DfExpr> {
     let is_duration = crate::datetime::is_duration_accessor(prop);
     if !is_duration && !crate::datetime::is_temporal_accessor(prop) {
         return None;
     }
     // Only a computed duration is known to be one, which types the answer.
-    let may_be_a_map = matches!(
-        base,
-        Expr::Variable(_) | Expr::Property(..) | Expr::ArrayIndex { .. } | Expr::Parameter(_)
-    );
-    let accessor = if is_duration && !may_be_a_map {
+    let accessor = if is_duration && is_computed_duration(base) {
         "_duration_property"
     } else {
         "_temporal_property"
@@ -2312,8 +2323,9 @@ fn translate_planned_function(
 
                 Some(Ok(start_check.and(end_check)))
             } else {
-                // Fallback: pass through as dummy UDF
-                Some(Ok(dummy_udf_expr(name, df_args.to_vec())))
+                let reason = crate::rewrite::argument_refusal("uni.temporal.validAt", args)
+                    .unwrap_or_else(|| ENTITY_VARIABLE.to_owned());
+                Some(Err(refused_arguments("uni.temporal.validAt", &reason)))
             }
         }
         "startnode" | "endnode" => {
@@ -2416,8 +2428,28 @@ fn translate_function_call(
         return result;
     }
 
+    // A function that is rewritten to a predicate has no other form: what is
+    // left of it here is a call the rewrite does not take.
+    if let Some(reason) = crate::rewrite::argument_refusal(name, args) {
+        return Err(refused_arguments(name, &reason));
+    }
+
     // A plugin's or a user's function, or an unknown one.
     Ok(dummy_udf_expr(name, df_args))
+}
+
+/// What the first argument of `uni.temporal.validAt` has to be.
+const ENTITY_VARIABLE: &str = "argument 1 must be a variable that holds a node or relationship";
+
+/// The refusal of a call to the built-in `name` for an argument it cannot take.
+fn refused_arguments(name: &str, reason: &str) -> anyhow::Error {
+    anyhow::Error::new(uni_common::UniError::Parse {
+        message: format!("SyntaxError: InvalidArgumentValue - {name}(): {reason}"),
+        position: None,
+        line: None,
+        column: None,
+        context: None,
+    })
 }
 
 /// Placeholder for a function the translator does not implement inline.

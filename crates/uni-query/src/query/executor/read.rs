@@ -10,7 +10,7 @@ use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt};
 use metrics;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::instrument;
@@ -1514,24 +1514,20 @@ impl Executor {
             // saved: saving it wrote the fork's view over primary's catalog
             // file (#366 K1). Fork-local indexes are built with
             // `Session::build_fork_local_index`.
-            if self.storage.fork_scope().is_some()
-                && matches!(
-                    plan,
-                    LogicalPlan::CreateVectorIndex { .. }
-                        | LogicalPlan::CreateSparseIndex { .. }
-                        | LogicalPlan::CreateFullTextIndex { .. }
-                        | LogicalPlan::CreateInvertedIndex { .. }
-                        | LogicalPlan::CreateScalarIndex { .. }
-                        | LogicalPlan::CreateJsonFtsIndex { .. }
-                        | LogicalPlan::DropIndex { .. }
-                )
-            {
-                return Err(anyhow!(
-                    "index DDL is not supported on a forked session; declare the index on \
-                     primary (live forks are widened), or build a fork-local index with \
-                     Session::build_fork_local_index"
-                ));
+            if matches!(
+                plan,
+                LogicalPlan::CreateVectorIndex { .. }
+                    | LogicalPlan::CreateSparseIndex { .. }
+                    | LogicalPlan::CreateFullTextIndex { .. }
+                    | LogicalPlan::CreateInvertedIndex { .. }
+                    | LogicalPlan::CreateScalarIndex { .. }
+                    | LogicalPlan::CreateJsonFtsIndex { .. }
+                    | LogicalPlan::DropIndex { .. }
+            ) {
+                self.storage.index_manager().refuse_ddl_on_fork()?;
             }
+            // Replaces the state of the store, so before the change is announced.
+            self.forget_dropped_for(&plan).await?;
             let _change = if changes_schema(&plan) {
                 Some(self.begin_schema_change().await?)
             } else {
@@ -3199,37 +3195,90 @@ impl Executor {
         vec![row]
     }
 
+    /// `SHOW CONFIG`: every option in effect; see `UniConfig::options`.
     pub(crate) fn execute_show_config(&self) -> Vec<HashMap<String, Value>> {
-        // Placeholder as we don't easy access to config struct from here
-        vec![]
+        let options = self.storage.config.options().into_iter();
+        options
+            .map(|(name, value)| {
+                HashMap::from([
+                    ("name".to_string(), Value::String(name)),
+                    (
+                        "value".to_string(),
+                        value.map_or(Value::Null, Value::String),
+                    ),
+                ])
+            })
+            .collect()
     }
 
+    /// `SHOW STATISTICS`: a row for each label and edge type that is declared,
+    /// that data has, or that a flush has counted.
+    ///
+    /// `count` is what the manifest records: the rows every flush wrote, those of
+    /// updates included. `live` is how many nodes or relationships this statement
+    /// sees now, which takes a scan of both.
     pub(crate) async fn execute_show_statistics(&self) -> Result<Vec<HashMap<String, Value>>> {
         let snapshot = self
             .storage
             .snapshot_manager()
             .load_latest_snapshot()
             .await?;
-        let mut results = Vec::new();
-
-        if let Some(snap) = snapshot {
-            for (label, s) in &snap.vertices {
-                let mut row = HashMap::new();
-                row.insert("type".to_string(), Value::String("Label".to_string()));
-                row.insert("name".to_string(), Value::String(label.clone()));
-                row.insert("count".to_string(), Value::Int(s.count as i64));
-                results.push(row);
-            }
-            for (edge, s) in &snap.edges {
-                let mut row = HashMap::new();
-                row.insert("type".to_string(), Value::String("Edge".to_string()));
-                row.insert("name".to_string(), Value::String(edge.clone()));
-                row.insert("count".to_string(), Value::Int(s.count as i64));
-                results.push(row);
+        // By name, so the rows come in one order: (rows written, live).
+        let mut labels: BTreeMap<String, (u64, i64)> = BTreeMap::new();
+        let mut types: BTreeMap<String, (u64, i64)> = BTreeMap::new();
+        let schema = self.storage.schema_manager().schema();
+        for name in schema.labels.keys().filter(|n| schema.declares_label(n)) {
+            labels.entry(name.clone()).or_default();
+        }
+        for name in schema.edge_types.keys() {
+            if schema.declares_edge_type(name) {
+                types.entry(name.clone()).or_default();
             }
         }
-
-        Ok(results)
+        if let Some(manifest) = snapshot {
+            for (name, written) in manifest.vertices {
+                labels.entry(name).or_default().0 = written.count;
+            }
+            for (name, written) in manifest.edges {
+                types.entry(name).or_default().0 = written.count;
+            }
+        }
+        let count_of = |row: &HashMap<String, Value>| {
+            row.get("c")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| anyhow!("a count of nodes or relationships is no number"))
+        };
+        let nodes = self
+            .rows_of("MATCH (n) RETURN labels(n) AS l, count(*) AS c")
+            .await?;
+        for row in &nodes {
+            let count = count_of(row)?;
+            let carried = row.get("l").and_then(Value::as_array).into_iter().flatten();
+            for label in carried.filter_map(Value::as_str) {
+                labels.entry(label.to_string()).or_default().1 += count;
+            }
+        }
+        let relationships = self
+            .rows_of("MATCH ()-[r]->() RETURN type(r) AS t, count(*) AS c")
+            .await?;
+        for row in &relationships {
+            if let Some(name) = row.get("t").and_then(Value::as_str) {
+                types.entry(name.to_string()).or_default().1 += count_of(row)?;
+            }
+        }
+        let labels = labels.into_iter().map(|entry| ("Label", entry));
+        let types = types.into_iter().map(|entry| ("Edge", entry));
+        labels
+            .chain(types)
+            .map(|(kind, (name, (written, live)))| {
+                Ok(HashMap::from([
+                    ("type".to_string(), Value::String(kind.to_string())),
+                    ("name".to_string(), Value::String(name)),
+                    ("count".to_string(), Value::Int(i64::try_from(written)?)),
+                    ("live".to_string(), Value::Int(live)),
+                ]))
+            })
+            .collect()
     }
 
     pub(crate) fn execute_show_constraints(

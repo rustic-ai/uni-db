@@ -732,7 +732,7 @@ async fn a_flush_does_not_change_a_declared_value() -> Result<()> {
             DataType::Float64,
             vec![Value::Float(-0.0), Value::Int((1 << 53) + 1)],
         ),
-        (DataType::Date, vec![date(-1), Value::Int(1)]),
+        (DataType::Date, vec![date(-1), date(1)]),
         (
             DataType::Timestamp,
             vec![

@@ -1,5 +1,7 @@
 # Cleanup Audit — Sequenced Execution Plan
 
+> **State on 2026-12-29:** Tiers 0 and 1 shipped in 3.2.0. Tiers 2 to 5 are not tracked here any more. "Uncommitted" below describes the day of writing.
+
 **Workspace:** `/home/rohit/work/dragonscale/uni` @ 3.1.0 · 64 findings adjudicated · 3 REFUTED, 18 PARTIAL, 43 CONFIRMED
 
 The verifier corrected LOC, risk, or root cause on 21 items. Every number below is the **verifier's** figure, not the scout's. Read the "Do NOT do" section before starting — it contains four items where the naive version of a CONFIRMED finding is actively wrong.
@@ -8,7 +10,7 @@ The verifier corrected LOC, risk, or root cause on 21 items. Every number below 
 
 ## Implementation status
 
-*Last updated 2026-07-31. Scope in flight: **Tier 0 only** (all 14). Tier 1–5 untouched.*
+*Last updated 2026-07-31. This table covers Tier 0; Tier 1 has its own further down.*
 
 Every item below landed test-first: the regression test was written and **observed to fail** before the fix, then observed to pass. Where the test could not be made to fail, that is recorded as a correction rather than glossed over.
 

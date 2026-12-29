@@ -183,6 +183,10 @@ impl uni_plugin::scheduler::SchedulerControl for SchedulerHost {
         self.scheduler.list()
     }
 
+    fn last_error(&self, id: &QName) -> Option<String> {
+        self.scheduler.last_error(id)
+    }
+
     fn submit_cypher(
         &self,
         caller: &uni_plugin::scheduler::CallerContext,
@@ -679,23 +683,26 @@ async fn run_job(
     // blocking worker (synchronous Rust cannot be preempted), but its
     // result is dropped — the lifecycle records use the "cancelled"
     // outcome so the breaker / persistence stay consistent.
-    let (success, body_running) = tokio::select! {
+    let (failure, body_running) = tokio::select! {
         joined = &mut blocking => {
-            let success = match joined {
+            let failure = match joined {
                 // A job reports its own failure as `Ok(JobOutcome::Failed)`;
                 // counting that as success kept the breaker closed and
                 // recorded `success = true` for a run that did nothing.
                 Ok(Ok(
                     uni_plugin::traits::background::JobOutcome::Done
                     | uni_plugin::traits::background::JobOutcome::DoneAndReschedule(_),
-                )) => true,
+                )) => None,
                 Ok(Ok(failed)) => {
                     tracing::warn!(job = %id, outcome = ?failed, "scheduler: job reported failure");
-                    false
+                    Some(match failed {
+                        uni_plugin::traits::background::JobOutcome::Failed { reason, .. } => reason,
+                        other => format!("{other:?}"),
+                    })
                 }
                 Ok(Err(e)) => {
                     tracing::warn!(job = %id, error = %e, "scheduler: job returned an error");
-                    false
+                    Some(e.to_string())
                 }
                 Err(join_err) => {
                     tracing::warn!(
@@ -703,21 +710,25 @@ async fn run_job(
                         error = %join_err,
                         "scheduler: blocking dispatch join failed"
                     );
-                    false
+                    Some(join_err.to_string())
                 }
             };
-            (success, false)
+            (failure, false)
         }
         () = cancel_for_select.cancelled() => {
             tracing::info!(
                 job = %id,
                 "scheduler: cancellation observed before job completion"
             );
-            (false, true)
+            (Some("cancelled while it ran".to_owned()), true)
         }
     };
     let finished_at = std::time::SystemTime::now();
-    scheduler.mark_finished(&id, success);
+    let success = failure.is_none();
+    match failure {
+        None => scheduler.mark_finished(&id, true),
+        Some(reason) => scheduler.mark_failed(&id, reason),
+    }
     if success {
         breaker.record_success(&plugin_id, &id);
     } else {
@@ -1052,6 +1063,65 @@ mod tests {
             attempts.load(Ordering::SeqCst)
         );
         let _ = shutdown.shutdown_async().await;
+    }
+
+    /// The reason of a failed run is kept until a run succeeds, whether the
+    /// job reports the failure or returns an error.
+    #[tokio::test]
+    async fn the_reason_of_a_failed_run_is_kept_until_one_succeeds() {
+        let id = QName::new("test", "reasons");
+        let definition = JobDefinition {
+            id: id.clone(),
+            schedule: Schedule::Manual,
+            concurrency: ConcurrencyLimit::Exclusive,
+            timeout: Duration::from_secs(1),
+            retry: RetryPolicy::Never,
+            docs: "reasons".to_owned(),
+        };
+        let runs = || Arc::new(AtomicU64::new(0));
+        let reports: Arc<dyn BackgroundJobProvider> = Arc::new(ReportsFailureJob {
+            definition: definition.clone(),
+            attempts: runs(),
+        });
+        let fails: Arc<dyn BackgroundJobProvider> = Arc::new(AlwaysFailJob {
+            definition: definition.clone(),
+            attempts: runs(),
+        });
+        let succeeds: Arc<dyn BackgroundJobProvider> = Arc::new(CountingJob {
+            definition,
+            counter: runs(),
+        });
+
+        // No driver: each run is started here and awaited.
+        let scheduler = Arc::new(Scheduler::new());
+        scheduler.add_job(id.clone());
+        assert_eq!(scheduler.last_error(&id), None);
+        for (job, expected) in [
+            (reports, Some("reported failure")),
+            (Arc::clone(&succeeds), None),
+            (fails, Some("always fails")),
+            (succeeds, None),
+        ] {
+            run_job(
+                id.clone(),
+                job,
+                uni_plugin::traits::background::CancellationToken::new(),
+                None,
+                Arc::clone(&scheduler),
+                Arc::new(MemoryPersistence),
+                Arc::new(CircuitBreaker::default()),
+                PluginId::new("uni"),
+            )
+            .await;
+            let reason = scheduler.last_error(&id);
+            match expected {
+                None => assert_eq!(reason, None),
+                Some(text) => {
+                    let reason = reason.expect("a failed run has a reason");
+                    assert!(reason.contains(text), "{reason}");
+                }
+            }
+        }
     }
 
     /// A job host with no Cypher executor wired refuses to run a statement

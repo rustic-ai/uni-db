@@ -2186,6 +2186,10 @@ impl StorageBackend for LanceDbBackend {
         with_positions: bool,
     ) -> Result<()> {
         self.ensure_writable(table)?;
+        // Test-only seam (no-op without `failpoints`): the build is refused.
+        fail::fail_point!("lance::create-fts-index", |_| Err(anyhow!(
+            "full-text index build refused (failpoint)"
+        )));
         // Translate the requested analyzer pipeline into Lance params. A
         // config error (bad ngram bounds) is surfaced here before we touch the
         // table.
@@ -2249,6 +2253,10 @@ impl StorageBackend for LanceDbBackend {
 
     async fn drop_index(&self, table: &str, index_name: &str) -> Result<()> {
         self.ensure_writable(table)?;
+        // Test-only seam (no-op without `failpoints`): the drop fails.
+        fail::fail_point!("lance::drop-index", |_| Err(anyhow!(
+            "index drop refused (failpoint)"
+        )));
         let (mut dataset, ticket) = self.open_for_commit(table).await?;
         lance::index::DatasetIndexExt::drop_index(&mut dataset, index_name)
             .await

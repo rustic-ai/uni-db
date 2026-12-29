@@ -6,8 +6,8 @@
 //! Per proposal §4.19 the host ships three "always-on" maintenance
 //! jobs that are part of the `uni-db` operational layer:
 //!
-//! - **`uni.system.ttl_sweep`** — periodically deletes nodes whose
-//!   `__ttl` property has expired.
+//! - **`uni.system.ttl_sweep`** — deletes nodes whose `__ttl` property, a
+//!   number of milliseconds since 1970, has passed.
 //! - **`uni.system.statistics_refresh`** — refreshes planner
 //!   cardinality estimates so the optimizer's row counts track recent
 //!   writes.
@@ -35,6 +35,14 @@ use uni_plugin::traits::background::{
     BackgroundJobProvider, ConcurrencyLimit, JobContext, JobDefinition, JobOutcome, RetryPolicy,
     Schedule,
 };
+
+/// What `uni.system.ttl_sweep` runs.
+///
+/// A name with a leading `_` cannot be declared, so `__ttl` is a property
+/// without a declared type, on declared labels too. A node without it, or with
+/// one that is no number, is not less than now and stays.
+const TTL_SWEEP_STATEMENT: &str =
+    "MATCH (n) WHERE n.__ttl < datetime().epochMillis DETACH DELETE n";
 
 /// The three built-in maintenance jobs, dispatched through a single
 /// [`BackgroundJobProvider`] impl.
@@ -130,14 +138,11 @@ fn ttl_sweep_execute(ctx: JobContext<'_>) -> Result<JobOutcome, FnError> {
     // hook. Without a JobHost (test fixtures, pre-`Uni::build`
     // registration) nothing can run, and the run reports that: a `Done`
     // here recorded a sweep that never happened. The job stays
-    // schedulable (retryable failure). The Cypher body deletes any node
-    // whose `__ttl` numeric property is strictly less than the current
-    // wall-clock millisecond timestamp.
+    // schedulable (retryable failure).
     let Some(host) = ctx.host else {
         return Ok(no_host("ttl_sweep"));
     };
-    let cypher = "MATCH (n) WHERE n.__ttl < timestamp() DETACH DELETE n";
-    if let Err(e) = host.execute_write_cypher(cypher) {
+    if let Err(e) = host.execute_write_cypher(TTL_SWEEP_STATEMENT) {
         tracing::warn!(
             job = "uni.system.ttl_sweep",
             error = %e,

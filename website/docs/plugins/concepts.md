@@ -38,7 +38,7 @@ A **surface** is a single extension point — one trait in `crates/uni-plugin/sr
 | | Trigger | `TriggerPlugin` | 1 reference (`LabelAuditTrigger` on `_AuditMe`, async) |
 | | Background job | `BackgroundJobProvider` + `JobHost` | ttl_sweep / compaction / statistics_refresh |
 | | CDC output | `CdcOutputProvider` + `CdcStream` | — |
-| | Catalog | `CatalogProvider` + `CatalogTable` | 1 reference (`EmptyCatalog`) |
+| | Catalog ([guide](catalog-providers.md)) | `CatalogProvider` + `CatalogTable` | 1 reference (`EmptyCatalog`) |
 | | Replacement scan | `ReplacementScanProvider` | 1 reference (`NeverReplacementScan`, never replaces) |
 | | Auth | `AuthProvider` | — |
 | | Authz | `AuthzPolicy` | — |
@@ -112,20 +112,22 @@ The ABI range is a semver `VersionReq` (`^1`, `>=1, <99`, …) keyed off the hos
 
 ## The capability model
 
-A capability is permission to do one thing — register a particular surface, or call a particular host service (network, KMS, secrets, GraphCompute), or consume a bounded resource. The governing rule is one line:
+A capability is permission to do one thing — register a particular surface, or call a particular host service (network, KMS, secrets, GraphCompute), or consume a bounded resource. For WASM and Extism plugins the governing rule is one line:
 
 > **effective = declared ∩ granted**
 
 The manifest *declares* the capabilities the plugin wants; the host *grants* a set at load time; the plugin runs with the intersection, resource by resource: an allow-list reaches only what [both lists reach](trust-and-capabilities.md#allow-lists), and an empty one reaches nothing. A capability the plugin declared but the host did not grant is simply absent — and absence is enforced, not advisory. There is intentionally **no global `PluginConfig`**: every grant is a deliberate, per-load decision.
 
-How that absence takes effect differs by loader:
+**Rhai, Python and native plugins differ.** A Rhai script has no way to declare host access, so the grant alone is the access. Python and native plugins run with the rights of the process, whatever is granted. [What each loader does](trust-and-capabilities.md#what-each-loader-does) compares them.
+
+For the two WebAssembly loaders, absence takes effect like this:
 
 - **Extism filters host functions at load.** Only the host functions for *granted* capabilities are linked into the plugin; an ungranted host function is never installed.
 - **WASM Component Model** records the effective set and surfaces it as `effective_capabilities` / `denied_capabilities`. Alongside the always-available `host-log` and `host-trace-context`, the capability-gated `host-net` (HTTP GET/POST, added to the linker only when `Network` is granted) and `host-graph` / `host-arena` (added only when `GraphCompute` is granted) are wired today; `host-fs` is not yet exposed on the Component Model. Extism wires `uni_http_get` / `uni_http_post` (`Network`), `uni_kms_sign` / `uni_kms_verify` (`Kms`), `uni_secret_acquire` (`Secret`) and `uni_graph_call` (`GraphCompute`), each filtered in by its granting capability. Neither ABI has filesystem or host-query functions today.
 
-Either way, a registrar call that needs a capability outside the effective set fails the whole `register()` — partial registration is never observable, and the load outcome surfaces a `denied_capabilities` list.
+In both, and for a native plugin, registering a surface without its capability fails the whole load; nothing of it is installed. The Rhai and Python loaders instead leave out the entries whose surface was not granted, register the rest, and name what is missing in `denied_capabilities`.
 
-**Per-call resource limits.** The host limits the time, fuel, memory, output, call depth and concurrency of each call of a guest plugin, for the whole database (`plugin_limits`) and per load (`limits`); each runtime has defaults, 30 seconds per call among them. A manifest may lower a limit and is refused when it asks for more, and a load that sets a limit its runtime cannot enforce is refused. `GraphComputeWork` and `GraphComputeArenaBytes` cap a guest algorithm's kernel work and handle-arena bytes per call. See [Quotas](trust-and-capabilities.md#quotas).
+**Per-call resource limits.** The host limits the time, fuel, memory, output, call depth and concurrency of each call of a guest plugin, for the whole database (`plugin_limits`) and per load (`limits`); each runtime has defaults, 30 seconds per call among them. A manifest may lower a limit and is refused when it asks for more, and a load that sets a limit its runtime cannot enforce is refused. `GraphComputeWork` and `GraphComputeArenaBytes` cap a guest algorithm's kernel work and handle-arena bytes per call; they can be set only from Rust. See [Quotas](trust-and-capabilities.md#quotas).
 
 See [Trust & Capabilities](trust-and-capabilities.md) for the full capability taxonomy, signing, and trust policy.
 
@@ -133,7 +135,7 @@ See [Trust & Capabilities](trust-and-capabilities.md) for the full capability ta
 
 ## Load → register → resolve
 
-Every plugin, on every loader, flows through one lifecycle: the host loads bytes, the loader validates the manifest and applies trust, the registrar stages surfaces, the host checks the manifest against them and (for native plugins) runs `init()`, the staged surfaces commit into the registry, and — later, at query time — the planner resolves a qname and invokes the surface.
+Every plugin, on every loader, flows through one lifecycle: the host loads bytes, the loader checks the artifact's hash pin, if there are pins, and validates the manifest, the registrar stages surfaces, the host checks the manifest against them and (for native plugins) runs `init()`, the staged surfaces commit into the registry, and — later, at query time — the planner resolves a qname and invokes the surface.
 
 ```mermaid
 sequenceDiagram
@@ -144,9 +146,10 @@ sequenceDiagram
     participant Planner as Planner / Executor
 
     Host->>Loader: load(bytes, granted_capabilities)
-    Loader->>Loader: parse & validate PluginManifest
-    Loader->>Loader: verify hash / signature, apply trust policy
-    Loader->>Loader: effective = declared ∩ granted
+    Loader->>Loader: guests: check the hash pin
+    Loader->>Loader: parse & validate the manifest
+    Loader->>Loader: native plugins: verify the signature by policy
+    Loader->>Loader: work out what is granted
     Loader->>Registrar: register() — one call per surface
     Registrar->>Registrar: gate each call vs. effective caps + namespace (staged)
     Registrar->>Registrar: check manifest side_effects / determinism / provides
@@ -163,4 +166,4 @@ sequenceDiagram
 
 Before staging, a native plugin's id must not already be installed and its non-optional dependencies must be installed. Guest plugins (Rhai, Python, WASM, Extism) get a registry entry too: `Uni::plugins()` lists them and `Uni::remove_plugin` unloads them. Guests export no `init`/`shutdown` hooks. A native plugin's `shutdown()` runs once per successful `init()`: at `remove_plugin`, on the old instance at `reload`, if the commit after `init` fails, and at database teardown in reverse install order.
 
-The two halves are deliberately decoupled. **Load → register** happens once, eagerly, with full validation and trust enforcement. **Resolve → invoke** happens per query, as a cheap point-lookup against the registry — and because the registry hands back an `Arc`, a long-running query keeps invoking the version it started with even if the plugin is hot-reloaded underneath it.
+The two halves are deliberately decoupled. **Load → register** happens once, eagerly, with full validation, **in every process that opens the database**: plugins are not stored with it. **Resolve → invoke** happens per query, as a cheap point-lookup against the registry — and because the registry hands back an `Arc`, a long-running query keeps invoking the version it started with even if the plugin is hot-reloaded underneath it.

@@ -292,9 +292,9 @@ impl PropertyChange {
 /// - [`PromotePattern::label`] — match every vertex with this label;
 ///   bulk-inserted on primary, deduplicated by content-derived UID.
 /// - [`PromotePattern::edge_type`] — match every edge of this type
-///   whose endpoints already exist on primary; the edge is inserted
-///   between the resolved primary endpoints, deduplicated by
-///   `(src_uid, dst_uid, edge_type)`.
+///   whose endpoints are on primary, before the call or through a vertex
+///   pattern of the same call; the edge is inserted between those primary
+///   vertices unless one with the same type and properties is there.
 ///
 /// Both variants accept an optional Cypher `WHERE` clause, interpolated
 /// verbatim into the fork-side scan. Callers are responsible for
@@ -309,8 +309,10 @@ pub enum PromotePattern {
         /// Optional `WHERE` predicate on the fork-side scan.
         where_clause: Option<String>,
     },
-    /// Promote edges. Endpoints must already exist on primary (by UID);
-    /// fork-only endpoints are skipped and counted in
+    /// Promote edges. An endpoint is the primary vertex a vertex pattern of
+    /// the call inserted, updated or matched for it, or one found by UID, or by
+    /// `(label, ext_id)` with [`PromoteOptions::upsert`]. Edges with a
+    /// fork-only endpoint are skipped and counted in
     /// [`PromoteReport::edges_skipped_no_endpoint`].
     Edge {
         /// Edge type.
@@ -330,10 +332,9 @@ impl PromotePattern {
         }
     }
 
-    /// Match every edge with this type. Endpoints must already exist
-    /// on primary (resolved by UID); fork-only endpoints are counted
-    /// and skipped — they need to be promoted first via a vertex
-    /// pattern.
+    /// Match every edge with this type. Edges with an endpoint that is not
+    /// on primary are counted and skipped, unless a vertex pattern of the
+    /// same call promotes it.
     pub fn edge_type(edge_type: impl Into<String>) -> Self {
         Self::Edge {
             edge_type: edge_type.into(),
@@ -538,12 +539,12 @@ pub struct PromoteReport {
     pub edges_inserted: usize,
     /// Number of fork edges skipped because primary already has an
     /// identical edge: the same type between the resolved endpoints with
-    /// the same properties (the same content UID). An edge that differs
+    /// the same properties. An edge that differs
     /// only in its properties is inserted, not skipped.
     pub edges_skipped_duplicate: usize,
-    /// Number of fork edges skipped because at least one endpoint had
-    /// no UID match on primary. To insert these edges, promote the
-    /// missing vertices first via a vertex pattern, then re-run.
+    /// Number of fork edges skipped because at least one endpoint is not
+    /// on primary. To insert these edges, promote the missing vertices
+    /// with a vertex pattern, in the same call or before it.
     pub edges_skipped_no_endpoint: usize,
     /// Number of edges that touched a promoted vertex but were not
     /// themselves promoted (no edge pattern in the call). Phase 6

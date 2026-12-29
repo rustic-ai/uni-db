@@ -1,7 +1,9 @@
 # `floor` and `mod` for the GraphCompute op vocabularies
 
+> **State on 2026-12-29:** Shipped in 3.2.0.
+
 **Responds to:** `uniscape-dynamics/docs/UNIDB_ASK_FLOOR_MOD.md` (REQ-D13, 2026-07-28)
-**Against:** workspace 3.1.0 · **Status:** design, not yet implemented
+**Against:** workspace 3.1.0
 **Verdict:** accept the ask, and ship *more* than it asks for — the ask's own fallback is unsound
 in the regime it cites as its motivation.
 

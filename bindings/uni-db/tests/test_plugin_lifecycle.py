@@ -79,6 +79,57 @@ def test_python_plugin_listed_and_removed():
         db.session().query("RETURN pylc.py.inc(1.0) AS v")
 
 
+WRITES = """
+db.set_plugin_id("pylc.writes")
+
+@db.procedure("put", args=["int"], yields=["y:int"], mode="write")
+def put(y):
+    return [{"y": y}]
+"""
+
+RHAI_WRITES = """
+fn uni_manifest() {
+    #{
+        id: "pylc.writes",
+        version: "0.1.0",
+        procedures: [ #{ name: "put", args: ["int"], yields: ["y:int"], mode: "write" } ],
+    }
+}
+fn put(y) { [ #{ y: y } ] }
+"""
+
+
+def _load_decorated(db, grants):
+    session = db.session()
+
+    @session.procedure("put", args=["int"], yields=["y:int"], mode="write")
+    def put(y):
+        return [{"y": y}]
+
+    return session.finalize_plugin("pylc.writes", grants=grants)
+
+
+@pytest.mark.parametrize(
+    "load",
+    [
+        lambda db, grants: db.load_python_plugin(WRITES, "pylc_mod", grants=grants),
+        lambda db, grants: db.session().load_python_plugin(
+            WRITES, "pylc_mod", grants=grants
+        ),
+        _load_decorated,
+        lambda db, grants: db.load_rhai_plugin(RHAI_WRITES, grants=grants),
+    ],
+    ids=["python", "python-session", "decorators", "rhai"],
+)
+def test_a_write_procedure_needs_its_grant(load):
+    """The missing grant is a fault of the call, with the same type everywhere."""
+    db = uni_db.Uni.temporary()
+    with pytest.raises(uni_db.UniInvalidArgumentError, match="ProcedureWrites"):
+        load(db, ["Procedure"])
+    outcome = load(db, ["Procedure", "ProcedureWrites"])
+    assert outcome["procedures_registered"] == ["pylc.writes.put"]
+
+
 def test_async_plugins_and_remove():
     async def run():
         db = await uni_db.AsyncUni.temporary()
