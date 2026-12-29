@@ -1,6 +1,6 @@
 # uni-pydantic OGM Reference
 
-**Package:** `uni-pydantic` v7.0.2 — Pydantic v2 Object-Graph Mapping for Uni.
+**Package:** `uni-pydantic` v7.1.0 — Pydantic v2 Object-Graph Mapping for Uni.
 
 ---
 

@@ -862,7 +862,7 @@ This holds them to the constraints of `Paper`. A relationship cannot change its 
 
 ## Known issues
 
-Both are in the storage library that 7.0.0 uses, and are fixed in later versions of it. They hold for 7.0.1 and 7.0.2 as well, which use the same version.
+Both are in the storage library that 7.0.0 uses, and are fixed in later versions of it. They hold for 7.0.1 and 7.1.0 as well, which use the same version.
 
 - **A sparse-vector property that some rows lack can become unreadable after a compaction.** It happened in 2 of 5 runs of one test workload. The stored data is intact, and later versions of the storage library read it.
 - **Reading a column that holds few distinct, very large values (around a megabyte each) can reserve far more address space than the data takes**: 12.6 GB in one test, for a store of 6 MiB. Little of it is used, 30 to 160 MiB in our tests. The read fails only where the system refuses so large a request, for example under a limit on virtual memory.

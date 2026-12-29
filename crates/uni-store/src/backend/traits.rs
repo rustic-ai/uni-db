@@ -633,7 +633,7 @@ pub trait StorageBackend: Send + Sync + 'static {
     /// # Errors
     ///
     /// Never.
-    #[deprecated(since = "7.0.2", note = "no table has a staging copy; it does nothing")]
+    #[deprecated(since = "7.1.0", note = "no table has a staging copy; it does nothing")]
     async fn recover_staging(&self, _table_name: &str) -> Result<()> {
         Ok(())
     }

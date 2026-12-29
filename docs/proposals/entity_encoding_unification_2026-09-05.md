@@ -1,6 +1,6 @@
 # Unifying the two entity encodings
 
-> **State on 2026-12-29:** Shipped in 4.0.0. Since 7.0.2 a map is an element only as the engine itself writes one.
+> **State on 2026-12-29:** Shipped in 4.0.0. Since 7.1.0 a map is an element only as the engine itself writes one.
 
 Status: **The query layer is unified as of 2026-09-05.** Every decode site in
 `uni-query`, including the two the mutation pipeline was thought to require,

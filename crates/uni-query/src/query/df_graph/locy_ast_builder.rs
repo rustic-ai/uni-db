@@ -190,7 +190,7 @@ pub(super) fn build_row_filter(
 /// [`LocyError`] when a property map does not evaluate, or an endpoint of a
 /// `MERGE` is not bound to a node.
 #[deprecated(
-    since = "7.0.2",
+    since = "7.1.0",
     note = "it evaluates without the program's parameters; run the program through a session or \
             transaction. It is removed in 8.0.0"
 )]

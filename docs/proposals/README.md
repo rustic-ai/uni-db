@@ -34,7 +34,7 @@ Each file starts with its state. When a proposal ships, update that line and mov
 | [Documentation synchronization review — 2026-10-27](documentation_sync_2026_10_27.md) | Shipped in 5.0.0. |
 | [Duplication / dead-code / simplification audit — 2026-07-30](dup_dead_simplify_audit_2026-07-30.md) | Partly carried out in 3.2.0 and 3.3.0; the rest was dropped or taken over by `cleanup_sweep_2026-07-31.md`. |
 | [Proposal: Capability-based embedding alias model (fixes #129 + #130)](embedding_alias_capability_model.md) | Shipped in 2.5.0. |
-| [Unifying the two entity encodings](entity_encoding_unification_2026-09-05.md) | Shipped in 4.0.0. Since 7.0.2 a map is an element only as the engine itself writes one. |
+| [Unifying the two entity encodings](entity_encoding_unification_2026-09-05.md) | Shipped in 4.0.0. Since 7.1.0 a map is an element only as the engine itself writes one. |
 | [Fail-open remediation: the workspace remainder — plan — 2026-09-06](fail_open_workspace_remediation_2026-09-06.md) | Shipped in 4.0.0. |
 | [Remaining follow-up triage — 2026-10-25](followup_triage_2026_10_25.md) | The corrections shipped in 5.0.0. Issue #317 is open. |
 | [GraphCompute × uniscape stepped-dynamics — requirements analysis and design response](graphcompute_dynamics_requirements_response_2026-07-25.md) | Shipped in 3.2.0. Open: one output row for each node that a program creates (§50). |
@@ -75,7 +75,7 @@ Each file starts with its state. When a proposal ships, update that line and mov
 | [Systematic fix/enhancement plan: Python plugin ABI gaps (issue #150 and beyond)](python_plugin_abi_gaps_2026-07-16.md) | Shipped in 3.2.0. |
 | [Uni review corrections](review_fixes_2026_10_26.md) | Shipped in 5.0.0. |
 | [Uni correctness and performance triage](review_triage_2026_10_26.md) | The findings were fixed in 5.0.0; see `review_fixes_2026_10_26.md`. |
-| [RFC: 7.0.2, the 29 reproduced bugs and the classes behind them](rfc_7_0_2_correctness_2026_12_28.md) | Carried out in 7.0.2 (not released yet). What it leaves for 8.0.0 is open. |
+| [RFC: 7.0.2, the 29 reproduced bugs and the classes behind them](rfc_7_0_2_correctness_2026_12_28.md) | Carried out, as 7.1.0 (not released yet). What it leaves for 8.0.0 is open. |
 | [Sparse Vectors (SPLADE / learned-sparse) — Storage, Indexing & Hybrid Retrieval](sparse_vectors_splade.md) | Shipped in 2.4.0, first published as 2.4.1. |
 | [Test Harness Track — Plan of Action](test_harness_track_poa_2026-08-24.md) | Carried out in 4.0.0; what is left is in `test_harness_track_e_poa_2026-08-25.md`. |
 | [Landing plan — `fix/unlabelled-source-narrowing`, 2026-09-14](unlabelled_source_branch_landing_2026-09-14.md) | Landed; shipped in 4.0.0. |

@@ -1,6 +1,6 @@
 # Python API Reference
 
-Reference for the `uni_db` Python bindings (v7.0.2), by task. [Python Symbols](python-api-symbols.md)
+Reference for the `uni_db` Python bindings (v7.1.0), by task. [Python Symbols](python-api-symbols.md)
 lists every class and method with its signature, [Errors](errors.md) every exception. All operations go through the **Session** (reads, Locy) or **Transaction** (writes, bulk loading) obtained from a `Uni` instance.
 
 ## Installation

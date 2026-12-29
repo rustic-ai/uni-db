@@ -28,7 +28,7 @@ So a correction may change results in any release. Pin the exact version in prod
 
 | Version | Date | Main change |
 |---|---|---|
-| [7.0.2](https://github.com/rustic-ai/uni-db/blob/main/docs/release_notes/RELEASE_NOTES_7.0.2.md) | not released yet | Corrects wrong answers and lost or stale rows; mends stores at the first open |
+| [7.1.0](https://github.com/rustic-ai/uni-db/blob/main/docs/release_notes/RELEASE_NOTES_7.1.0.md) | not released yet | Corrects wrong answers and lost or stale rows; mends stores at the first open |
 | [7.0.1](https://github.com/rustic-ai/uni-db/blob/main/docs/release_notes/RELEASE_NOTES_7.0.1.md) | 2026-12-28 | Constraints are checked when the statement ends |
 | [7.0.0](https://github.com/rustic-ai/uni-db/blob/main/docs/release_notes/RELEASE_NOTES_7.0.0.md) | 2026-12-27 | Inputs are honored or refused; stricter constraints; authorization of every statement |
 | [6.0.0](https://github.com/rustic-ai/uni-db/blob/main/docs/release_notes/RELEASE_NOTES_6.0.0.md) | 2026-11-24 | One writer per store; object stores; indexes on dates, points and map keys |

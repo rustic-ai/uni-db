@@ -1,4 +1,4 @@
-# uni-db 7.0.2
+# uni-db 7.1.0
 
 Changes since [7.0.1](RELEASE_NOTES_7.0.1.md). This release corrects wrong answers and lost or stale rows.
 Some queries return different results than before, and some statements that did nothing are now errors.
@@ -6,7 +6,7 @@ Some queries return different results than before, and some statements that did 
 ## Before you upgrade
 
 - **From 6.x or older**, do the [7.0.0 checklist](RELEASE_NOTES_7.0.0.md#upgrading-what-to-check-first) first
-  (back up, `uni fork check`, apply your schema once), then go straight to 7.0.2. After the first writable open,
+  (back up, `uni fork check`, apply your schema once), then go straight to 7.1.0. After the first writable open,
   6.0.0 and older cannot open the store.
 - **A scheduled `uni.system.ttl_sweep` starts to delete.** Every run failed so far. It deletes the nodes whose
   `__ttl`, in milliseconds since 1970, has passed. Look for it with `CALL uni.periodic.list()` and cancel it if you
@@ -28,7 +28,7 @@ Some queries return different results than before, and some statements that did 
   than later opens: 0.4 s instead of 0.1 s for 200,000 nodes with 20,000 stale rows and a fork, in a local run. A
   read-only open mends nothing. See [Data written by earlier
   releases](#data-written-by-earlier-releases) for what it cannot mend.
-- If an older release writes to the store afterwards, the next open with 7.0.2 does the work again.
+- If an older release writes to the store afterwards, the next open with 7.1.0 does the work again.
 - **Scores to compute again:** those stored from `uni.algo.pagerank`, `closeness`, `louvain`,
   and, on graphs with parallel relationships or self-loops, `nodeSimilarity`, `triangleCount`, `kCore`,
   `maximalCliques` and `bridges`.

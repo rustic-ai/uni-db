@@ -144,7 +144,7 @@ Some wrong values were stored by earlier releases and look like any other value,
 | 4.0.0 to 6.0.0 | Lists of about 1 KB or more stored from a `CALL { }` | [Lists returned by a subquery](https://github.com/rustic-ai/uni-db/blob/main/docs/release_notes/RELEASE_NOTES_7.0.0.md#lists-returned-by-a-subquery) |
 | 6.x and older | Labels whose names differ only in case, and duplicates under `UNIQUE` or `NODE KEY` | [Names that differ only in case](https://github.com/rustic-ai/uni-db/blob/main/docs/release_notes/RELEASE_NOTES_7.0.0.md#names-that-differ-only-in-case) |
 | 6.x and older | Labels whose properties were renamed or dropped: a renamed one can be unreadable until you rename it back and again | [Data loss and durability](https://github.com/rustic-ai/uni-db/blob/main/docs/release_notes/RELEASE_NOTES_7.0.0.md#data-loss-and-durability) |
-| 7.0.1 and older | Stored results of `uni.algo.pagerank`, `closeness`, `louvain` and others; values computed from path lengths or subqueries; relationships that a Locy `DERIVE` wrote | [Data written by earlier releases](https://github.com/rustic-ai/uni-db/blob/main/docs/release_notes/RELEASE_NOTES_7.0.2.md#data-written-by-earlier-releases), with queries |
+| 7.0.1 and older | Stored results of `uni.algo.pagerank`, `closeness`, `louvain` and others; values computed from path lengths or subqueries; relationships that a Locy `DERIVE` wrote | [Data written by earlier releases](https://github.com/rustic-ai/uni-db/blob/main/docs/release_notes/RELEASE_NOTES_7.1.0.md#data-written-by-earlier-releases), with queries |
 
 Then run your application's tests against the upgraded store. From 6.x or older, read [what to check first](https://github.com/rustic-ai/uni-db/blob/main/docs/release_notes/RELEASE_NOTES_7.0.0.md#upgrading-what-to-check-first) in the 7.0.0 notes: most code that breaks, breaks on a point of that list.
 
@@ -163,7 +163,7 @@ cp -a graph.before-upgrade graph
 
 Then open `graph` with the old release. What was written after the upgrade is only in `graph.upgraded`.
 
-From 7.0.2 back to 7.0.1 no copy is needed: 7.0.1 opens a store that 7.0.2 has opened. What it writes there is not repaired until 7.0.2 opens the store again.
+From 7.1.0 back to 7.0.1 no copy is needed: 7.0.1 opens a store that 7.1.0 has opened. What it writes there is not repaired until 7.1.0 opens the store again.
 
 ## What cannot be undone
 

@@ -172,7 +172,7 @@ class DocumentationContracts(unittest.TestCase):
 
     def test_install_lines_name_the_major_version(self):
         def wrong(text):
-            return versions.wrong_install_lines("7.0.2", {"a.md": text})
+            return versions.wrong_install_lines("7.1.0", {"a.md": text})
 
         right = """
 uni-db = "7"

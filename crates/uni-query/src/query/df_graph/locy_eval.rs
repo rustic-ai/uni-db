@@ -26,7 +26,7 @@ use uni_query_functions::similar_to::SimilarToError;
 ///
 /// [`LocyError`] when the expression fails to evaluate.
 #[deprecated(
-    since = "7.0.2",
+    since = "7.1.0",
     note = "it evaluates without the program's parameters; run the program through a session or \
             transaction. It is removed in 8.0.0"
 )]
@@ -74,7 +74,7 @@ pub(super) fn eval_bound_locy(
 ///
 /// [`LocyError`] when the condition fails to evaluate or is not boolean.
 #[deprecated(
-    since = "7.0.2",
+    since = "7.1.0",
     note = "it evaluates without the program's parameters; run the program through a session or \
             transaction. It is removed in 8.0.0"
 )]
@@ -169,7 +169,7 @@ impl<'a> Bindings<'a> {
 ///
 /// [`LocyError`] when the expression fails to evaluate.
 #[deprecated(
-    since = "7.0.2",
+    since = "7.1.0",
     note = "it evaluates without the program's parameters; run the program through a session or \
             transaction. It is removed in 8.0.0"
 )]

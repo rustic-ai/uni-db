@@ -158,7 +158,7 @@ pub trait LocyExecutionContext: DerivedFactSource {
     /// Default implementation returns that store's rows for the rule, falling
     /// back to `lookup_derived()`.
     #[deprecated(
-        since = "7.0.2",
+        since = "7.1.0",
         note = "DERIVE evaluates each clause itself and no longer calls it. It is removed in 8.0.0"
     )]
     async fn lookup_derived_enriched(

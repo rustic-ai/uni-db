@@ -1276,7 +1276,7 @@ impl StorageManager {
     /// As [`Self::new_with_location`].
     #[cfg(feature = "lance-backend")]
     #[deprecated(
-        since = "7.0.2",
+        since = "7.1.0",
         note = "opening a store writes no table; use `new_with_location`"
     )]
     pub async fn new_with_location_opts(

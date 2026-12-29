@@ -1,6 +1,6 @@
 # RFC: 7.0.2, the 29 reproduced bugs and the classes behind them
 
-> **State on 2026-12-29:** Carried out in 7.0.2 (not released yet). What it leaves for 8.0.0 is open.
+> **State on 2026-12-29:** Carried out, and to be released as 7.1.0, not as 7.0.2 as planned here (not released yet). What it leaves for 8.0.0 is open.
 
 - **Date:** 2026-12-28
 - **Baseline:** 7.0.1 (main `017e19e34`)
