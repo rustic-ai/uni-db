@@ -25,6 +25,7 @@ use uni_cypher::ast::{BinaryOp, CypherLiteral, Expr, PatternElement};
 use uni_cypher::locy_ast::{
     LocyBinaryOp, LocyExpr, RuleCondition, RuleOutput, resolve_yield_column_names,
 };
+use uni_cypher::visit::{reads_of, unbound_name};
 use uni_locy::binding_plan::{
     AnchorSource, BindingStep, ClauseBindingPlan, ColumnKind, Exposure, PositionAction, VarSource,
 };
@@ -945,12 +946,18 @@ fn infer_expr_type(expr: &Expr, node_vars: &HashSet<String>) -> DataType {
         // `datetime::duration_component` returns `Value::Int`, so typing these
         // `Float64` made `derived` report `20.0` where the value is `20`.
         //
-        // Restricted to a non-`Variable` object on purpose: `n.days` is an
-        // ordinary node property whose type the schema decides, and a column
-        // that merely happens to be called `days` must not be forced to Int64.
+        // Restricted to a computed object on purpose: `n.days` is an ordinary
+        // node property whose type the schema decides, `n.m.days` may be a key
+        // of a map, and a column that merely happens to be called `days` must
+        // not be forced to Int64.
         Expr::Property(object, prop)
-            if !matches!(object.as_ref(), Expr::Variable(_))
-                && uni_query_functions::datetime::is_duration_accessor(prop) =>
+            if !matches!(
+                object.as_ref(),
+                Expr::Variable(_)
+                    | Expr::Property(..)
+                    | Expr::ArrayIndex { .. }
+                    | Expr::Parameter(_)
+            ) && uni_query_functions::datetime::is_duration_accessor(prop) =>
         {
             DataType::Int64
         }
@@ -1049,7 +1056,7 @@ fn infer_expr_type(expr: &Expr, node_vars: &HashSet<String>) -> DataType {
 
 use super::df_graph::common::build_edge_list_field;
 use super::df_graph::locy_fixpoint::{DerivedScanEntry, DerivedScanRegistry, DerivedScanView};
-use super::planner::{LogicalPlan, QueryPlanner, WhereScope, collect_expr_variables};
+use super::planner::{LogicalPlan, QueryPlanner, WhereScope};
 use super::planner_locy_types::{
     DERIV_EVENT_COL, DERIV_ISNOT_COL_PREFIX, DERIV_ISPROB_COL_PREFIX, DERIV_ISREF_COL_PREFIX,
     FOLD_DISCRIMINATOR_COL_PREFIX, ISNOT_VID_COL_PREFIX, ISPROB_COL_PREFIX, LIN_EVENT_COL,
@@ -2992,7 +2999,7 @@ impl<'a> LocyPlanBuilder<'a> {
         // while the optimisation stopped happening.
         let (pushable, unpushable): (Vec<&Expr>, Vec<&Expr>) = immediate_filter_exprs
             .iter()
-            .partition(|e| expr_vars_all_in_scope(e, &pattern_vars));
+            .partition(|e| reads_pattern_only(e, &pattern_vars, binding));
 
         if !pushable.is_empty() {
             let predicate = combine_with_and(&pushable);
@@ -3833,9 +3840,8 @@ impl<'a> LocyPlanBuilder<'a> {
         {
             let mut criteria = Vec::with_capacity(best_by.items.len());
             for (i, item) in best_by.items.iter().enumerate() {
-                let reads_yield_only = collect_expr_variables(&item.expr)
-                    .iter()
-                    .all(|v| yield_names.contains(v.as_str()));
+                let reads_yield_only =
+                    unbound_name(&item.expr, |name| yield_names.contains(name)).is_none();
                 if reads_yield_only {
                     criteria.push((item.expr.clone(), item.ascending));
                     continue;
@@ -4361,24 +4367,20 @@ fn combine_with_and(exprs: &[&Expr]) -> Expr {
     result
 }
 
-/// Build the join predicate for an IS-reference.
-///
-/// Returns true if `e` or any sub-expression references a variable in `vars`.
-///
-/// Used to partition WHERE conditions into those that can be applied before
-/// IS-ref joins (immediate) vs those that must wait until after (deferred),
-/// when conditions reference IS-ref target variables not yet in the plan.
-/// Every variable `expr` names is already in `vars`.
+/// Whether `expr` reads no variable of the clause but those in `vars`, a
+/// subquery's reads included.
 ///
 /// The gate on handing a conjunct to `plan_where_clause`, which validates
 /// against the pattern's scope and errors on anything outside it. Locy binds
 /// names the Cypher pattern never sees — generator outputs, `ALONG` variables,
 /// columns another clause introduces — so a predicate over one of those belongs
 /// in a `Filter` above the pattern and must not be offered for pushdown.
-fn expr_vars_all_in_scope(expr: &Expr, vars: &[VariableInfo]) -> bool {
-    collect_expr_variables(expr)
-        .iter()
-        .all(|v| is_var_in_scope(vars, v))
+fn reads_pattern_only(expr: &Expr, vars: &[VariableInfo], binding: &ClauseBindingPlan) -> bool {
+    let bound = |name: &str| is_var_in_scope(vars, name);
+    unbound_name(expr, bound).is_none()
+        && reads_of(expr, binding.scope.keys().map(String::as_str))
+            .into_iter()
+            .all(bound)
 }
 
 /// Rename every field of a derived scan's schema with `prefix`.

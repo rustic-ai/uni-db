@@ -462,12 +462,7 @@ async fn rebuild_indexes(storage: &StorageManager, labels: &[String]) -> Result<
     if labels.is_empty() {
         return Ok(());
     }
-    let manager = crate::storage::index_manager::IndexManager::new(
-        storage.base_path(),
-        storage.schema_manager_arc(),
-    )
-    .with_backend(storage.head_backend_arc())
-    .with_read_cut(std::sync::Arc::clone(storage.read_cut()));
+    let manager = storage.rebuild_index_manager();
     for label in labels {
         // A vector index the storage engine refuses does not undo the restore:
         // it is recorded `Stale`, and searches compare the rows.

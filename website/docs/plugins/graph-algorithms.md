@@ -242,7 +242,7 @@ Operands are handles (opaque integers) and small scalars. **No vertex data cross
 | `graph` | The bound graph handle (in-process loaders; sandboxed guests get it in their args). |
 | `graph_named(name)` | The handle of a pre-declared [named scope](#more-than-one-graph-named-scopes) (in-process loaders; sandboxed guests get the scope handles in their `graphs` map). |
 | `vertex_count` / `edge_count` | Scalar counts. |
-| `degrees(g, dir)` | `[V]` degree map, `"out"`, `"in"`, or `"both"` (the union of out+in edges). `"both"` requires a projection built with `includeReverse: true` — see [Direction `both`](#direction-both). |
+| `degrees(g, dir)` | `[V]` degree map, `"out"`, `"in"`, or `"both"` (the union of out+in edges). `"in"` and `"both"` require a projection built with `includeReverse: true` — see [Direction `both`](#direction-both). |
 | `vertex_ids(g)` | `[V]` map of each vertex's own slot id — the initializer for label-propagation-style algorithms. |
 | `node_property(g, name)` | `[V]` column materialized from a stored vertex property. |
 | `edge_property(g, name)` / `edge_weights(g)` | `[E]` columns in CSR out-edge order. |
@@ -408,7 +408,7 @@ quietly misleading you.
 
 #### Direction `both`
 
-`expand`, `degrees`, and `spmv` accept `dir="both"` — the union of a vertex's out- and in-edges. It is **fail-loud**: `"both"` requires a projection built with `includeReverse: true` (the default for a guest algorithm's projection), and calling it against a projection built with `includeReverse: false` raises a typed error naming `includeReverse`. Build the projection with the reverse adjacency, or use `"out"` / `"in"`. `spmv` with `"both"` is unweighted, because the reverse CSR carries no edge weights.
+`expand`, `degrees`, and `spmv` accept `dir="both"` — the union of a vertex's out- and in-edges. `"in"` and `"both"` are **fail-loud**: they require a projection built with `includeReverse: true` (the default for a guest algorithm's projection), and calling them against a projection built with `includeReverse: false` raises a typed error naming `includeReverse`. Build the projection with the reverse adjacency, or use `"out"`. `spmv` with `"both"` is unweighted, because the reverse CSR carries no edge weights.
 
 ### Edge sets
 

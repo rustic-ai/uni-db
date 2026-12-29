@@ -5,7 +5,7 @@
 
 use crate::algo::algorithms::{Algorithm, PageRank, PageRankConfig};
 use crate::algo::procedure_template::{
-    GenericAlgoProcedure, GraphAlgoAdapter, arg_f64, req_u64, vid_pair_rows,
+    GenericAlgoProcedure, GraphAlgoAdapter, arg_f64, arg_f64_where, req_u64, vid_pair_rows,
 };
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::Result;
@@ -31,7 +31,14 @@ impl GraphAlgoAdapter for PageRankAdapter {
 
     fn to_config(args: Vec<Value>) -> Result<PageRankConfig> {
         Ok(PageRankConfig {
-            damping_factor: arg_f64(&args, 0, "dampingFactor")?,
+            damping_factor: arg_f64_where(
+                &args,
+                0,
+                Self::NAME,
+                "dampingFactor",
+                "between 0 and 1",
+                |d| (0.0..=1.0).contains(&d),
+            )?,
             max_iterations: req_u64(&args, 1, Self::NAME, "maxIterations")? as usize,
             tolerance: arg_f64(&args, 2, "tolerance")?,
         })

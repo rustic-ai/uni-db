@@ -32,7 +32,7 @@ use uni_store::runtime::writer::Writer;
 use uni_store::storage::manager::StorageManager;
 use uni_xervo::runtime::ModelRuntime;
 
-use crate::query::df_graph::{DeadlineClock, GraphExecutionContext, L0Context};
+use crate::query::df_graph::{DeadlineClock, GraphExecutionContext, L0Context, SharedWarnings};
 use crate::query::executor::procedure::ProcedureRegistry;
 
 // Rust guideline compliant
@@ -123,6 +123,9 @@ pub struct QueryProcedureHost {
     /// custom functions and planning environment instead of starting from
     /// built-in defaults.
     parent_executor: Option<Arc<crate::query::executor::Executor>>,
+    /// The surrounding statement's warnings; a list nobody reads where there
+    /// is no statement.
+    warnings: SharedWarnings,
 }
 
 /// `row` with its columns called as in the statement.
@@ -191,6 +194,7 @@ impl QueryProcedureHost {
             writer: None,
             trigger_depth: 0,
             parent_executor: graph_ctx.parent_executor().cloned(),
+            warnings: Arc::clone(graph_ctx.warnings()),
         }
     }
 
@@ -221,6 +225,7 @@ impl QueryProcedureHost {
             writer: None,
             trigger_depth: 0,
             parent_executor: None,
+            warnings: SharedWarnings::default(),
         }
     }
 
@@ -258,6 +263,7 @@ impl QueryProcedureHost {
             writer: executor.writer.clone(),
             trigger_depth: 0,
             parent_executor: Some(Arc::new(executor.child())),
+            warnings: Arc::clone(&executor.warnings),
         })
     }
 
@@ -302,6 +308,7 @@ impl QueryProcedureHost {
             writer: None,
             trigger_depth,
             parent_executor: None,
+            warnings: SharedWarnings::default(),
         }
     }
 
@@ -587,6 +594,8 @@ impl QueryProcedureHost {
             // Travels with the commit the query leads to, if any.
             trigger_depth: _,
             parent_executor,
+            // Those of the statement, not of one it runs in turn.
+            warnings: _,
         } = self;
         // A child of the statement's executor has the database's configuration
         // (`strict_schema`, the file sandbox, every limit), its custom functions
@@ -724,6 +733,11 @@ impl QueryProcedureHost {
             )?;
         }
         Ok(entry)
+    }
+
+    /// Records a warning of the surrounding statement, once.
+    pub(crate) fn push_warning(&self, warning: crate::types::QueryWarning) {
+        crate::query::df_graph::push_warning(&self.warnings, warning);
     }
 
     /// Check whether the query has timed out or been cancelled.

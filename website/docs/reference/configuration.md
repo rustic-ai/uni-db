@@ -234,7 +234,7 @@ pub struct UniConfig {
 | `execution_batch_size` | rows | `None` (8,192) | Rows per batch inside the query engine. Never changes results; smaller values bound per-batch memory |
 | `max_frontier_size` | count | 1,000,000 | Vertices a variable-length traversal may hold in one BFS frontier. Past it the search stops and the query carries a warning that its results are incomplete |
 | `auto_flush_threshold` | count | 10,000 | Mutations triggering auto-flush |
-| `auto_flush_interval` | duration | 5s | Time-based flush interval (None to disable) |
+| `auto_flush_interval` | duration | 5s | Time-based flush interval (`None` to disable) |
 | `auto_flush_min_mutations` | count | 1 | Minimum mutations for time-based flush |
 | `wal_enabled` | bool | true | Enable write-ahead logging |
 | `flush_drain_timeout` | duration | 900s | Max time `flush()` waits for in-flight async flushes to drain. Exceeding it is an **error**, never a silent partial flush |
@@ -264,6 +264,13 @@ pub struct UniConfig {
 | `fork_index_build_threshold` | rows | 10,000 | Min per-fork rows before a fork-local index build |
 | `fork_index_builder_interval` | duration | 30s | Fork index builder poll interval |
 | `disable_fork_index_builder` | bool | false | Skip spawning the fork index builder |
+
+The interval of a background task (`auto_flush_interval`, `compaction.check_interval`,
+`index_rebuild.worker_check_interval`, `fork_sweeper_interval`,
+`fork_index_builder_interval`) must be more than zero and at most a century. Opening a
+database with another value fails with `UniError::InvalidArgument`, which names the
+option. Zero does not mean "off": use `auto_flush_interval: None`,
+`compaction.enabled = false`, `disable_fork_sweeper` or `disable_fork_index_builder`.
 
 ### strict_schema
 

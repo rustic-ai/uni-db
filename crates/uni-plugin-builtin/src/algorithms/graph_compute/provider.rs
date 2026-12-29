@@ -4,7 +4,7 @@
 //! First-party `uni.algo.gcpagerank` — Personalized PageRank via GraphCompute.
 //!
 //! This provider dogfoods the GraphCompute kernel catalog end to end through the
-//! `CALL` dispatch path (proposal §8 Phase 1 exit / §9.4 E-1). Unlike the pregel
+//! `CALL` dispatch path (proposal §8 Phase 1 exit / §9.4 E-1). Unlike
 //! `uni.algo.pagerank`, it never touches the CSR directly: it projects a graph
 //! into an [`AlgoSession`], then drives [`personalized_pagerank`] purely through
 //! the [`GraphCompute`] trait — exactly the surface
@@ -28,6 +28,7 @@ use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::scalar::ScalarValue;
 use uni_common::core::id::Vid;
+use uni_common::options::{OptionError, OptionErrorKind};
 use uni_plugin::FnError;
 use uni_plugin::traits::algorithm::{
     AlgorithmContext, AlgorithmProvider, AlgorithmSignature, GraphProjectionSpec,
@@ -39,8 +40,10 @@ use super::first_party::personalized_pagerank;
 use super::graph_compute_slice_req;
 use super::session::{AlgoSession, GraphCompute};
 use super::{Arena, WorkBudget};
-use crate::algorithms::bridge::AlgorithmHostBridge;
+use crate::algorithms::bridge::{AlgorithmHostBridge, read_provider_args, refused_option};
 
+/// The name in refusals.
+const PROCEDURE: &str = "uni.algo.gcpagerank";
 /// Default damping factor when the CALL omits `alpha`.
 const DEFAULT_ALPHA: f64 = 0.85;
 
@@ -65,7 +68,7 @@ fn gcpagerank_args() -> Vec<NamedArgType> {
             names: uni_plugin::traits::procedure::ArgNames::Nothing,
             ty: ArgType::Primitive(arrow_schema::DataType::Float64),
             default: Some(ScalarValue::Float64(Some(DEFAULT_ALPHA))),
-            doc: "Damping factor in [0, 1); defaults to 0.85.".to_owned(),
+            doc: "Damping factor from 0 to 1; defaults to 0.85.".to_owned(),
         },
         NamedArgType {
             name: "config".into(),
@@ -124,6 +127,23 @@ impl GraphComputePageRankProvider {
     }
 }
 
+/// Refuses a config key that names no part of a projection.
+///
+/// The projection parser leaves such keys to the algorithm, and this one reads
+/// none: `maxIterations`, say, was accepted and ignored.
+fn refuse_other_keys(cfg: &serde_json::Map<String, serde_json::Value>) -> Result<(), FnError> {
+    let known = GraphProjectionSpec::CONFIG_KEYS;
+    match cfg.keys().find(|key| !known.contains(&key.as_str())) {
+        None => Ok(()),
+        Some(key) => Err(refused_option(OptionError::new(
+            PROCEDURE,
+            Some(key),
+            OptionErrorKind::Unknown,
+            format!("unknown option '{key}'; accepted: {}", known.join(", ")),
+        ))),
+    }
+}
+
 /// Parses the positional `config_json` array into `(seeds, alpha, spec)`.
 fn parse_config(config_json: &str) -> Result<(Vec<Vid>, f64, GraphProjectionSpec), FnError> {
     let args: Vec<serde_json::Value> = serde_json::from_str(config_json)
@@ -148,10 +168,10 @@ fn parse_config(config_json: &str) -> Result<(Vec<Vid>, f64, GraphProjectionSpec
         _ => return Err(FnError::new(0x802, "gcpagerank: missing sourceVid arg")),
     };
 
-    let alpha = match args.get(1) {
-        Some(serde_json::Value::Number(n)) => n.as_f64().unwrap_or(DEFAULT_ALPHA),
-        _ => DEFAULT_ALPHA,
-    };
+    let alpha = read_provider_args(PROCEDURE, &["alpha"], args.get(1..2).unwrap_or(&[]), |o| {
+        Ok(o.take_in::<f64, _>("alpha", 0.0..=1.0)?
+            .unwrap_or(DEFAULT_ALPHA))
+    })?;
 
     // Native-mode projection knobs (nodeLabels / edgeTypes / weightProperty)
     // parsed by the shared source-of-truth parser so the knob names cannot
@@ -161,11 +181,20 @@ fn parse_config(config_json: &str) -> Result<(Vec<Vid>, f64, GraphProjectionSpec
     // an unused in-CSR.
     let mut spec = match args.get(2) {
         Some(serde_json::Value::Object(cfg)) => {
-            GraphProjectionSpec::reject_scopes(cfg, "uni.algo.gcpagerank")?;
+            GraphProjectionSpec::reject_scopes(cfg, PROCEDURE)?;
+            refuse_other_keys(cfg)?;
             GraphProjectionSpec::from_config_object(cfg)
                 .map_err(|e| FnError::new(0x802, e.to_string()).with_cause(e))?
         }
-        _ => GraphProjectionSpec::default(),
+        None | Some(serde_json::Value::Null) => GraphProjectionSpec::default(),
+        Some(other) => {
+            return Err(refused_option(OptionError::new(
+                PROCEDURE,
+                None,
+                OptionErrorKind::NotAMap,
+                format!("the config argument must be a map, got {other}"),
+            )));
+        }
     };
     spec.include_reverse = false;
     // First-party provider: keep the ergonomic whole-graph default (G9 opt-in).

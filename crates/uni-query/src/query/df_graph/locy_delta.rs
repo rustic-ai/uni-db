@@ -15,11 +15,15 @@ use uni_common::semantics::{equals, push_key};
 use uni_common::value::EntityRef;
 use uni_cypher::ast::Expr;
 use uni_cypher::locy_ast::RuleCondition;
+use uni_cypher::visit::{reads_of, reads_only, unbound_name};
 use uni_locy::binding_plan::{BindingStep, ClauseBindingPlan, Exposure, PositionAction, VarSource};
 use uni_locy::types::{CompiledClause, CompiledRule};
 use uni_locy::{FactRow, LocyError};
 
-use super::locy_eval::{eval_condition, eval_locy_expr, record_batches_to_locy_rows};
+use super::locy_ast_builder::{FILTER_ROW_INDEX, FILTER_ROWS_PARAM, build_row_filter};
+use super::locy_eval::{
+    Bindings, eval_bound_condition, eval_bound_locy, record_batches_to_locy_rows,
+};
 use super::locy_traits::DerivedFactSource;
 
 /// The key of a tuple of key column values (see [`extract_key`]).
@@ -453,6 +457,65 @@ impl SemiJoinPrefilter {
     }
 }
 
+/// The most rows one query of [`rows_matching`] carries: as for a batched
+/// DERIVE, the `UNWIND` list size the planner turns into an id filter.
+const FILTER_ROWS: usize = 10_000;
+
+/// The rows a condition with a subquery or a pattern comprehension holds for.
+///
+/// A row does not hold what such a condition reads, so the graph answers it
+/// ([`build_row_filter`]).
+async fn rows_matching(
+    condition: &Expr,
+    rows: Vec<FactRow>,
+    plan: &ClauseBindingPlan,
+    fact_source: &dyn DerivedFactSource,
+) -> Result<Vec<FactRow>, LocyError> {
+    if rows.is_empty() {
+        return Ok(rows);
+    }
+    // The variables of the clause wherever they stand, and each exposed value
+    // column read outside a subquery. In a subquery, a name that only a
+    // reference exposes is one of its own, as the binding plan takes it.
+    let mut names = reads_of(condition, plan.scope.keys().map(String::as_str));
+    names.extend(
+        plan.exposure
+            .keys()
+            .map(String::as_str)
+            .filter(|name| unbound_name(condition, |read| read != *name).is_some()),
+    );
+    names.retain(|name| rows[0].contains_key(*name));
+
+    let mut kept = Vec::with_capacity(rows.len());
+    for chunk in rows.chunks(FILTER_ROWS) {
+        let (query, carried) = build_row_filter(condition, &names, chunk);
+        let mut params = fact_source.params().clone();
+        params.insert(FILTER_ROWS_PARAM, carried);
+        let batches = fact_source.execute_read(query, &params).await?;
+        let mut holds = vec![false; chunk.len()];
+        for answer in record_batches_to_locy_rows(&batches)? {
+            let index = match answer.get(FILTER_ROW_INDEX) {
+                Some(Value::Int(index)) => usize::try_from(*index).ok(),
+                _ => None,
+            };
+            let Some(held) = index.and_then(|index| holds.get_mut(index)) else {
+                return Err(LocyError::EvaluationError {
+                    message: format!("internal error: a row filter returned {answer:?}"),
+                });
+            };
+            *held = true;
+        }
+        kept.extend(
+            chunk
+                .iter()
+                .zip(holds)
+                .filter(|(_, holds)| *holds)
+                .map(|(row, _)| row.clone()),
+        );
+    }
+    Ok(kept)
+}
+
 /// Resolve a clause by executing its MATCH pattern and applying IS-ref joins in memory.
 ///
 /// Replaces the serialize-UNWIND-execute round-trip EXPLAIN Mode B used. The
@@ -460,8 +523,8 @@ impl SemiJoinPrefilter {
 /// evaluator decides: the WHERE conjuncts over MATCH variables run in the
 /// MATCH, then the plan's steps run in order — a positive IS reference as an
 /// in-memory semi-join that binds the plan's binders and tests its tests, a
-/// filter over the names bound so far, a negation as an anti-join over the
-/// KEY positions it compares. So EXPLAIN agrees with evaluation in every
+/// filter over the names bound so far (by a query when it holds a subquery), a
+/// negation as an anti-join over the KEY positions it compares. So EXPLAIN agrees with evaluation in every
 /// conjunct order (issue #300). ALONG expressions are evaluated last, `prev`
 /// reading the plan's recursive reference.
 ///
@@ -490,6 +553,8 @@ pub async fn resolve_clause_with_is_refs(
             }),
         }
     };
+
+    let params = fact_source.params();
 
     // Execute base MATCH query with the conjuncts over MATCH variables.
     let match_safe = plan
@@ -530,9 +595,14 @@ pub async fn resolve_clause_with_is_refs(
             }
             BindingStep::Filter(index) => {
                 let expr = condition(index)?;
+                if !reads_only(expr, |_| true) {
+                    rows = rows_matching(expr, rows, plan, fact_source).await?;
+                    continue;
+                }
                 let mut kept = Vec::with_capacity(rows.len());
                 for row in rows {
-                    if eval_condition(expr, &row, "rule WHERE")? {
+                    let bindings = Bindings::with_params(&row, params);
+                    if eval_bound_condition(expr, &bindings, "rule WHERE")? {
                         kept.push(row);
                     }
                 }
@@ -584,7 +654,8 @@ pub async fn resolve_clause_with_is_refs(
                 .collect();
 
             for along in &clause.along {
-                let result = eval_locy_expr(&along.expr, &row, Some(&prev_values))?;
+                let bindings = Bindings::with_params(&row, params);
+                let result = eval_bound_locy(&along.expr, &bindings, Some(&prev_values))?;
                 row.insert(along.name.clone(), result);
             }
             new_rows.push(row);

@@ -11,7 +11,6 @@ use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use uni_common::{Result, UniError, Value};
 use uni_cypher::ast::{Expr, Pattern, Query};
-use uni_cypher::locy_ast::RuleOutput;
 use uni_locy::types::CompiledCommand;
 use uni_locy::{
     CommandResult, CompiledProgram, DerivedFactSet, FactRow, LocyCompileError, LocyConfig,
@@ -1473,7 +1472,6 @@ impl<'a> LocyEngine<'a> {
         let native_ctx = NativeExecutionAdapter::new(
             self.db,
             &native_store,
-            &compiled,
             planner.graph_ctx().clone(),
             planner.session_ctx().clone(),
             config.params.clone().into(),
@@ -1885,6 +1883,13 @@ impl<'a> LocyEngine<'a> {
 
         // 11. Build final LocyResult
         let warnings = warnings_slot.read().map(|w| w.clone()).unwrap_or_default();
+        // The program, the states it tried and its commands share one list.
+        let notices = native_ctx
+            .graph_ctx
+            .take_warnings()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
         let mut incomplete = incomplete_slot.read().ok().and_then(|g| g.clone());
         // A re-derivation cut short under `allow_partial` (without it, it
         // already failed the program) is reported with the program's own.
@@ -1924,6 +1929,7 @@ impl<'a> LocyEngine<'a> {
                     cancel: self.cancel.caller_only(),
                     max_memory: self.max_memory,
                     plugins: self.plugins.clone(),
+                    notices: std::sync::Mutex::default(),
                 };
                 Some(uni_locy::LazyDerived::new(
                     left_out.clone(),
@@ -1940,6 +1946,7 @@ impl<'a> LocyEngine<'a> {
             plan_time,
             locy_stats,
             warnings,
+            notices,
             approximate_groups,
             derived_fact_set,
             incomplete,
@@ -2087,6 +2094,7 @@ impl<'a> LocyEngine<'a> {
             store,
             plan_time,
             warnings: warnings_slot.read().map(|w| w.clone()).unwrap_or_default(),
+            query_warnings: planner.graph_ctx().take_warnings(),
             approximate: approximate_slot
                 .read()
                 .map(|a| a.clone())
@@ -2102,6 +2110,8 @@ struct StrataRun {
     /// Time spent building the logical plan.
     plan_time: Duration,
     warnings: Vec<RuntimeWarning>,
+    /// The warnings a Cypher statement would give for the same reads.
+    query_warnings: Vec<uni_query::QueryWarning>,
     /// Rules whose groups fell back to approximate probabilities.
     approximate: HashMap<String, Vec<String>>,
     /// How the run was cut short, when it was: only under `allow_partial`,
@@ -2278,7 +2288,6 @@ struct HypotheticalBaseline {
 struct NativeExecutionAdapter<'a> {
     db: &'a crate::api::UniInner,
     native_store: &'a uni_query::query::df_graph::DerivedStore,
-    compiled: &'a CompiledProgram,
     /// Execution contexts from the fixpoint planner for columnar query execution.
     graph_ctx: Arc<uni_query::query::df_graph::GraphExecutionContext>,
     session_ctx: Arc<parking_lot::RwLock<datafusion::prelude::SessionContext>>,
@@ -2370,7 +2379,6 @@ impl<'a> NativeExecutionAdapter<'a> {
     fn new(
         db: &'a crate::api::UniInner,
         native_store: &'a uni_query::query::df_graph::DerivedStore,
-        compiled: &'a CompiledProgram,
         graph_ctx: Arc<uni_query::query::df_graph::GraphExecutionContext>,
         session_ctx: Arc<parking_lot::RwLock<datafusion::prelude::SessionContext>>,
         params: uni_common::Params,
@@ -2381,7 +2389,6 @@ impl<'a> NativeExecutionAdapter<'a> {
         Self {
             db,
             native_store,
-            compiled,
             graph_ctx,
             session_ctx,
             params,
@@ -2424,7 +2431,7 @@ impl<'a> NativeExecutionAdapter<'a> {
     /// is not (or without a budget).
     fn budget_spent(&self) -> Option<LocyError> {
         let (start, limit) = self.budget?;
-        (Instant::now() >= start + limit).then(|| self.timeout_error())
+        (start.elapsed() >= limit).then(|| self.timeout_error())
     }
 
     /// The `Timeout` the program's budget reports: its elapsed time and
@@ -2481,7 +2488,11 @@ impl<'a> NativeExecutionAdapter<'a> {
             free_names: self.free_names.clone(),
             ..StatementRun::new("<locy>", params)
         };
-        self.db.run_ast(ast, run).await
+        let result = self.db.run_ast(ast, run).await?;
+        for warning in result.warnings() {
+            self.graph_ctx.push_warning(warning.clone());
+        }
+        Ok(result)
     }
 
     /// How many mutations the buffer the commands write to has taken.
@@ -2604,6 +2615,10 @@ impl<'a> NativeExecutionAdapter<'a> {
 
 #[async_trait]
 impl DerivedFactSource for NativeExecutionAdapter<'_> {
+    fn params(&self) -> &uni_common::Params {
+        &self.params
+    }
+
     fn lookup_derived(&self, rule_name: &str) -> std::result::Result<Vec<FactRow>, LocyError> {
         let batches = self
             .native_store
@@ -2629,7 +2644,18 @@ impl DerivedFactSource for NativeExecutionAdapter<'_> {
         pattern: &Pattern,
         where_conditions: &[Expr],
     ) -> std::result::Result<Vec<RecordBatch>, LocyError> {
-        let query = build_match_return_query(pattern, where_conditions);
+        self.execute_read(
+            build_match_return_query(pattern, where_conditions),
+            &self.params,
+        )
+        .await
+    }
+
+    async fn execute_read(
+        &self,
+        query: Query,
+        params: &uni_common::Params,
+    ) -> std::result::Result<Vec<RecordBatch>, LocyError> {
         // The program's environment (its catalog providers and parameters),
         // over the current schema.
         let logical_plan = self
@@ -2651,7 +2677,7 @@ impl DerivedFactSource for NativeExecutionAdapter<'_> {
         // Use the fixpoint planner's execution contexts directly via execute_subplan.
         uni_query::query::df_graph::common::execute_subplan(
             &logical_plan,
-            &self.params,
+            params,
             &HashMap::new(),
             effective_ctx,
             &self.session_ctx,
@@ -2680,56 +2706,6 @@ impl DerivedFactSource for NativeExecutionAdapter<'_> {
 
 #[async_trait]
 impl LocyExecutionContext for NativeExecutionAdapter<'_> {
-    /// A DERIVE rule's facts are its body re-run now — the fixpoint does not
-    /// evaluate DERIVE rules — through [`resolve_clause_with_is_refs`]: the
-    /// MATCH through [`DerivedFactSource::execute_pattern`] (which reads the
-    /// adapter's current `locy_l0`, the hypothetical overlay inside ASSUME),
-    /// then each IS reference as a semi-join, filter or anti-join over
-    /// `derived_store`, in the clause's binding-plan order.
-    ///
-    /// Re-running only the MATCH and its WHERE expressions, as this did,
-    /// dropped every IS reference: `WHERE a IS flag` derived for every `a`, and
-    /// `WHERE a IS reach TO b` derived nothing, since only the reference binds
-    /// `b`. And the referenced facts must be `derived_store`'s, not the
-    /// program's, so that inside ASSUME they are the hypothetical ones.
-    ///
-    /// Any other rule's facts are `derived_store`'s rows, already hydrated by
-    /// whichever evaluation produced that store, in the state it ran in.
-    ///
-    /// [`resolve_clause_with_is_refs`]: uni_query::query::df_graph::locy_delta::resolve_clause_with_is_refs
-    async fn lookup_derived_enriched(
-        &self,
-        rule_name: &str,
-        derived_store: &RowStore,
-    ) -> std::result::Result<Vec<FactRow>, LocyError> {
-        if let Some(rule) = self.compiled.rule_catalog.get(rule_name) {
-            let is_derive_rule = rule
-                .clauses
-                .iter()
-                .all(|c| matches!(c.output, RuleOutput::Derive(_)));
-            if is_derive_rule {
-                let mut all_rows = Vec::new();
-                for clause in &rule.clauses {
-                    all_rows.extend(
-                        uni_query::query::df_graph::locy_delta::resolve_clause_with_is_refs(
-                            clause,
-                            self,
-                            derived_store,
-                            &self.compiled.rule_catalog,
-                            None,
-                        )
-                        .await?,
-                    );
-                }
-                return Ok(all_rows);
-            }
-        }
-        Ok(derived_store
-            .get(rule_name)
-            .map(|relation| relation.rows.clone())
-            .unwrap_or_default())
-    }
-
     async fn execute_cypher_read(
         &self,
         ast: Query,
@@ -2928,6 +2904,11 @@ impl LocyExecutionContext for NativeExecutionAdapter<'_> {
         base_fingerprint(self.db, &self.read_snapshot).map(|b| b.token())
     }
 
+    fn notice(&self, text: String) {
+        self.graph_ctx
+            .push_warning(uni_query::QueryWarning::Other(text));
+    }
+
     fn is_cut_short(&self) -> bool {
         self.rederivation_incomplete.lock().unwrap().is_some()
     }
@@ -3072,12 +3053,16 @@ impl NativeExecutionAdapter<'_> {
             store: native_store,
             plan_time,
             warnings: mut run_warnings,
+            query_warnings,
             approximate,
             incomplete,
         } = engine
             .run_strata_native(&strata_only, config, reused, tracker.clone())
             .await
             .map_err(uni_error_to_locy)?;
+        for warning in query_warnings {
+            self.graph_ctx.push_warning(warning);
+        }
         if let Some(log) = &self.phase_log {
             let rules = native_store.rule_names().count();
             let facts = native_store
@@ -4137,6 +4122,8 @@ struct SnapshotMaterializer {
     /// The plugin context the evaluation ran under, re-installed for the
     /// derivation.
     plugins: uni_query::PluginContext,
+    /// What the derivation had to say.
+    notices: std::sync::Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -4184,10 +4171,15 @@ impl uni_locy::DerivedMaterializer for SnapshotMaterializer {
         let result = whole(&self.state_seen, self.plugins.scope(run).await)?;
         let mut inner = result.into_inner();
         let warnings = std::mem::take(&mut inner.warnings);
+        *self.notices.lock().unwrap() = inner.notices();
         Ok(uni_locy::Materialized {
             facts: inner.into_evaluated_rules(),
             warnings,
         })
+    }
+
+    fn notices(&self) -> Vec<String> {
+        self.notices.lock().unwrap().clone()
     }
 }
 
@@ -4200,6 +4192,7 @@ fn build_locy_result(
     plan_time: Duration,
     mut orchestrator_stats: LocyStats,
     warnings: Vec<RuntimeWarning>,
+    notices: Vec<String>,
     approximate_groups: HashMap<String, Vec<String>>,
     derived_fact_set: Option<DerivedFactSet>,
     incomplete: Option<uni_common::LocyIncomplete>,
@@ -4221,7 +4214,7 @@ fn build_locy_result(
     orchestrator_stats.derived_nodes = derived_facts;
     orchestrator_stats.evaluation_time = evaluation_time;
 
-    let mut inner = uni_locy::LocyResult::with_derived(derived);
+    let mut inner = uni_locy::LocyResult::with_derived(derived).with_notices(notices);
     inner.stats = orchestrator_stats;
     inner.command_results = command_results;
     inner.warnings = warnings;

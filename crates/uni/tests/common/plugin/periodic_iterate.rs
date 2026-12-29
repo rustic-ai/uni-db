@@ -295,13 +295,16 @@ async fn a_writing_driver_is_refused() -> Result<()> {
 async fn periodic_list_yields_through_cypher() -> Result<()> {
     let db = Uni::temporary().build().await?;
     db.session()
-        .run("CALL uni.periodic.schedule('test.job', 'manual', '') YIELD registered")
+        .run(
+            "CALL uni.periodic.schedule('uni.system.compaction', 'periodic', '3600') \
+             YIELD registered",
+        )
         .await?;
     let rows = db
         .session()
         .query(
             "CALL uni.periodic.list() YIELD qname, status, consecutive_failures \
-             WHERE qname = 'test.job' RETURN consecutive_failures AS c",
+             WHERE qname = 'uni.system.compaction' RETURN consecutive_failures AS c",
         )
         .await?;
     assert_eq!(rows.rows().len(), 1);

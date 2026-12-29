@@ -163,6 +163,10 @@
   (`lance_directory`). Through any other, Lance writes the ref into a
   percent-encoded copy of the table's path first: beside the table, under a name
   that may be too long. A ref has `fork::MAX_REF` bytes at most.
+- **Never make a table's name from another's** (`{table}_copy`): it is the name
+  of another label's table. The table of label `X_staging` was dropped as an old
+  copy of that of `X`. Rule `file-name` checks it. An index name that starts with
+  `__lance` is the storage engine's (`Schema::index_name_clash` refuses it).
 - **A file or ref never needs the whole name.** Long ones are cut behind a hash
   (`table_names::cut`), so `table_of` knows only names asked for before: call
   `StorageManager::learn_file_names` with the names you compare a listing with.
@@ -174,12 +178,51 @@
   its previous state. `check_source_patterns.py` (rules `swallowed-lookup`,
   `silent-default`) enforces it; an exception needs an allowlist entry with a reason.
 
+## Stored files — invariant
+- **What an open reads is data, and may be damaged.** Parse a file the store keeps
+  beside its tables with `store_utils::parse_stored` (`uni_common::core::stored`),
+  whose error names the file; damage (`DamagedFile`) and a failed read are not the
+  same. Nothing on the open path panics (`check_source_patterns.py`, rule
+  `open-path-panic`), falls back to an older state without a word, or takes an empty
+  file for an absent one. `storage::damaged_small_files` damages every file it finds
+  in a store: a new kind of file is covered, and has to pass.
+- **A manifest is synced before `latest` names it** (`SnapshotManager::sync_manifest`).
+- **What records that a repair of stored rows is done is a `StoreMark`**, never an
+  ordinary writer feature: every save stamps those, also one before the repair ran,
+  and `register_missing_uids` was skipped for good that way. Only the finished repair
+  publishes its mark (`StorageManager::publish_repaired`). Repairs at open live in
+  `uni-store/src/storage/repairs.rs`; one may run twice, writes nothing on a read-only
+  handle, and does not run where the damage cannot be.
+
 ## Plugin calls — invariant
 - **`uni_plugin::call` alone decides** how many arguments a call takes, what an
   omitted one is and what a null does; `uni_plugin::convert` decides what a value
   converts to. A new call path uses both, and never checks a count or skips a null
   itself. A declared field nothing reads is wired or removed, never discarded with
   `let _ = &value.field;` (`check_source_patterns.py`, rule `discarded-field`).
+- **A qualified name given as text is matched as a whole** (`QName::same_name`) **or
+  through `QName::candidate_splits`**, never split at its last dot and compared by
+  parts: `uni.system.ttl_sweep` is registered as `uni` + `system.ttl_sweep`. A name
+  that nothing provides is refused where it is given. `check_source_patterns.py`
+  (rule `name-split`) lists the sites that take a name apart.
+
+## Waits and intervals a caller chooses — invariant
+- **Never add a caller's duration to the present instant, or start a timer with it,
+  as it is.** `Instant + Duration` panics where the clock ends, a timer on zero too;
+  in a background task nobody sees it. Take `uni_common::deadline::bounded_wait` or
+  `deadline_after`; refuse an impossible interval in `UniConfig::unsupported_option`,
+  and give a new interval a line in `accepted_inputs::config_durations`.
+  `check_source_patterns.py` (rule `user-wait`) lists the timers.
+
+## Answers that a bound cuts — invariant
+- **A bound that cuts an answer tells the statement, or is an error; the log alone is
+  not enough.** An algorithm calls `uni_algo::algo::notices::notice`, an operator
+  `GraphExecutionContext::push_warning`, a Locy command `LocyExecutionContext::notice`;
+  the text names the option to raise. Look for one row more than the bound, so that an
+  answer of exactly that many does not warn. `check_source_patterns.py` (rule
+  `answer-bound`) wants a line in `scripts/ci/answer_bounds.txt` for each constant.
+- **An `AlgoProcedure` is run with `execute_with_notices`**, and the notices are read
+  when its stream has ended.
 
 ## PROFILE metrics — invariant
 - **Every custom `ExecutionPlan` is metered, and unmeasured is `None`.** `execute`
@@ -254,6 +297,10 @@
   CypherValue codec bytes, never as JSON in `LargeBinary`.
 - **The column's `CellType` or the codec's tag decides what a cell is.** Map keys
   and text never do: a path is recognised by its exact struct layout only.
+- **A map is an element only as the engine itself writes one**, `_vid` with
+  `_labels` or `_eid` with a type or an endpoint: ask `Value::entity_ref`, and add
+  no other spelling (`_id`, `eid`, `src`, text ids). Hide reserved names only from an
+  element's keys. `arch_entity_identity` counts the sites that read these fields.
 - **What a target cannot hold is a typed error**, never null, text or a default.
 - **A null is an Arrow null**, never an encoded null cell. Stores up to 6.0.0
   hold such cells; `columnar_scan` reads them as null.
@@ -297,8 +344,17 @@
   table (`find`, `is_function`, `is_aggregate`, `result_type`, `check_arity`); never
   list names elsewhere (rule `function-dispatch`). `uni_plugin::call` words the
   refusal of a wrong number of arguments for built-ins and plugins alike.
+- **What varies between two calls says `functions::is_repeatable`.** A plan that is
+  kept holds no value of such a function: a `LIMIT` over `rand()` stays a
+  `CountExpr::Param`, drawn by each execution.
 - **Evaluate an expression for a row with `row_eval::eval` over a `RowEnv`.** Only
   the executor walks by itself, and answers each node with `row_eval::node`.
+- **A null or a wrong type means the same in a column as in a row.** A UDF of a
+  Cypher function calls the row function; it has no match on types of its own. A
+  list expression takes its list through `df_graph::common::loop_lists`, all others
+  through `row_eval::node::elements`; `node::is_absent` says what is a null entity.
+  An omitted argument is `None`, never a null. A new function needs a line in the
+  matrix of `value_semantics::arguments`.
 - **A condition is `true`, `false`, null or a type error** (`semantics::truth`,
   `as_condition`); never `as_bool().unwrap_or(false)` (rule `silent-truth`).
 - **Read the time with `statement_limits::statement_time`**, not `Utc::now()`.
@@ -317,7 +373,9 @@
   it is still copied, so the batch must stay bounded.
 - **An expression evaluated against an expanded batch copies only the outer columns
   its body reads** (`common::repeat_outer_columns`); an expression that reads the
-  batch by name must have no children, so `outer_column_refs` takes it to read all.
+  batch by name (a subquery, a pattern predicate, `similar_to`) names those columns in
+  `children()` with `common::columns_read_by_name`, a subquery all of them. DataFusion's
+  `CASE` drops every other column, and a subquery without its outer `a` matches any node.
 - **Do not copy a value to look at it.** The row evaluator (`executor/evaluate.rs`)
   answers with `Cow<Value>`; add a new access form beside `Property` and
   `ArrayIndex` with `part`, and a case in `memory::per_row_copies`. Statement
@@ -401,6 +459,10 @@
   main L0. A commit's durability is `WriteAheadLog::flush_commit(ticket)`, its
   own answer; never restore a failed batch wholesale, and log an L0 mutation
   only after it has applied.
+- **A writable open that replays a log calls `Writer::set_aside_torn_wal_tail`
+  before its first write**, primary and fork alike. A segment is a torn tail only
+  while it is the last one; with the next commit behind it, it is damage in the
+  middle and the store no longer opens. A failure to move it fails the open.
 - **A commit no WAL holds must not be lost by a rollback at open.** Use
   `open_unit_keeping` for it (bulk), or make the recovery that completes it record it.
 
@@ -469,6 +531,11 @@
   `Writer::write_vertex_row` carries it into the L0 row (batched for SET/REMOVE
   through `carry_stored_created_at`). Do not stamp an update with `now` when no
   buffer knows the vertex.
+- **A label table holds a live row exactly for the vertices that carry the
+  label.** `MATCH (n:L)` reads that table alone, and so do the writes on what it
+  finds. Whatever changes the labels of a flushed vertex appends a tombstone to
+  the table of every label it left, asked of storage and not of the write set;
+  never make it depend on what else was written in the same window.
 
 ## Expression identity — invariant
 - **An expression is never identified by the text it is shown as.**
@@ -478,6 +545,25 @@
   `Expr::column_name`, which no variable or property can have
   (`check_source_patterns.py`, rule `expression-text`). What an expression above
   an `Aggregate` reads of it goes through `over_groups`.
+
+## What an expression reads — invariant
+- **Ask with a scope: `uni_cypher::visit::reads_of(expr, scope)`**, before a filter
+  is moved, a column dropped or a value folded. `Expr::free_variables` leaves out
+  what a subquery or a pattern comprehension reads and says so in `complete`; its
+  `names` alone moved `EXISTS { (y)-->() }` below the step that binds `y`.
+  `reads_only` asks whether an expression reads nothing else, `unbound_name` finds a
+  name to refuse (`check_source_patterns.py`, rule `free-variables`).
+- **A value with a subquery reads the graph**, whatever it names: it never moves
+  before a write, nor into a scan or a walk.
+
+## Write targets — invariant
+- **A write that cannot be done is an error, never a row that is skipped.** `SET`,
+  `REMOVE`, `DELETE` and the `SET`s of a `MERGE` are checked in the planner by one
+  function each (`validate_set_item`, `validate_remove_item`,
+  `validate_delete_item`), in the body of a `FOREACH` too. The executor takes a
+  target with `property_target` and the properties of a pattern with
+  `pattern_properties` (`check_source_patterns.py`, rule `write-target`). Only a null
+  target is no target.
 
 ## Constraint keys — invariants
 - **`uni_store::runtime::constraints` alone decides which key a row has and
@@ -760,6 +846,8 @@ from each phase for deeper context.
 - **Same-fork sessions share an `Arc<UniInner>`** via `UniInner.fork_inners` (cached as `Weak`). A commit on one session is immediately visible to siblings — preserve this when refactoring `ForkBuilder::build` or `Uni::drop_fork`.
 - **`Uni::drop_fork` must check `inflight_tx_count` before `begin_drop`.** The registry transition to Tombstoned cannot be cleanly rolled back; surfacing `ForkInflightTx` early is the contract. The counter is on `UniInner` and paired with `Transaction::new` / `Transaction::drop` (incremented and decremented unconditionally).
 - **On-the-fly fork dataset creation must keep main empty.** `BranchedBackend::ensure_branch_for_new` materializes an empty parent on `main`, branches from it, then writes the actual batches to the branch. Calling `create_dataset_then_branch` directly with the batches would leak fork data into primary's view.
+- **The postings of inverted and sparse indexes are not branched, and only primary writes them.** An `IndexManager` comes from `StorageManager::index_manager()` or `rebuild_index_manager()` (which may rewrite a table on a fork too), never from `IndexManager::new` (`check_source_patterns.py`, rule `fresh-construction`): one built by hand did not know that it served a fork. No read on a fork uses them either: sparse search and an `ANY(.. IN ..)` filter scan the fork's rows.
+- **A fork's queue of background index rebuilds is its own**, `catalog/forks/{fork_id}/index_rebuild_state.json`; primary's list stays `index_rebuild_state.json`.
 - **Forks are not compacted.** Long-lived heavy-write forks should be `drop_fork`-and-recreate. The `uni_fork_l1_flushes` gauge plus `fork_fragment_warn_threshold` warn surface the risk operationally.
 - **Fork-local schema additions go through `Session::fork_schema()`.** Never call `SchemaManager::save()` from a fork code path — the fork's `SchemaManager` shares primary's `path` and `store` (per `with_overlay`'s implementation), so a `save()` would overwrite primary's `catalog/schema.json` with the fork's merged view. Persistence for fork-local additions goes via `catalog/fork_schemas/{fork_id}.json` through `ForkRegistryHandle::update_schema_overlay`.
 - **`StorageManager::at_fork_with_schema` must receive the merged schema.** `at_fork` (no-schema variant) clones primary's `schema_manager` into the fork's storage, which means `uni-query`'s strict-schema check sees primary's view, not the fork's. Always use `at_fork_with_schema(scope, merged_schema)` from `UniInner::at_fork` so the fork's storage and its `UniInner` share the same `Arc<SchemaManager>` and a fork-local `add_label` is visible to subsequent writes.

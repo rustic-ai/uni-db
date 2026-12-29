@@ -37,7 +37,7 @@ use uni_plugin::traits::scalar::ArgType;
 use super::graph_compute_slice_req;
 use super::session::{AlgoSession, GraphCompute, OverlapMetric, PairSpec};
 use super::{Arena, WorkBudget};
-use crate::algorithms::bridge::AlgorithmHostBridge;
+use crate::algorithms::bridge::{AlgorithmHostBridge, read_provider_args};
 
 /// Default overlap metric (raw shared-neighbour count = triangle support).
 const DEFAULT_METRIC: &str = "count";
@@ -127,50 +127,43 @@ struct OverlapArgs {
     projection: GraphProjectionSpec,
 }
 
-/// Maps a metric name to its [`OverlapMetric`].
-fn parse_metric(name: &str) -> Result<OverlapMetric, FnError> {
-    match name {
-        "count" => Ok(OverlapMetric::Count),
-        "jaccard" => Ok(OverlapMetric::Jaccard),
-        "overlap" => Ok(OverlapMetric::Overlap),
-        "cosine" => Ok(OverlapMetric::Cosine),
-        "adamic_adar" => Ok(OverlapMetric::AdamicAdar),
-        other => Err(FnError::new(
-            0x802,
-            format!("gcoverlap: unknown metric `{other}`"),
-        )),
-    }
-}
-
 /// Parses the positional `config_json` array into [`OverlapArgs`].
 fn parse_config(config_json: &str) -> Result<OverlapArgs, FnError> {
     let args: Vec<serde_json::Value> = serde_json::from_str(config_json)
         .map_err(|e| FnError::new(0x802, format!("gcoverlap: bad config json: {e}")))?;
 
-    let metric = args
-        .first()
-        .and_then(serde_json::Value::as_str)
-        .map_or_else(|| parse_metric(DEFAULT_METRIC), parse_metric)?;
-
-    let pair_mode = args
-        .get(1)
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("adjacent");
-    let spec = if pair_mode == "topk" {
-        // #233 Tier 1: a missing or non-integer `k` used to default to 0,
-        // which is a valid `TopKCandidates` value meaning "return nothing" —
-        // so `uni.gc.overlap` answered with zero rows instead of reporting
-        // that the argument was unusable.
-        let Some(k) = args.get(2).and_then(serde_json::Value::as_u64) else {
-            return Err(FnError::new(
-                0x803,
-                "gcoverlap: pair mode `topk` requires an integer k as the third argument",
-            ));
-        };
-        PairSpec::TopKCandidates(u32::try_from(k).unwrap_or(u32::MAX))
-    } else {
-        PairSpec::AdjacentPairs
-    };
+    let (metric, spec) = read_provider_args(
+        "uni.algo.gcoverlap",
+        &["metric", "pairMode", "k"],
+        args.get(..3).unwrap_or(&args),
+        |o| {
+            let metric = match o
+                .take_enum(
+                    "metric",
+                    &["count", "jaccard", "overlap", "cosine", "adamic_adar"],
+                )?
+                .unwrap_or(DEFAULT_METRIC)
+            {
+                "jaccard" => OverlapMetric::Jaccard,
+                "overlap" => OverlapMetric::Overlap,
+                "cosine" => OverlapMetric::Cosine,
+                "adamic_adar" => OverlapMetric::AdamicAdar,
+                _ => OverlapMetric::Count,
+            };
+            let spec = if o.take_enum("pairMode", &["adjacent", "topk"])? == Some("topk") {
+                // An omitted `k` arrives as 0, which would keep no pair.
+                let k = o
+                    .take_in::<u64, _>("k", 1..)?
+                    .ok_or_else(|| o.invalid("k", "is required by pair mode 'topk'"))?;
+                PairSpec::TopKCandidates(u32::try_from(k).unwrap_or(u32::MAX))
+            } else {
+                // Every pair is listed, so the number of pairs says nothing.
+                o.take::<i64>("k")?;
+                PairSpec::AdjacentPairs
+            };
+            Ok((metric, spec))
+        },
+    )?;
 
     let (projection, ()) =
         crate::algorithms::bridge::read_provider_config("uni.algo.gcoverlap", args.get(3), |_| {

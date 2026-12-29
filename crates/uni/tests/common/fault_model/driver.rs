@@ -170,6 +170,7 @@ fn is_relevant(op: &Op, d: &Divergence) -> bool {
         | Op::Set { label, .. }
         | Op::Delete { label, .. }
         | Op::Merge { label, .. }
+        | Op::Relabel { label, .. }
         | Op::CreateLabel { label, .. }
         | Op::AddProperty { label, .. }
         | Op::CreateIndex { label, .. } => label,

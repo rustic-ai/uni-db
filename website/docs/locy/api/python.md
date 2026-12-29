@@ -121,6 +121,7 @@ print(compiled.num_strata, compiled.num_rules, compiled.rule_names)
 | `stats` | `LocyStats` | Iteration counts, timing, stratum info |
 | `command_results` | `list` | One result object per command: `QueryCommandResult`, `AssumeCommandResult`, `DeriveCommandResult`, `CypherCommandResult`, `ExplainCommandResult`, `AbduceCommandResult` |
 | `warnings` | `list[dict]` | Runtime warnings (e.g., `SharedProbabilisticDependency`) |
+| `notices` | `list[str]` | Texts beside `warnings`: a bound that cut an `ABDUCE`, the warnings a Cypher statement gives |
 | `approximate_groups` | `dict[str, list[str]]` | Rule/key groups that fell back to approximate probability mode |
 | `derived_fact_set` | `DerivedFactSet \| None` | Opaque fact set for `tx.apply()` materialization: every write of a session-level program (DERIVE output and Cypher writes), in program order. `None` when there is nothing to apply, and always from `tx.locy(...)` |
 

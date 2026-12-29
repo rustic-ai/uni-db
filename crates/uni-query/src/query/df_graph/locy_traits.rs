@@ -10,11 +10,11 @@
 //! and strata re-evaluation) needed by ASSUME, DERIVE, and ABDUCE.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
-use uni_common::Value;
+use uni_common::{Params, Value};
 use uni_cypher::ast::{Expr, Pattern, Query};
 use uni_locy::{CompiledProgram, FactRow, LocyConfig, LocyError};
 
@@ -64,6 +64,16 @@ pub trait DerivedFactSource: Send + Sync {
     /// Look up all facts for a rule. Returns `FactRow`-based results.
     fn lookup_derived(&self, rule_name: &str) -> Result<Vec<FactRow>, LocyError>;
 
+    /// The parameters of the program: what `$name` reads in every command.
+    ///
+    /// The default hands over none, so each `$name` is a
+    /// [`uni_common::UniError::ParameterMissing`] that names it, never a null.
+    /// A source of a program that takes parameters overrides it.
+    fn params(&self) -> &Params {
+        static NONE: LazyLock<Params> = LazyLock::new(Params::new);
+        &NONE
+    }
+
     /// Look up all facts for a rule as raw RecordBatches (zero-copy from native store).
     ///
     /// Default implementation returns an error. Override in native adapters to read
@@ -86,6 +96,26 @@ pub trait DerivedFactSource: Send + Sync {
         pattern: &Pattern,
         where_conditions: &[Expr],
     ) -> Result<Vec<RecordBatch>, LocyError>;
+
+    /// Runs a read query over the state the command runs in.
+    ///
+    /// It answers a rule's condition that a row alone cannot, one with a
+    /// subquery. `params` are the query's parameters, those of the program
+    /// among them.
+    ///
+    /// # Errors
+    ///
+    /// When the query fails, and by default: a source without a graph cannot
+    /// answer it.
+    async fn execute_read(
+        &self,
+        _query: Query,
+        _params: &Params,
+    ) -> Result<Vec<RecordBatch>, LocyError> {
+        Err(LocyError::EvaluationError {
+            message: "this source runs no query, which a condition with a subquery needs".into(),
+        })
+    }
 
     /// Resolve a set of node vids to full `Value::Node` values.
     ///
@@ -120,15 +150,17 @@ pub trait DerivedFactSource: Send + Sync {
 /// Extends `DerivedFactSource` with write operations.
 #[async_trait]
 pub trait LocyExecutionContext: DerivedFactSource {
-    /// The facts DERIVE writes from for `rule_name`, entities hydrated.
+    /// The facts of `rule_name` in `derived_store`, all clauses in one list.
     ///
-    /// `derived_store` is the store the issuing command reads — the program's
-    /// at top level, an ASSUME body's re-evaluated one inside ASSUME — so IS
-    /// references resolve against the facts of the state the command runs in.
+    /// Nothing calls it: DERIVE evaluates and writes a rule clause by clause,
+    /// since each clause has a head of its own.
     ///
     /// Default implementation returns that store's rows for the rule, falling
-    /// back to `lookup_derived()`. Native adapters override it to re-run a
-    /// DERIVE rule's body, which the fixpoint does not evaluate.
+    /// back to `lookup_derived()`.
+    #[deprecated(
+        since = "7.0.2",
+        note = "DERIVE evaluates each clause itself and no longer calls it. It is removed in 8.0.0"
+    )]
     async fn lookup_derived_enriched(
         &self,
         rule_name: &str,
@@ -169,6 +201,14 @@ pub trait LocyExecutionContext: DerivedFactSource {
     ///
     /// One that has a `DEFAULT` is not among them.
     fn properties_to_supply(&self, edge_type: &str) -> Vec<String>;
+
+    /// Tells the caller of the program something its answer does not show, such
+    /// as a bound that cut it.
+    ///
+    /// The default logs `text`.
+    fn notice(&self, text: String) {
+        tracing::warn!("{text}");
+    }
 
     /// Fork the current Locy L0 buffer for hypothetical reasoning.
     ///

@@ -757,7 +757,7 @@ impl UniInner {
     ) -> Result<QueryResult> {
         enforce_memory_limit(&rows, run.max_memory(&self.config))?;
         let columns = columns_for_results(&rows, order)?;
-        let rows = rows_for_results(rows, &columns, true);
+        let rows = rows_for_results(rows, &columns, true)?;
         let metrics = QueryMetrics {
             parse_time: front.parse,
             plan_time: front.plan,

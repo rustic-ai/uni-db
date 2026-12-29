@@ -12,7 +12,7 @@
 use arrow_array::ArrayRef;
 use arrow_schema::DataType;
 use uni_common::Value;
-use uni_plugin::{FnError, PluginError};
+use uni_plugin::{FnError, PluginError, QName};
 
 use crate::CustomError;
 use crate::eval::EvalError;
@@ -51,6 +51,20 @@ pub(crate) fn declared_plugin_id(qname: &str) -> String {
 #[must_use]
 pub(crate) fn local_part(qname: &str) -> &str {
     qname.split_once('.').map(|(_, l)| l).unwrap_or(qname)
+}
+
+/// The name under which a declaration of `qname` is in the registry.
+///
+/// Its first segment is the plugin id, which the registrar requires to be the
+/// namespace, and the rest is in lower case, which is how a call that is not
+/// found as written is looked up. Everything that installs, finds or removes a
+/// declaration takes the name from here: a drop that split the name at its last
+/// dot left `acme.geo.dbl` callable.
+pub(crate) fn installed_name(qname: &str) -> QName {
+    QName::new(
+        declared_plugin_id(qname),
+        local_part(qname).to_ascii_lowercase(),
+    )
 }
 
 /// Map a registrar [`PluginError`] into a [`CustomError`], folding a

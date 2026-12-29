@@ -69,6 +69,39 @@ pub fn read_percentile(p: &Value, function: &str) -> Result<Option<f64>, String>
     }
 }
 
+/// The percentile of an aggregate that has read all of its rows.
+///
+/// `None` is an aggregate whose every percentile argument was NULL. It has no
+/// answer over `values`, and answering the 0th hid the missing argument.
+///
+/// # Errors
+///
+/// For `None`, unless there is no value to take the percentile of either.
+///
+/// # Examples
+///
+/// ```
+/// use uni_common::Value;
+/// use uni_query_functions::percentile::required_percentile;
+///
+/// assert_eq!(required_percentile(Some(0.5), &[], "percentileDisc"), Ok(0.5));
+/// assert!(required_percentile(None, &[Value::Int(1)], "percentileDisc").is_err());
+/// ```
+pub fn required_percentile(
+    percentile: Option<f64>,
+    values: &[Value],
+    function: &str,
+) -> Result<f64, String> {
+    match percentile {
+        Some(p) => Ok(p),
+        // The answer is NULL, whatever the percentile.
+        None if values.is_empty() => Ok(0.0),
+        None => Err(format!(
+            "{function}(): the percentile must be a number, got null"
+        )),
+    }
+}
+
 /// Reads one input of a percentile aggregate.
 ///
 /// Returns `Ok(None)` for NULL, which every aggregate skips.

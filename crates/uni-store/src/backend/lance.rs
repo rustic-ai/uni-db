@@ -290,12 +290,16 @@ impl LanceDbBackend {
             );
             return Ok(nothing);
         }
+        // A retention that reaches back before the first instant a date can
+        // hold keeps every version. It counted as seven days.
+        let Some(before) = chrono::Duration::from_std(version_retention)
+            .ok()
+            .and_then(|kept| chrono::Utc::now().checked_sub_signed(kept))
+        else {
+            return Ok(nothing);
+        };
         let policy = lance::dataset::cleanup::CleanupPolicy {
-            before_timestamp: Some(
-                chrono::Utc::now()
-                    - chrono::Duration::from_std(version_retention)
-                        .unwrap_or_else(|_| chrono::Duration::days(7)),
-            ),
+            before_timestamp: Some(before),
             // A tagged version is kept on purpose: a restorable snapshot
             // pins every table's version with a tag. Lance's default turns
             // an old tagged version into an error, which would fail every
@@ -1032,12 +1036,6 @@ impl StorageBackend for LanceDbBackend {
         schema: Arc<ArrowSchema>,
     ) -> Result<()> {
         self.ensure_writable(name)?;
-        // Clean up leftover staging table
-        let staging_name = format!("{}_staging", name);
-        if self.table_exists(&staging_name).await? {
-            self.drop_table(&staging_name).await?;
-        }
-
         if self.table_exists(name).await? {
             if batches.is_empty() {
                 // Clear, not overwrite: an empty Overwrite would drop the
@@ -1677,47 +1675,6 @@ impl StorageBackend for LanceDbBackend {
             old_versions_removed: removal.old_versions,
             failed_indexes,
         })
-    }
-
-    async fn recover_staging(&self, name: &str) -> Result<()> {
-        let staging_name = format!("{}_staging", name);
-
-        if !self.table_exists(&staging_name).await? {
-            return Ok(());
-        }
-
-        let main_exists = self.table_exists(name).await?;
-
-        if main_exists {
-            log::info!("Cleaning up leftover staging table: {}", staging_name);
-            self.drop_table(&staging_name).await?;
-        } else {
-            log::warn!("Recovering table '{}' from staging after crash", name);
-
-            let staging = self.directory.open(&staging_name).await?;
-            let schema: Arc<ArrowSchema> = Arc::new(staging.schema().into());
-
-            let stream = staging
-                .scan()
-                .try_into_stream()
-                .await
-                .map_err(|e| anyhow!("Failed to query staging: {}", e))?;
-            let batches: Vec<RecordBatch> = stream
-                .try_collect()
-                .await
-                .map_err(|e| anyhow!("Failed to collect staging data: {}", e))?;
-
-            if batches.is_empty() {
-                self.create_empty_table(name, schema).await?;
-            } else {
-                self.create_table(name, batches).await?;
-            }
-
-            self.drop_table(&staging_name).await?;
-            log::info!("Successfully recovered table '{}' from staging", name);
-        }
-
-        Ok(())
     }
 
     // ========================
@@ -3710,12 +3667,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_recover_staging() {
+    async fn a_table_named_like_a_staging_copy_is_nobodys_but_its_own() {
         let (_dir, backend) = create_test_backend().await;
+        // The table of a label `X_staging` beside that of `X`.
+        backend
+            .create_table("test_staging", vec![test_batch(vec![7, 8], vec![70, 80])])
+            .await
+            .unwrap();
 
-        // No staging table — should be a no-op
-        backend.recover_staging("test").await.unwrap();
+        #[expect(deprecated, reason = "implementors may still call it until 8.0.0")]
+        let recovered = backend.recover_staging("test").await;
+        recovered.unwrap();
         assert!(!backend.table_exists("test").await.unwrap());
+        assert_eq!(backend.count_rows("test_staging", None).await.unwrap(), 2);
+
+        backend
+            .create_table("test", vec![test_batch(vec![1], vec![100])])
+            .await
+            .unwrap();
+        for batches in [vec![test_batch(vec![2, 3, 4], vec![2, 3, 4])], vec![]] {
+            let kept = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+            backend
+                .replace_table_atomic("test", batches, test_schema())
+                .await
+                .unwrap();
+            assert_eq!(backend.count_rows("test", None).await.unwrap(), kept);
+            assert_eq!(backend.count_rows("test_staging", None).await.unwrap(), 2);
+        }
     }
 
     #[tokio::test]

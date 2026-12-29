@@ -32,6 +32,7 @@ pub mod core;
 pub mod exceptions;
 mod shared;
 pub mod sparse;
+mod streams;
 pub mod sync_api;
 pub mod temporal;
 pub mod types;

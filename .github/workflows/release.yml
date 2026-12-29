@@ -178,7 +178,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y mold libssl-dev unzip
+          sudo apt-get install -y mold libssl-dev unzip jq
           PROTOC_VERSION="28.3"
           curl -sSLO "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip"
           sudo unzip -q "protoc-${PROTOC_VERSION}-linux-x86_64.zip" -d /usr/local
@@ -205,6 +205,24 @@ jobs:
       - name: Publish to crates.io
         if: inputs.dry_run != true
         run: |
+          # Wait until the index serves $1 at the released version. `cargo publish`
+          # gives up waiting after a minute and still succeeds, and the next crate
+          # then fails because its dependency "doesn't exist" yet.
+          wait_indexed() {
+            local crate=$1 version url
+            version=$(cargo metadata --no-deps --format-version 1 \
+              | jq -er --arg c "$crate" '.packages[] | select(.name == $c) | .version')
+            url="https://index.crates.io/${crate:0:2}/${crate:2:2}/$crate"
+            for _ in $(seq 1 90); do
+              if curl -fsS --max-time 20 "$url" \
+                | jq -es --arg v "$version" 'any(.[]; .vers == $v)' >/dev/null; then
+                return 0
+              fi
+              sleep 10
+            done
+            echo "ERROR: $crate $version is not on the crates.io index after 15 minutes."
+            return 1
+          }
           publish_crate() {
             local crate=$1
             local attempt=0
@@ -213,14 +231,16 @@ jobs:
             while :; do
               if output=$(cargo publish -p "$crate" 2>&1); then
                 echo "$output"
-                return 0
+                wait_indexed "$crate"
+                return
               fi
               echo "$output"
               # Idempotent: a version already on the index is fine (re-run / a
               # sibling crate already pushed it). Skip and continue.
               if echo "$output" | grep -q "already exists"; then
                 echo "Skipping $crate: already published"
-                return 0
+                wait_indexed "$crate"
+                return
               fi
               # crates.io new-crate rate limit: burst of 5, then 1 per 10 min.
               # The 2.0 release first-publishes ~14 new crates, so it trips the
@@ -256,60 +276,36 @@ jobs:
           # Keep it in sync when adding/removing workspace dependencies — a
           # missing entry fails the release with "no matching package named ...".
           publish_crate uni-btic
-          sleep 30
           publish_crate uni-sparse-vector
-          sleep 30
           publish_crate uni-common
-          sleep 30
           publish_crate uni-cypher
-          sleep 30
           publish_crate uni-locy
-          sleep 30
           publish_crate uni-plugin
-          sleep 30
           publish_crate uni-plugin-apoc-core
-          sleep 30
           # Versioned dev-dependency of uni-plugin-pyo3 and uni-plugin-wasm:
           # `cargo publish` keeps versioned dev-deps in the manifest, so it must
           # be on crates.io before those two crates can be packaged.
           publish_crate uni-plugin-conformance
-          sleep 30
           # uni-plugin-{pyo3,rhai,extism,wasm} depend on uni-plugin-builtin
           # (the GraphCompute AlgoSession + session registry), which pulls in
           # uni-algo -> uni-store -> uni-crdt; that chain must publish before the
           # loaders that now consume it.
           publish_crate uni-crdt
-          sleep 30
           publish_crate uni-store
-          sleep 30
           publish_crate uni-algo
-          sleep 30
           publish_crate uni-plugin-builtin
-          sleep 30
           publish_crate uni-plugin-pyo3
-          sleep 30
           publish_crate uni-plugin-rhai
-          sleep 30
           publish_crate uni-plugin-wasm-rt
-          sleep 30
           publish_crate uni-sidecar
-          sleep 30
           publish_crate uni-query-functions
-          sleep 30
           publish_crate uni-plugin-custom
-          sleep 30
           publish_crate uni-plugin-extism
-          sleep 30
           publish_crate uni-plugin-wasm
-          sleep 30
           publish_crate uni-query
-          sleep 30
           publish_crate uni-fork
-          sleep 30
           publish_crate uni-plugin-host
-          sleep 30
           publish_crate uni-bulk
-          sleep 30
           publish_crate uni-db
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.UNI_CRATES_IO }}

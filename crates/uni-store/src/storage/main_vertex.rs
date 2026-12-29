@@ -879,6 +879,28 @@ impl MainVertexDataset {
         vids: &[Vid],
         version: impl IntoRowVisibility,
     ) -> Result<HashMap<Vid, i64>> {
+        Ok(Self::find_times_by_vids(backend, vids, version)
+            .await?
+            .into_iter()
+            .filter_map(|(vid, times)| Some((vid, times.created_at?)))
+            .collect())
+    }
+
+    /// The stored times of each live vertex in `vids`.
+    ///
+    /// The creation time as [`Self::find_created_at_by_vids`] has it, and the
+    /// latest update time over the vertex's live rows, since a row written for
+    /// a change of labels may have none. A vid whose latest row is a tombstone
+    /// is omitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the table query fails.
+    pub async fn find_times_by_vids(
+        backend: &dyn StorageBackend,
+        vids: &[Vid],
+        version: impl IntoRowVisibility,
+    ) -> Result<HashMap<Vid, VertexTimes>> {
         let version = version.into_row_visibility();
         let table_name = table_names::main_vertex_table_name();
         if vids.is_empty() || !backend.table_exists(table_name).await? {
@@ -897,12 +919,13 @@ impl MainVertexDataset {
                         "_version".to_string(),
                         "_deleted".to_string(),
                         "_created_at".to_string(),
+                        "_updated_at".to_string(),
                     ]),
             )
             .await?;
 
-        // Per vid: (latest version, latest is a tombstone, earliest stamp).
-        let mut seen: HashMap<Vid, (u64, bool, Option<i64>)> = HashMap::new();
+        // Per vid: (latest version, latest is a tombstone, times).
+        let mut seen: HashMap<Vid, (u64, bool, VertexTimes)> = HashMap::new();
         for batch in &results {
             let (Some(vid_arr), Some(ver_arr)) = (
                 batch
@@ -917,9 +940,12 @@ impl MainVertexDataset {
             let deleted = batch
                 .column_by_name("_deleted")
                 .and_then(|c| c.as_any().downcast_ref::<BooleanArray>());
-            let created = batch
-                .column_by_name("_created_at")
-                .and_then(|c| c.as_any().downcast_ref::<TimestampNanosecondArray>());
+            let times = |column: &str| {
+                batch
+                    .column_by_name(column)
+                    .and_then(|c| c.as_any().downcast_ref::<TimestampNanosecondArray>())
+            };
+            let (created, updated) = (times("_created_at"), times("_updated_at"));
             for i in 0..batch.num_rows() {
                 if vid_arr.is_null(i) {
                     continue;
@@ -931,21 +957,32 @@ impl MainVertexDataset {
                     ver_arr.value(i)
                 };
                 let row_deleted = deleted.is_some_and(|d| d.is_valid(i) && d.value(i));
-                let stamp = created.filter(|c| c.is_valid(i)).map(|c| c.value(i));
-                let entry = seen.entry(vid).or_insert((row_version, row_deleted, None));
+                let at = |column: Option<&TimestampNanosecondArray>| {
+                    column.filter(|c| c.is_valid(i)).map(|c| c.value(i))
+                };
+                let entry =
+                    seen.entry(vid)
+                        .or_insert((row_version, row_deleted, VertexTimes::default()));
                 if row_version > entry.0 || (row_version == entry.0 && row_deleted) {
                     entry.0 = row_version;
                     entry.1 = row_deleted;
                 }
-                if !row_deleted && let Some(ts) = stamp {
-                    entry.2 = Some(entry.2.map_or(ts, |cur| cur.min(ts)));
+                if row_deleted {
+                    continue;
                 }
+                let times = &mut entry.2;
+                times.created_at = match (times.created_at, at(created)) {
+                    (Some(known), Some(row)) => Some(known.min(row)),
+                    (known, row) => known.or(row),
+                };
+                // `None` is below every time.
+                times.updated_at = times.updated_at.max(at(updated));
             }
         }
         Ok(seen
             .into_iter()
             .filter(|(_, (_, deleted, _))| !*deleted)
-            .filter_map(|(vid, (_, _, stamp))| stamp.map(|ts| (vid, ts)))
+            .map(|(vid, (_, _, times))| (vid, times))
             .collect())
     }
 
@@ -1339,6 +1376,16 @@ impl MainVertexDataset {
 
         Ok(latest)
     }
+}
+
+/// When a stored vertex was created and last updated, in nanoseconds since the
+/// epoch; `None` for a time no row of it has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VertexTimes {
+    /// The earliest creation time.
+    pub created_at: Option<i64>,
+    /// The latest update time.
+    pub updated_at: Option<i64>,
 }
 
 /// A vertex's latest row in the main `vertices` table, as returned by

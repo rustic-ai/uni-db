@@ -62,9 +62,13 @@ QUERY linked RETURN a.name AS a, b.name AS b   // the three derived edges
   whole program's writes take effect together. A session-level `DERIVE` that
   connects a node an earlier command of the same program created is refused
   (the replay gives that node a new id); use `tx.locy(...)` for such programs.
-- A program's `$params` reach every command, a Cypher command after a write
-  included, and `tx.apply(...)` replays the writes with the values they ran
-  with.
+- A program's `$params` reach every command: the `WHERE` of `QUERY`, `DERIVE`,
+  `EXPLAIN RULE` and `ABDUCE`, a `DERIVE` head's property maps, and a Cypher
+  command, one after a write included. `tx.apply(...)` replays the writes with
+  the values they ran with.
+- `$x` and `x` are two names: `QUERY r WHERE x = $x` compares the column `x`
+  with the parameter `x`. A `$name` that was not supplied is an error
+  (`ParameterMissing`) wherever it is read.
 - `result.derived` holds every rule's facts as they stood before the first
   command. Read a later state with a `QUERY` after the write.
 

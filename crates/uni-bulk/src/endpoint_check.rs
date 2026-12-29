@@ -301,7 +301,7 @@ async fn read_fork_record(
     path: &object_store::path::Path,
 ) -> Result<Vec<String>> {
     match uni_store::store_utils::get_with_timeout(&storage.store(), path, RECORD_TIMEOUT).await {
-        Ok(found) => Ok(serde_json::from_slice(&found.bytes().await?)?),
+        Ok(found) => uni_store::store_utils::parse_stored(path, &found.bytes().await?),
         Err(e) if uni_store::store_utils::is_not_found(&e) => Ok(Vec::new()),
         Err(e) => Err(e),
     }

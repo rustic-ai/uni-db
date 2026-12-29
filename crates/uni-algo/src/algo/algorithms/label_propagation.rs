@@ -6,6 +6,7 @@
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::Algorithm;
 use crate::algo::interrupt::checkpoint;
+use crate::algo::notices::unsettled;
 use rand::prelude::*;
 use rand::rngs::StdRng;
 use std::collections::HashMap;
@@ -155,6 +156,11 @@ impl Algorithm for LabelPropagation {
                 converged = true;
                 break;
             }
+        }
+
+        if !converged {
+            // It ends when no label changes.
+            unsettled(iterations, 1.0);
         }
 
         // Map results back to VIDs

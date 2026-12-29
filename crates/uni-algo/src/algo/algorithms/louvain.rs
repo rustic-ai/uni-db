@@ -6,6 +6,7 @@
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::Algorithm;
 use crate::algo::interrupt::checkpoint;
+use crate::algo::notices::unsettled;
 use std::collections::HashMap;
 use uni_common::core::id::Vid;
 
@@ -55,11 +56,10 @@ impl Algorithm for Louvain {
         // Initialize: each node in its own community
         let mut community: Vec<u32> = (0..n as u32).collect();
 
-        // Total edge weight (m)
-        // For unweighted graph, m = edge_count / 2 (since each edge is counted twice if bidirectional)
-        // But Uni GraphProjection might be directed.
-        // Louvain usually works on undirected graphs.
-        // We treat it as undirected by summing all out_degrees.
+        // The graph is read as undirected. `m` is the number of its edges: every
+        // edge adds 1 to the degree of each end, a self-loop 2 to its one node.
+        // Without the reverse side, the projection is taken to list each edge in
+        // both directions.
         let mut m: f64 = 0.0;
         let mut node_weights = vec![0.0; n];
         for v in 0..n as u32 {
@@ -87,6 +87,7 @@ impl Algorithm for Louvain {
         // Track community total weights (Sigma_tot)
         let mut community_weights = node_weights.clone();
 
+        let mut settled = false;
         for _ in 0..config.max_iterations {
             checkpoint();
             let mut improved = false;
@@ -99,12 +100,14 @@ impl Algorithm for Louvain {
 
                 // Find neighbor communities and weights to them (k_i,in)
                 let mut neighbor_comm_weights: HashMap<u32, f64> = HashMap::new();
-                for &u in graph.out_neighbors(v) {
+                // A self-loop is inside whatever community `v` is in, so it
+                // decides nothing; counted here, it held `v` where it was.
+                for &u in graph.out_neighbors(v).iter().filter(|&&u| u != v) {
                     let u_comm = community[u as usize];
                     *neighbor_comm_weights.entry(u_comm).or_insert(0.0) += 1.0;
                 }
                 if graph.has_reverse() {
-                    for &u in graph.in_neighbors(v) {
+                    for &u in graph.in_neighbors(v).iter().filter(|&&u| u != v) {
                         let u_comm = community[u as usize];
                         *neighbor_comm_weights.entry(u_comm).or_insert(0.0) += 1.0;
                     }
@@ -173,12 +176,17 @@ impl Algorithm for Louvain {
             }
 
             if !improved {
+                settled = true;
                 break;
             }
         }
+        if !settled {
+            // It ends when no node moves.
+            unsettled(config.max_iterations, 1.0);
+        }
 
         // Final modularity calculation
-        let q = compute_modularity(graph, &community, m, config.resolution);
+        let q = compute_modularity(graph, &community, config.resolution);
 
         // Map back to VIDs and renumber communities
         let mut comm_map: HashMap<u32, u64> = HashMap::new();
@@ -201,46 +209,39 @@ impl Algorithm for Louvain {
     }
 }
 
-fn compute_modularity(graph: &GraphProjection, community: &[u32], m: f64, resolution: f64) -> f64 {
+/// The modularity of a partition of the graph, read as undirected.
+///
+/// `Q = Σ_c [ L_c / E − resolution · (D_c / 2E)² ]` over the `E` outbound edges,
+/// where `L_c` is the number with both ends in community `c` and `D_c` the number
+/// of ends in it. The outbound edges are every edge once, or each of them twice
+/// for a projection that lists both directions, which cancels out. The number of
+/// edges `Louvain::run` works with is not used: it differs by the factor 2
+/// between projections with and without the reverse side.
+fn compute_modularity(graph: &GraphProjection, community: &[u32], resolution: f64) -> f64 {
     let n = graph.vertex_count();
-    let mut q = 0.0;
-
-    // Sum over communities.
-    //
-    // `comm_total_weights` accumulates each community's *full undirected
-    // degree* `D_c`: every edge `v -> u` adds 1 to both endpoints' community
-    // totals. Summing out-degree alone (as before) under-counts the degree of
-    // every node that only appears as an edge target on a single-direction
-    // projection, mis-scaling `Q` relative to the undirected `m` and internal
-    // counts. `comm_internal_weights` counts each undirected internal edge
-    // once (`L_c`), matching the single-direction edge layout.
-    let mut comm_internal_weights: HashMap<u32, f64> = HashMap::new();
-    let mut comm_total_weights: HashMap<u32, f64> = HashMap::new();
-
+    let edges = graph.edge_count() as f64;
+    // By community, which is the slot of one of the vertices.
+    let mut inside = vec![0u64; n];
+    let mut ends = vec![0u64; n];
     for v in 0..n as u32 {
         let v_comm = community[v as usize];
         for &u in graph.out_neighbors(v) {
             let u_comm = community[u as usize];
-            // Undirected degree: the edge contributes to both endpoints.
-            *comm_total_weights.entry(v_comm).or_insert(0.0) += 1.0;
-            *comm_total_weights.entry(u_comm).or_insert(0.0) += 1.0;
+            ends[v_comm as usize] += 1;
+            ends[u_comm as usize] += 1;
             if u_comm == v_comm {
-                *comm_internal_weights.entry(v_comm).or_insert(0.0) += 1.0;
+                inside[v_comm as usize] += 1;
             }
         }
     }
-
-    // The undirected modularity is `Q = Σ_c [ L_c / M − (D_c / 2M)^2 ]`, where
-    // `M = 2m` is the total number of undirected edges. Here `m` is the value
-    // `Louvain::run` derives (sum of out-degrees / 2), so `M = 2m` and the
-    // degree term denominator is `2M = 4m`.
-    let two_m = 2.0 * m;
-    for (&comm, &internal) in &comm_internal_weights {
-        let total = comm_total_weights[&comm];
-        q += (internal / two_m) - resolution * (total / (2.0 * two_m)).powi(2);
-    }
-
-    q
+    inside
+        .iter()
+        .zip(&ends)
+        .map(|(&inside, &ends)| {
+            let share = ends as f64 / (2.0 * edges);
+            inside as f64 / edges - resolution * share * share
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -250,13 +251,8 @@ mod tests {
 
     /// Regression: `compute_modularity` mis-scales directed degree vs internal.
     ///
-    /// `comm_total_weights` sums out-degree only while `comm_internal_weights`
-    /// counts each undirected internal edge once and `m = sum(out_degree) / 2`.
-    /// On a directed (single-direction) projection these conventions disagree,
-    /// so the reported modularity `Q` is wrong for the natural partition.
-    ///
     /// Two triangles {0,1,2} and {3,4,5} joined by the single bridge edge 2-3,
-    /// represented as 7 single-direction edges, give `m = 3.5`. The natural
+    /// represented as 7 single-direction edges. The natural
     /// 2-community partition has correct undirected modularity `Q = 0.3571`
     /// (M = 7, internal = 3 per community, D_c = 7 per community).
     // Rust guideline compliant
@@ -280,17 +276,9 @@ mod tests {
         // Natural 2-community partition: {0,1,2} -> 0, {3,4,5} -> 1.
         let community: Vec<u32> = vec![0, 0, 0, 1, 1, 1];
 
-        // m as `Louvain::run` derives it for a no-reverse projection:
-        // sum of out-degrees / 2 = 7 / 2 = 3.5.
-        let m: f64 = (0..graph.vertex_count() as u32)
-            .map(|v| graph.out_degree(v) as f64)
-            .sum::<f64>()
-            / 2.0;
-
-        let q = compute_modularity(&graph, &community, m, 1.0);
+        let q = compute_modularity(&graph, &community, 1.0);
 
         // Correct undirected modularity for this partition is 0.3571.
-        // RED today: the directed degree/internal mis-scaling yields ~0.3469.
         assert!(
             (q - 0.3571).abs() < 1e-3,
             "modularity should be ~0.3571, got {q}"

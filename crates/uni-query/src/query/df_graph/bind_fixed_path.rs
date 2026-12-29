@@ -8,15 +8,18 @@
 //!
 //! Used for patterns like `p = (a)-[r]->(b)` or `p = (a)-[r1]->(b)-[r2]->(c)`
 //! where the traversals are single-hop and the path variable needs to be materialized.
+//! After a variable-length step or a quantified group, which adds itself to the
+//! path, it goes on from the path the input holds: `p = (a)-[*]->(b)-[r]->(c)`.
 
 use super::GraphExecutionContext;
 use super::common::{
-    EntityPropertyCache, arrow_err, compute_plan_properties, extract_column_value,
+    EntityPropertyCache, append_bound_path, arrow_err, as_paths, compute_plan_properties,
+    extract_column_value,
 };
 use arrow_array::builder::{
     LargeBinaryBuilder, ListBuilder, StringBuilder, StructBuilder, UInt64Builder,
 };
-use arrow_array::{ArrayRef, RecordBatch};
+use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::SchemaRef;
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
@@ -34,7 +37,8 @@ use uni_plugin::metered::OperatorMeter;
 ///
 /// For patterns like `p = (a)-[r]->(b)` or `p = (a)-[r1]->(b)-[r2]->(c)`,
 /// this creates a Path struct with nodes and relationships from the already-computed
-/// columns in the input batch.
+/// columns in the input batch. Where the input already has the path variable, the
+/// first of the nodes is the one that path ends at, and the rest is added to it.
 pub struct BindFixedPathExec {
     /// Input execution plan.
     input: Arc<dyn ExecutionPlan>,
@@ -164,6 +168,7 @@ impl ExecutionPlan for BindFixedPathExec {
             node_variables: self.node_variables.clone(),
             edge_variables: self.edge_variables.clone(),
             edge_type_names: self.edge_type_names.clone(),
+            path_variable: self.path_variable.clone(),
             schema: self.schema.clone(),
             graph_ctx: self.graph_ctx.clone(),
             pending: None,
@@ -188,6 +193,7 @@ struct BindFixedPathStream {
     edge_variables: Vec<String>,
     /// See [`BindFixedPathExec::edge_type_names`].
     edge_type_names: Vec<Vec<String>>,
+    path_variable: String,
     schema: SchemaRef,
     graph_ctx: Arc<GraphExecutionContext>,
 
@@ -246,6 +252,11 @@ impl BindFixedPathStream {
     ) -> DFResult<RecordBatch> {
         let num_rows = batch.num_rows();
         let query_ctx = self.graph_ctx.query_context();
+        let path_column = self.schema.index_of(&self.path_variable)?;
+        let bound_paths = batch
+            .column_by_name(&self.path_variable)
+            .map(|column| as_paths(column.as_ref()))
+            .transpose()?;
 
         // Build node and edge struct fields
         let node_struct_fields = super::common::node_struct_fields();
@@ -266,7 +277,9 @@ impl BindFixedPathStream {
         let mut path_validity = Vec::with_capacity(num_rows);
 
         for row_idx in 0..num_rows {
-            // A fixed path is NULL if any required node or edge binding is missing.
+            // A path is NULL if a node or edge it needs is missing, or the path
+            // it goes on from.
+            let row_has_no_bound_path = bound_paths.is_some_and(|paths| paths.is_null(row_idx));
             let row_has_missing_node = self.node_variables.iter().any(|node_var| {
                 let vid_col_name = format!("{}._vid", node_var);
                 extract_column_value::<arrow_array::UInt64Array, u64>(
@@ -288,15 +301,35 @@ impl BindFixedPathStream {
                 .is_none()
             });
 
-            if row_has_missing_node || row_has_missing_edge {
+            if row_has_no_bound_path || row_has_missing_node || row_has_missing_edge {
                 nodes_builder.append(false);
                 rels_builder.append(false);
                 path_validity.push(false);
                 continue;
             }
 
+            let mut node_variables = self.node_variables.as_slice();
+            if let Some(paths) = bound_paths
+                && let Some((junction, rest)) = node_variables.split_first()
+                && let Some(junction) = extract_column_value(
+                    &batch,
+                    &format!("{junction}._vid"),
+                    row_idx,
+                    |arr: &arrow_array::UInt64Array, i| Vid::from(arr.value(i)),
+                )
+            {
+                append_bound_path(
+                    paths,
+                    row_idx,
+                    junction,
+                    &mut nodes_builder,
+                    &mut rels_builder,
+                )?;
+                node_variables = rest;
+            }
+
             // Add all nodes in path order
-            for node_var in &self.node_variables {
+            for node_var in node_variables {
                 let vid_col_name = format!("{}._vid", node_var);
 
                 let vid: Option<Vid> = extract_column_value(
@@ -316,7 +349,6 @@ impl BindFixedPathStream {
                     &labels_col,
                     row_idx,
                     |arr: &arrow_array::ListArray, i| {
-                        use arrow_array::Array;
                         let values = arr.value(i);
                         values
                             .as_any()
@@ -503,7 +535,11 @@ impl BindFixedPathStream {
             super::common::build_path_struct_array(nodes_array, rels_array, path_validity)?;
 
         let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
-        columns.push(Arc::new(path_array));
+        if bound_paths.is_some() {
+            columns[path_column] = Arc::new(path_array);
+        } else {
+            columns.push(Arc::new(path_array));
+        }
 
         RecordBatch::try_new(self.schema.clone(), columns).map_err(arrow_err)
     }

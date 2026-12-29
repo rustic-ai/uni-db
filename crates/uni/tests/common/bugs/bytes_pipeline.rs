@@ -71,7 +71,7 @@ async fn unwind_collected_bytes() -> Result<()> {
 
 /// List comprehension over a collected Bytes list.
 ///
-/// The comprehension list-materialization path (`cv_array_to_large_list` /
+/// The comprehension list-materialization path (`loop_lists` /
 /// `typed_large_list_to_cv_array`) stays in `Value`-space rather than detouring
 /// through `serde_json` (which base64-stringifies raw `Bytes`). Only the
 /// `LargeBinary`-element branches were converted; the typed primitive and Struct

@@ -57,6 +57,15 @@ pub(super) fn scan_membership(element: &Value, items: &[Value]) -> Value {
     }
 }
 
+/// The items of the list right of `IN`; `None` for null.
+///
+/// # Errors
+///
+/// For any other value.
+pub(super) fn items_of(list: &Value) -> DFResult<Option<Cow<'_, [Value]>>> {
+    node::elements(list, "IN").map_err(to_datafusion_err)
+}
+
 /// Whether `value` is compared by a key the index can bucket.
 ///
 /// These are the kinds for which `is_list_item` never returns `None` against
@@ -200,20 +209,12 @@ pub(super) fn invoke_constant_list(args: &ScalarFunctionArgs) -> DFResult<Option
         return Ok(None);
     }
     let list = scalar_to_value(list)?;
-    let items = match &list {
-        Value::Null => {
-            return Ok(Some(ColumnarValue::Array(Arc::new(
-                arrow_array::BooleanArray::new_null(rows),
-            ))));
-        }
-        Value::List(items) => items.as_slice(),
-        other => {
-            return Err(datafusion::error::DataFusionError::Execution(format!(
-                "_cypher_in(): second argument must be a list, got {other:?}"
-            )));
-        }
+    let Some(items) = items_of(&list)? else {
+        return Ok(Some(ColumnarValue::Array(Arc::new(
+            arrow_array::BooleanArray::new_null(rows),
+        ))));
     };
-    let index = InListIndex::new(items);
+    let index = InListIndex::new(&items);
     let field = args.arg_fields.first().map(|f| f.as_ref());
     let mut out = arrow_array::builder::BooleanBuilder::with_capacity(rows);
     for row in 0..rows {
@@ -285,25 +286,17 @@ pub(super) fn invoke_column_list(args: &ScalarFunctionArgs) -> DFResult<Option<C
         } else {
             get_value_from_array(lists, start, list_field)?
         };
-        let items = match &list {
-            Value::Null => {
-                out.append_nulls(end - start);
-                start = end;
-                continue;
-            }
-            Value::List(items) => items.as_slice(),
-            other => {
-                return Err(datafusion::error::DataFusionError::Execution(format!(
-                    "_cypher_in(): second argument must be a list, got {other:?}"
-                )));
-            }
+        let Some(items) = items_of(&list)? else {
+            out.append_nulls(end - start);
+            start = end;
+            continue;
         };
-        let index = (end - start >= MIN_INDEXED_ROWS).then(|| InListIndex::new(items));
+        let index = (end - start >= MIN_INDEXED_ROWS).then(|| InListIndex::new(&items));
         for row in start..end {
             let element = element_at(row)?;
             let answer = match &index {
                 Some(index) => index.contains(&element),
-                None => scan_membership(&element, items),
+                None => scan_membership(&element, &items),
             };
             match answer {
                 Value::Bool(b) => out.append_value(b),

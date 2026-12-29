@@ -146,6 +146,56 @@ pub struct FailedBuild {
     pub error: anyhow::Error,
 }
 
+/// The rows of a label's table that are their vertex's newest and not deleted:
+/// what the postings of an inverted or a sparse index list.
+///
+/// The table keeps older versions and tombstones until it is compacted. Built
+/// over all of them, a sparse index scored an updated vertex once per version
+/// and listed deleted ones, which took the places of real matches among the
+/// best `k`.
+///
+/// # Errors
+///
+/// The rows have no `_vid`, `_version` or `_deleted` column.
+#[cfg(feature = "lance-backend")]
+fn newest_live_rows(
+    batches: Vec<arrow_array::RecordBatch>,
+) -> Result<Vec<arrow_array::RecordBatch>> {
+    use arrow_array::{Array, BooleanArray, RecordBatch, UInt64Array};
+
+    fn column<'a, T: 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a T> {
+        batch
+            .column_by_name(name)
+            .and_then(|c| c.as_any().downcast_ref::<T>())
+            .ok_or_else(|| anyhow!("the label table's rows have no usable `{name}` column"))
+    }
+
+    let mut newest: HashMap<u64, u64> = HashMap::new();
+    for batch in &batches {
+        let vids = column::<UInt64Array>(batch, "_vid")?;
+        let versions = column::<UInt64Array>(batch, "_version")?;
+        for (&vid, &version) in vids.values().iter().zip(versions.values()) {
+            let slot = newest.entry(vid).or_insert(version);
+            *slot = (*slot).max(version);
+        }
+    }
+    batches
+        .into_iter()
+        .map(|batch| {
+            let vids = column::<UInt64Array>(&batch, "_vid")?;
+            let versions = column::<UInt64Array>(&batch, "_version")?;
+            let deleted = column::<BooleanArray>(&batch, "_deleted")?;
+            let keep: BooleanArray = (0..batch.num_rows())
+                .map(|i| {
+                    let gone = deleted.is_valid(i) && deleted.value(i);
+                    Some(!gone && newest.get(&vids.value(i)) == Some(&versions.value(i)))
+                })
+                .collect();
+            Ok(arrow::compute::filter_record_batch(&batch, &keep)?)
+        })
+        .collect()
+}
+
 /// The first of `failed` as an error: what a caller that asked for the
 /// indexes reports.
 ///
@@ -470,11 +520,16 @@ pub struct IndexManager {
     /// The fork registry, when the store has one: a key column added on
     /// primary widens every live fork branch of the label's table.
     fork_registry: Option<Arc<crate::fork::ForkRegistryHandle>>,
-    /// Whether this manager serves a forked session. An index whose build
-    /// rewrites the label table (a derived column's backfill) is refused
-    /// there: on a fork, a table rewrite is a delete-all then an append on
-    /// the branch, which a branch that lacks the new column cannot take.
+    /// Whether this manager serves a fork. The postings of inverted and sparse
+    /// indexes have no branches, so a fork's manager leaves them alone: they
+    /// are primary's, and a fork searches by scanning its rows.
     forked: bool,
+    /// Whether an index whose build rewrites the label table (a derived
+    /// column's backfill) is refused, as in a forked session: on a fork, a
+    /// table rewrite is a delete-all then an append on the branch, which a
+    /// branch that lacks the new column cannot take. A rebuild after a bulk
+    /// load on the fork does rewrite, for columns the branch has.
+    refuse_rewrites: bool,
 }
 
 impl std::fmt::Debug for IndexManager {
@@ -533,21 +588,48 @@ impl IndexManager {
             read_cut: None,
             fork_registry: None,
             forked: false,
+            refuse_rewrites: false,
         }
     }
 
-    /// Mark this manager as serving a forked session (see `forked`).
+    /// Mark this manager as serving a forked session: it writes no postings
+    /// and refuses index builds that rewrite a table.
     #[must_use]
     pub fn with_forked(mut self, forked: bool) -> Self {
         self.forked = forked;
+        self.refuse_rewrites = forked;
         self
+    }
+
+    /// Allow index builds that rewrite a table, on a fork too, for
+    /// `StorageManager::rebuild_index_manager`.
+    pub(crate) fn with_table_rewrites(mut self) -> Self {
+        self.refuse_rewrites = false;
+        self
+    }
+
+    /// Whether a write of `index`'s postings is skipped because this manager
+    /// serves a fork.
+    ///
+    /// The postings are one dataset for the whole store. Written by a fork,
+    /// they listed the fork's rows, and primary's searches missed every row the
+    /// fork had changed or did not know of.
+    #[cfg(feature = "lance-backend")]
+    fn leaves_postings_alone(&self, index: &str) -> bool {
+        if self.forked {
+            debug!(
+                index,
+                "a fork writes no postings; its searches scan its rows"
+            );
+        }
+        self.forked
     }
 
     /// Refuses a table-rewriting index build in a forked session, before
     /// anything is written. Declare the index on primary: a live fork's
     /// branch is widened with the new column, and the fork builds nothing.
     fn refuse_table_rewrite_on_fork(&self, what: &str) -> Result<()> {
-        if self.forked {
+        if self.refuse_rewrites {
             return Err(anyhow!(
                 "{what} rewrites the label table to fill a derived column, which a forked \
                  session cannot do; declare it on primary, which widens live forks"
@@ -600,10 +682,14 @@ impl IndexManager {
         }
     }
 
-    /// Build and persist an inverted index for set-membership queries.
+    /// Build and persist an inverted index for set-membership queries. Does
+    /// nothing on a fork.
     #[cfg(feature = "lance-backend")]
     #[instrument(skip(self), level = "info")]
     pub async fn create_inverted_index(&self, mut config: InvertedIndexConfig) -> Result<()> {
+        if self.leaves_postings_alone(&config.name) {
+            return Ok(());
+        }
         let label = &config.label;
         let property = &config.property;
         info!(
@@ -618,6 +704,7 @@ impl IndexManager {
                 schema.label_hint(label)
             ));
         }
+        check_index_name(&schema, &IndexDefinition::Inverted(config.clone()))?;
 
         // Serialize this full-rebuild overwrite against a concurrent flush incremental
         // update of the same postings dataset (issue #95).
@@ -637,7 +724,7 @@ impl IndexManager {
         let table = table_names::vertex_table_name(label);
         let outcome = if let Some(backend) = self.backend.as_ref() {
             if backend.table_exists(&table).await? {
-                let batches = backend.scan(ScanRequest::all(&table)).await?;
+                let batches = newest_live_rows(backend.scan(ScanRequest::all(&table)).await?)?;
                 index
                     .build_from_batches(&batches, |n| info!("Indexed {} terms", n))
                     .await?;
@@ -1106,9 +1193,7 @@ impl IndexManager {
         // anything is built; one already in the catalog is recorded `Failed`,
         // which neither the flush nor the rebuild checker retries, rather than
         // attempted (and logged) at every flush.
-        if let Some(clash) = schema.scalar_index_name_clash(&config) {
-            return Err(anyhow!("Cannot create index '{}': {clash}", config.name));
-        }
+        check_index_name(&schema, &IndexDefinition::Scalar(config.clone()))?;
         if let Err(reason) = schema.resolve_scalar_index(&mut config) {
             if !schema.records_scalar_index(&config) {
                 return Err(anyhow!("Cannot create index '{}': {reason}", config.name));
@@ -2100,6 +2185,7 @@ impl IndexManager {
                 schema.label_hint(label)
             ));
         }
+        check_index_name(&schema, &IndexDefinition::JsonFullText(config.clone()))?;
         let registered = schema
             .properties
             .get(label)
@@ -2677,7 +2763,8 @@ impl IndexManager {
     /// Applies incremental updates to an inverted index.
     ///
     /// Instead of rebuilding the entire index, this method updates only the
-    /// changed entries, making it much faster for small mutations.
+    /// changed entries, making it much faster for small mutations. Does nothing
+    /// on a fork.
     ///
     /// # Errors
     ///
@@ -2693,6 +2780,9 @@ impl IndexManager {
         added: &HashMap<Vid, Vec<String>>,
         removed: &HashSet<Vid>,
     ) -> Result<()> {
+        if self.leaves_postings_alone(&config.name) {
+            return Ok(());
+        }
         info!(
             added = added.len(),
             removed = removed.len(),
@@ -2717,13 +2807,16 @@ impl IndexManager {
 
     /// Create (and backfill) a scored sparse-vector index. Mirrors
     /// `create_inverted_index`: build from the flushed vertex dataset if it
-    /// exists, then register + persist the config.
+    /// exists, then register + persist the config. Does nothing on a fork.
     #[cfg(feature = "lance-backend")]
     #[instrument(skip(self), level = "info")]
     pub async fn create_sparse_vector_index(
         &self,
         mut config: SparseVectorIndexConfig,
     ) -> Result<()> {
+        if self.leaves_postings_alone(&config.name) {
+            return Ok(());
+        }
         let label = &config.label;
         let property = &config.property;
         info!(
@@ -2738,6 +2831,7 @@ impl IndexManager {
                 schema.label_hint(label)
             ));
         }
+        check_index_name(&schema, &IndexDefinition::Sparse(config.clone()))?;
 
         // Serialize this full-rebuild overwrite against a concurrent flush incremental
         // update of the same postings dataset (issue #95).
@@ -2761,7 +2855,7 @@ impl IndexManager {
             // Err propagates (a backend fault must surface, not silently build an empty
             // index); Ok(false) is the not-yet-flushed create-before-ingest case.
             if backend.table_exists(&table).await? {
-                let batches = backend.scan(ScanRequest::all(&table)).await?;
+                let batches = newest_live_rows(backend.scan(ScanRequest::all(&table)).await?)?;
                 index
                     .build_from_batches(&batches, |n| debug!("Indexed {} sparse docs", n))
                     .await?;
@@ -2791,7 +2885,8 @@ impl IndexManager {
     }
 
     /// Applies incremental updates to a sparse-vector index (load-modify-write,
-    /// same semantics as the set-membership inverted index).
+    /// same semantics as the set-membership inverted index). Does nothing on a
+    /// fork.
     #[cfg(feature = "lance-backend")]
     #[instrument(skip(self, added, removed), level = "info", fields(
         label = %config.label,
@@ -2803,6 +2898,9 @@ impl IndexManager {
         added: &HashMap<Vid, Vec<(u32, f32)>>,
         removed: &HashSet<Vid>,
     ) -> Result<()> {
+        if self.leaves_postings_alone(&config.name) {
+            return Ok(());
+        }
         info!(
             added = added.len(),
             removed = removed.len(),
@@ -2980,7 +3078,7 @@ fn searched_exactly(schema: &uni_common::core::schema::Schema, config: &VectorIn
 /// the catalog had been published, left the batch's labels behind and the
 /// index recorded `ONLINE` with no artifact on disk.
 ///
-/// Checks: the label is declared; a vector index is on a declared
+/// Checks: the label is declared; the name is free or the index's own; a vector index is on a declared
 /// `VECTOR(N)` property with `N > 0`, its metric and algorithm have an ANN
 /// backend (an L1 index needs none: it is searched exactly), its PQ
 /// sub-vectors divide the dimension, an IVF_RQ index's dimension is a
@@ -3003,6 +3101,7 @@ pub fn check_index_declaration(
             schema.label_hint(label)
         ));
     }
+    check_index_name(schema, def)?;
     match def {
         IndexDefinition::Vector(config) => check_vector_declaration(schema, config),
         IndexDefinition::FullText(config) => crate::backend::fts_analyzer::to_inverted_params(
@@ -3018,6 +3117,22 @@ pub fn check_index_declaration(
             )
         }),
         _ => Ok(()),
+    }
+}
+
+/// Refuses the name of another index, or one kept for the storage engine's own.
+///
+/// Before anything is built: the storage engine replaces an index by name, so a
+/// build that only the catalog refused had already taken the artifact of the
+/// index that held the name, or made one that failed every later flush.
+#[cfg(feature = "lance-backend")]
+fn check_index_name(
+    schema: &uni_common::core::schema::Schema,
+    def: &IndexDefinition,
+) -> Result<()> {
+    match schema.index_name_clash(def) {
+        Some(clash) => Err(anyhow!("Cannot create index '{}': {clash}", def.name())),
+        None => Ok(()),
     }
 }
 
@@ -3165,5 +3280,44 @@ fn same_index(a: &IndexDefinition, b: &IndexDefinition) -> bool {
     match (a, b) {
         (IndexDefinition::Scalar(x), IndexDefinition::Scalar(y)) => x.properties == y.properties,
         _ => true,
+    }
+}
+
+#[cfg(all(test, feature = "lance-backend"))]
+mod postings_tests {
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, BooleanArray, RecordBatch, UInt64Array};
+
+    use super::newest_live_rows;
+
+    fn rows(rows: &[(u64, u64, bool)]) -> RecordBatch {
+        let vids: UInt64Array = rows.iter().map(|r| Some(r.0)).collect();
+        let versions: UInt64Array = rows.iter().map(|r| Some(r.1)).collect();
+        let deleted: BooleanArray = rows.iter().map(|r| Some(r.2)).collect();
+        RecordBatch::try_from_iter([
+            ("_vid", Arc::new(vids) as ArrayRef),
+            ("_version", Arc::new(versions) as ArrayRef),
+            ("_deleted", Arc::new(deleted) as ArrayRef),
+        ])
+        .expect("three columns of one length")
+    }
+
+    /// 1 was updated, in another batch, 2 deleted, 3 written once and 4
+    /// written again after it was deleted.
+    #[test]
+    fn an_index_is_built_over_the_newest_live_row_of_each_vertex() {
+        let batches = vec![
+            rows(&[(1, 1, false), (2, 1, false), (3, 1, false), (4, 1, false)]),
+            rows(&[(1, 2, false), (2, 2, true), (4, 2, true), (4, 3, false)]),
+        ];
+        let kept = newest_live_rows(batches).expect("the columns are there");
+        assert_eq!(
+            kept,
+            [
+                rows(&[(3, 1, false)]),
+                rows(&[(1, 2, false), (4, 3, false)])
+            ]
+        );
     }
 }

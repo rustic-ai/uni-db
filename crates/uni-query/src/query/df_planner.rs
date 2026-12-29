@@ -87,6 +87,7 @@ use uni_common::semantics::{KeyDomain, key_domain};
 use uni_cypher::ast::{
     CypherLiteral, Direction as AstDirection, Expr, Pattern, PatternElement, SortItem,
 };
+use uni_cypher::visit::{reads_of, unbound_name};
 use uni_store::runtime::l0::L0Buffer;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::storage::direction::Direction;
@@ -2211,6 +2212,7 @@ impl HybridPhysicalPlanner {
                         l0_manager: l0_mgr,
                         property_manager: Some(self.graph_ctx.property_manager().clone()),
                         l0_buffers,
+                        warnings: Arc::clone(self.graph_ctx.warnings()),
                     }
                 };
                 Ok(Arc::new(
@@ -5238,22 +5240,6 @@ impl HybridPhysicalPlanner {
             // Variable-length traversal
             let max_hops =
                 Self::supported_hops(min_hops, max_hops, qpp_steps.map_or(1, <[_]>::len))?;
-            if edge_type_ids.is_empty() {
-                // No edge types - for min_hops=0, we can still emit zero-length paths
-                // Use BindZeroLengthPath to create path with just the source node
-                if let (0, Some(path_var)) = (min_hops, path_variable) {
-                    return Ok(Arc::new(BindZeroLengthPathExec::new(
-                        input_plan,
-                        source_variable.to_string(),
-                        path_var.to_string(),
-                        self.graph_ctx.clone(),
-                    )));
-                } else if min_hops == 0 && step_variable.is_none() {
-                    // min_hops=0 but no path variable - just return input as-is
-                    // (the target is the same as source for zero-length)
-                    return Ok(input_plan);
-                }
-            }
             {
                 // Resolve target properties for VLP (same logic as single-hop above)
                 let vlp_target_label_name_str =
@@ -8242,13 +8228,12 @@ impl HybridPhysicalPlanner {
         Ok(Arc::new(SortExec::new(lex_ordering, input_plan)))
     }
 
-    /// Plan a limit operation.
-    /// Resolve a `Limit`'s counts against this execution's parameters.
+    /// Resolve a `Limit`'s counts for this execution.
     ///
-    /// A count is a [`CountExpr::Param`] only in a statement planned before
-    /// its parameters existed (`prepare`). Such a plan also left any KNN below
-    /// the limit unsized, so it is sized here, by the planner's own rule, now
-    /// that the counts are known.
+    /// A count is a [`CountExpr::Param`] in a statement planned before its
+    /// parameters existed (`prepare`), and wherever it calls `rand()`. Such a
+    /// plan also left any KNN below the limit unsized, so it is sized here, by
+    /// the planner's own rule, now that the counts are known.
     ///
     /// [`CountExpr::Param`]: crate::query::planner::CountExpr::Param
     fn resolve_limit_counts<'p>(
@@ -11139,41 +11124,46 @@ fn collect_plan_variables_into(plan: &LogicalPlan, out: &mut HashSet<String>) {
     }
 }
 
-/// The variables `expr` reads, as a set.
-fn variable_set(expr: &Expr) -> HashSet<String> {
-    expr.free_variables().names.into_iter().collect()
-}
-
-/// The variables a join conjunct reads, pattern predicates included.
+/// The variables of either input of a join that `expr` may read.
 ///
-/// [`Expr::free_variables`] does not look inside a pattern predicate, so
-/// `NOT (m)-[:R]->()` used to read no variable at all, was classified as a
-/// constant and stayed in the filter above the join, evaluated once per joined
-/// pair although it depends on `m` alone (#330). Here a pattern predicate
-/// reads the variables its pattern names.
+/// `None` when it surely reads a variable that neither input is known to bind:
+/// no side can evaluate it then, and it must stay above the join.
 ///
-/// `None` when a pattern predicate's variables cannot be listed with
-/// certainty; the conjunct must then stay above the join, where every
-/// variable is in scope.
-fn conjunct_variables(conjunct: &Expr) -> Option<HashSet<String>> {
-    fn walk(expr: &Expr, out: &mut HashSet<String>) -> Option<()> {
-        match expr {
-            Expr::Exists {
-                query,
-                from_pattern_predicate: true,
-            } => out.extend(pattern_predicate_variables(query)?),
-            Expr::UnaryOp { expr, .. } => walk(expr, out)?,
-            Expr::BinaryOp { left, right, .. } => {
-                walk(left, out)?;
-                walk(right, out)?;
-            }
-            other => out.extend(other.free_variables().names),
+/// What a pattern predicate, a subquery or a pattern comprehension reads
+/// counts. With the plain names of a conjunct alone, `NOT (m)-[:R]->()` read
+/// nothing and was evaluated once per joined pair (#330), and
+/// `b.k = 5 OR size([(a)-[:R]->(q) | q]) = 1` read `b` alone: it was pushed to
+/// the side of `b`, where `a` was a new variable of the pattern.
+fn join_reads(
+    expr: &Expr,
+    left: &HashSet<String>,
+    right: &HashSet<String>,
+) -> Option<HashSet<String>> {
+    fn names_unknown(expr: &Expr, known: &dyn Fn(&str) -> bool) -> bool {
+        // A pattern predicate binds nothing: each name in it is a read.
+        if let Expr::Exists {
+            query,
+            from_pattern_predicate: true,
+        } = expr
+        {
+            return pattern_predicate_variables(query)
+                .is_none_or(|names| names.iter().any(|name| !known(name)));
         }
-        Some(())
+        match expr {
+            Expr::UnaryOp { expr, .. } => names_unknown(expr, known),
+            Expr::BinaryOp { left, right, .. } => {
+                names_unknown(left, known) || names_unknown(right, known)
+            }
+            other => unbound_name(other, known).is_some(),
+        }
     }
-    let mut out = HashSet::new();
-    walk(conjunct, &mut out)?;
-    Some(out)
+    let known = |name: &str| left.contains(name) || right.contains(name);
+    if names_unknown(expr, &known) {
+        return None;
+    }
+    let scope = left.union(right).map(String::as_str);
+    let reads = reads_of(expr, scope).into_iter().map(str::to_string);
+    Some(reads.collect())
 }
 
 /// Whether `conjunct` is `[NOT] EXISTS { … }` written as a subquery (not a
@@ -11228,7 +11218,10 @@ fn exists_join_shape<'a>(
     fn holds_subquery(expr: &Expr) -> bool {
         if matches!(
             expr,
-            Expr::Exists { .. } | Expr::CountSubquery(_) | Expr::CollectSubquery(_)
+            Expr::Exists { .. }
+                | Expr::CountSubquery(_)
+                | Expr::CollectSubquery(_)
+                | Expr::PatternComprehension { .. }
         ) {
             return true;
         }
@@ -11279,13 +11272,7 @@ fn exists_join_shape<'a>(
     let mut body_only = Vec::new();
     let mut condition = Vec::new();
     for conjunct in split_and_conjuncts(predicate) {
-        let variables = conjunct_variables(&conjunct)?;
-        if !variables
-            .iter()
-            .all(|v| body.contains(v) || outer.contains(v))
-        {
-            return None;
-        }
+        let variables = join_reads(&conjunct, &body, outer)?;
         if variables.is_subset(&body) {
             if variables.is_empty() {
                 return None;
@@ -11400,12 +11387,17 @@ fn classify_join_predicate(
             right,
         } = &conjunct
         {
-            let lv = variable_set(left);
-            let rv = variable_set(right);
-            let l_in_left = !lv.is_empty() && lv.is_subset(left_vars);
-            let r_in_right = !rv.is_empty() && rv.is_subset(right_vars);
-            let l_in_right = !lv.is_empty() && lv.is_subset(right_vars);
-            let r_in_left = !rv.is_empty() && rv.is_subset(left_vars);
+            let within = |reads: &Option<HashSet<String>>, side: &HashSet<String>| {
+                reads
+                    .as_ref()
+                    .is_some_and(|names| !names.is_empty() && names.is_subset(side))
+            };
+            let lv = join_reads(left, left_vars, right_vars);
+            let rv = join_reads(right, left_vars, right_vars);
+            let l_in_left = within(&lv, left_vars);
+            let r_in_right = within(&rv, right_vars);
+            let l_in_right = within(&lv, right_vars);
+            let r_in_left = within(&rv, left_vars);
             if l_in_left && r_in_right {
                 equi_pairs.push(((**left).clone(), (**right).clone()));
                 continue;
@@ -11418,7 +11410,7 @@ fn classify_join_predicate(
 
         // Not an equi-join — classify by which sides its variables belong to.
         // A conjunct whose variables cannot all be named stays above the join.
-        let Some(vars) = conjunct_variables(&conjunct) else {
+        let Some(vars) = join_reads(&conjunct, left_vars, right_vars) else {
             residual_parts.push(conjunct);
             continue;
         };

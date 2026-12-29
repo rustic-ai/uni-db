@@ -156,3 +156,139 @@ async fn tx_path_parameterized_limit_not_frozen_by_cache() -> Result<()> {
     tx.rollback();
     Ok(())
 }
+
+/// A count that calls `rand()` is planned as an expression and not as the
+/// number one call gave.
+///
+/// ReturnSkipLimit1 \[3\] allows the call; the plan is
+/// cached and reused, so a number in it would answer every later execution.
+#[test]
+fn a_random_count_is_no_constant_of_the_plan() -> Result<()> {
+    use std::sync::Arc;
+    use uni_db::core::schema::Schema;
+
+    let env = uni_query::PlannerEnv::detached(Arc::new(Schema::default()));
+    let params = uni_query::ParamBinding::bound([("n".to_string(), Value::Int(9))]);
+    let mut wrong = Vec::new();
+    for binding in [params, uni_query::ParamBinding::Deferred] {
+        let env = env.with_params(binding.clone());
+        for (count, constant) in [
+            ("3 + 4", true),
+            ("toInteger(rand() * 9)", false),
+            ("toInteger(random() * 9)", false),
+            ("toInteger(rand() * $n)", false),
+        ] {
+            for clause in ["LIMIT", "SKIP"] {
+                let query = format!("UNWIND [1, 2] AS i RETURN i {clause} {count}");
+                match env.planner().plan(uni_cypher::parse(&query)?) {
+                    Ok(plan) => {
+                        // `CountExpr::Const` or `CountExpr::Param`.
+                        let folded = format!("{plan:?}").contains("Some(Const(");
+                        if folded != constant {
+                            wrong.push(format!("{query} under {binding:?}: folded {folded}"));
+                        }
+                    }
+                    Err(e) => wrong.push(format!("{query} under {binding:?}: {e:#}")),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+    Ok(())
+}
+
+/// A count that calls `rand()` reads the parameters of its own execution.
+///
+/// `rand()` is at least 0 and less than 1, so `toInteger(rand())` is 0 and the
+/// counts are known: `$n`, whatever the plan of the same text ran with before.
+#[tokio::test]
+async fn a_random_count_reads_the_parameters_of_its_execution() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    seed_items(&db, 10).await?;
+    let session = db.session();
+    for (template, rest) in [
+        (
+            "UNWIND range(1, 10) AS i WITH i LIMIT {n} RETURN count(i) AS c",
+            false,
+        ),
+        (
+            "UNWIND range(1, 10) AS i WITH i SKIP {n} RETURN count(i) AS c",
+            true,
+        ),
+        (
+            "UNWIND range(1, 10) AS i WITH i ORDER BY i DESC LIMIT {n} RETURN count(i) AS c",
+            false,
+        ),
+        (
+            "CALL { UNWIND range(1, 10) AS i RETURN i LIMIT {n} } RETURN count(i) AS c",
+            false,
+        ),
+        (
+            "MATCH (x:Item) WITH x LIMIT {n} RETURN count(x) AS c",
+            false,
+        ),
+    ] {
+        let query = template.replace("{n}", "toInteger(rand()) + $n");
+        let tx = session.tx().await?;
+        let prepared = session.prepare(&query).await?;
+        for n in [2i64, 7, 0] {
+            let expected = if rest { 10 - n } else { n };
+            let in_session = session.query_with(&query).param("n", n).fetch_all().await?;
+            let in_tx = tx.query_with(&query).param("n", n).fetch_all().await?;
+            let of_prepared = prepared.execute(&[("n", Value::Int(n))]).await?;
+            for (route, result) in [
+                ("session", in_session),
+                ("transaction", in_tx),
+                ("prepared", of_prepared),
+            ] {
+                let count: i64 = result.rows()[0].get("c")?;
+                assert_eq!(count, expected, "{route}, n = {n}: {query}");
+            }
+        }
+        tx.rollback();
+    }
+    Ok(())
+}
+
+/// Return6 \[15\]: `rand()` in an aggregate is refused under either of its
+/// names, and a count is judged by its value whenever that is known.
+#[tokio::test]
+async fn both_names_of_rand_are_judged_alike() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    let session = db.session();
+    for name in ["rand", "random", "RANDOM"] {
+        for (query, detail) in [
+            (
+                format!("RETURN count({name}()) AS v"),
+                "NonConstantExpression",
+            ),
+            (
+                format!("UNWIND [1, 2] AS i RETURN sum(i * {name}()) AS v"),
+                "NonConstantExpression",
+            ),
+            (
+                format!("UNWIND [1, 2] AS i RETURN i LIMIT toInteger({name}()) - 1"),
+                "NegativeIntegerArgument",
+            ),
+            (
+                format!("UNWIND [1, 2] AS i RETURN i SKIP {name}() * 0 + 0.5"),
+                "InvalidArgumentType",
+            ),
+            (
+                format!("UNWIND [1, 2] AS i RETURN i LIMIT toInteger({name}() * i)"),
+                "NonConstantExpression",
+            ),
+        ] {
+            let error = match session.query(&query).await {
+                Ok(result) => anyhow::bail!("{query}: {} rows", result.rows().len()),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(error.contains(detail), "{query}: {error}");
+        }
+        let one = session
+            .query(&format!("RETURN 0 <= {name}() AND {name}() < 1 AS v"))
+            .await?;
+        assert!(one.rows()[0].get::<bool>("v")?, "{name}");
+    }
+    Ok(())
+}

@@ -1481,7 +1481,26 @@ impl Writer {
             );
             self.finish_wal_replay().await?;
         }
+        self.set_aside_torn_wal_tail().await?;
         Ok(count)
+    }
+
+    /// Moves a damaged last segment out of the log once it was replayed; see
+    /// [`WriteAheadLog::set_aside_torn_tail`]. A no-op without a WAL.
+    ///
+    /// Every writable open calls it before the store takes a write. A
+    /// read-only one leaves the segment to the writer.
+    ///
+    /// # Errors
+    /// The segment could not be moved; the store must not be written to then.
+    pub async fn set_aside_torn_wal_tail(&self) -> Result<()> {
+        let wal = self.l0_manager.get_current().read().wal.clone();
+        if let Some(wal) = wal {
+            wal.set_aside_torn_tail()
+                .await
+                .context("the damaged last WAL segment could not be set aside")?;
+        }
+        Ok(())
     }
 
     /// Read the WAL segments above `wal_high_water_mark` for replay, in LSN
@@ -7093,9 +7112,8 @@ impl Writer {
         manifest.schema_version = property_change::changed(&catalog, change)?.schema_version;
         if change.covers_nodes(&catalog) {
             // The rows keep the UIDs of the content they had.
-            manifest.writer_features.retain(|f| {
-                f != uni_common::core::schema::WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS
-            });
+            uni_common::core::schema::StoreMark::CONTENT_UIDS_WITHOUT_NULLS
+                .remove_from(&mut manifest.writer_features);
         }
 
         let what = format!(
@@ -8127,87 +8145,104 @@ impl Writer {
             vertices
         };
 
-        // M8: durable label-only mutations across flush windows.
+        // Labels that changed, across flush windows.
         //
         // `SET n:Label` / `REMOVE n:Label` mark the vid in
-        // `vertex_label_overwrites` and update `vertex_labels`, but for a
-        // vid flushed in a PRIOR window they never re-add it to
-        // `vertex_properties`. The loops above key off `vertex_properties`,
-        // so such a relabel would be silently lost: absent from the main
-        // table, the per-label datasets, and the VidLabelsIndex (and so
-        // `rebuild_vid_labels_index` reads stale labels after a restart).
-        // The same-window create+relabel case already works because the
-        // create put the vid in `vertex_properties`.
+        // `vertex_label_overwrites` and update `vertex_labels`. For a vid
+        // flushed in a PRIOR window two things follow that the loops above,
+        // which key off `vertex_properties`, do not do:
         //
-        // Re-derive each overwrite-only vid by fetching its persisted props
-        // and labels, then route it into `main_vertices` (main table +
-        // index), the new per-label datasets, and a tombstone in any
-        // per-label dataset it left. `MATCH (n:OldLabel)` scans the
-        // per-label table directly, so the old-label tombstone is required.
-        let overwrite_only: Vec<(Vid, Vec<String>, u64)> = {
+        // 1. Its row in the table of every label it LEFT must be retired by a
+        //    tombstone: `MATCH (n:OldLabel)` scans that table alone. That holds
+        //    whether or not a property was written in the same window. A
+        //    vertex with one used to be left out here, and a statement on the
+        //    old label then changed or deleted the living vertex.
+        // 2. Without a property write it has no row in this flush at all, so
+        //    its persisted properties and times are fetched and its row is
+        //    written again under the new labels, for the main table, the label
+        //    tables and the VidLabelsIndex.
+        let relabelled: Vec<(Vid, Vec<String>, u64, bool)> = {
             let old_l0 = old_l0_arc.read();
             old_l0
                 .vertex_label_overwrites
                 .iter()
-                .filter(|vid| {
-                    !old_l0.vertex_properties.contains_key(*vid)
-                        && !old_l0.vertex_tombstones.contains(*vid)
-                })
+                .filter(|vid| !old_l0.vertex_tombstones.contains(*vid))
                 .map(|vid| {
                     let labels = old_l0.vertex_labels.get(vid).cloned().unwrap_or_default();
                     let version = old_l0.vertex_write_version(*vid);
-                    (*vid, labels, version)
+                    let has_row = old_l0.vertex_properties.contains_key(vid);
+                    (*vid, labels, version, has_row)
                 })
                 .collect()
         };
-        // Both reads below are batched over the whole relabel set rather than
-        // issued twice per vid (#220). The version bounds are unchanged: the
-        // props read carries the high-water mark as before, and the labels read
-        // carries none, matching `find_vertex_labels_in_storage`, which ranks
-        // versions itself rather than filtering on one.
-        let relabel_vids: Vec<Vid> = overwrite_only.iter().map(|(vid, ..)| *vid).collect();
-        let relabel_props = MainVertexDataset::find_batch_props_by_vids(
+        // Every read below is batched over the whole relabel set rather than
+        // issued per vid (#220), and is free without one. The props read
+        // carries the high-water mark; the others carry no bound, matching
+        // `find_vertex_labels_in_storage`, which ranks versions itself rather
+        // than filtering on one.
+        let relabelled_vids: Vec<Vid> = relabelled.iter().map(|(vid, ..)| *vid).collect();
+        let rowless_vids: Vec<Vid> = relabelled
+            .iter()
+            .filter(|(.., has_row)| !has_row)
+            .map(|(vid, ..)| *vid)
+            .collect();
+        let stored_labels = MainVertexDataset::find_batch_labels_by_vids(
             self.storage.head_backend(),
-            &relabel_vids,
-            self.storage.version_high_water_mark(),
-        )
-        .await?;
-        let relabel_old_labels = MainVertexDataset::find_batch_labels_by_vids(
-            self.storage.head_backend(),
-            &relabel_vids,
+            &relabelled_vids,
             None,
         )
         .await?;
+        let stored_props = MainVertexDataset::find_batch_props_by_vids(
+            self.storage.head_backend(),
+            &rowless_vids,
+            self.storage.version_high_water_mark(),
+        )
+        .await?;
+        let stored_times =
+            MainVertexDataset::find_times_by_vids(self.storage.head_backend(), &rowless_vids, None)
+                .await?;
 
-        for (vid, new_labels, version) in overwrite_only {
-            // Persisted props of the prior-window row — required so the
-            // re-Appended main row does not blank the vertex's properties.
-            let Some(props) = relabel_props.get(&vid).cloned() else {
-                tracing::warn!(
-                    vid = vid.as_u64(),
-                    "label-only mutation for a vid with no persisted main row; skipping flush \
-                     of its relabel"
-                );
-                continue;
-            };
-            // Labels the vid carried BEFORE this relabel; the storage read
-            // reflects pre-flush state. Any label no longer present must be
-            // tombstoned in its per-label dataset.
-            let old_labels = relabel_old_labels.get(&vid).cloned().unwrap_or_default();
+        for (vid, new_labels, version, has_row) in relabelled {
+            if !has_row {
+                // Persisted props of the prior-window row — required so the
+                // re-Appended main row does not blank the vertex's properties.
+                let Some(props) = stored_props.get(&vid).cloned() else {
+                    tracing::warn!(
+                        vid = vid.as_u64(),
+                        "label-only mutation for a vid with no persisted main row; skipping \
+                         flush of its relabel"
+                    );
+                    continue;
+                };
+                // A time the buffer holds is newer than the stored one.
+                {
+                    let old_l0 = old_l0_arc.read();
+                    let stored = stored_times.get(&vid).copied().unwrap_or_default();
+                    let created_at = old_l0.vertex_created_at.get(&vid).copied();
+                    if let Some(ts) = created_at.or(stored.created_at) {
+                        vertex_created_at.insert(vid, ts);
+                    }
+                    let updated_at = old_l0.vertex_updated_at.get(&vid).copied();
+                    if let Some(ts) = updated_at.or(stored.updated_at) {
+                        vertex_updated_at.insert(vid, ts);
+                    }
+                }
 
-            main_vertices.push((vid, new_labels.clone(), props.clone(), false, version));
-            for label in &new_labels {
-                if let Some(label_id) = schema.label_id_by_name(label) {
-                    vertices_by_label.entry(label_id).or_default().push((
-                        vid,
-                        new_labels.clone(),
-                        props.clone(),
-                        false,
-                        version,
-                    ));
+                main_vertices.push((vid, new_labels.clone(), props.clone(), false, version));
+                for label in &new_labels {
+                    if let Some(label_id) = schema.label_id_by_name(label) {
+                        vertices_by_label.entry(label_id).or_default().push((
+                            vid,
+                            new_labels.clone(),
+                            props.clone(),
+                            false,
+                            version,
+                        ));
+                    }
                 }
             }
-            for label in &old_labels {
+            // The storage read reflects the state before this flush.
+            for label in stored_labels.get(&vid).into_iter().flatten() {
                 if !new_labels.contains(label)
                     && let Some(label_id) = schema.label_id_by_name(label)
                 {
@@ -8336,6 +8371,9 @@ impl Writer {
             .chain(tombstones_by_label.keys())
             .copied()
             .collect();
+        // The postings of inverted and sparse indexes have no branches and are
+        // primary's alone, so a fork's flush collects nothing for them.
+        let writes_postings = self.storage.fork_scope().is_none();
         for label_id in all_label_ids {
             let vertices = vertices_by_label.remove(&label_id).unwrap_or_default();
             let label_name = schema
@@ -8351,6 +8389,7 @@ impl Writer {
 
             for idx in &schema.indexes {
                 if let IndexDefinition::Inverted(cfg) = idx
+                    && writes_postings
                     && cfg.label == label_name
                 {
                     let mut added: HashMap<Vid, Vec<String>> = HashMap::new();
@@ -8400,6 +8439,7 @@ impl Writer {
 
             for idx in &schema.indexes {
                 if let IndexDefinition::Sparse(cfg) = idx
+                    && writes_postings
                     && cfg.label == label_name
                 {
                     let mut added: HashMap<Vid, Vec<(u32, f32)>> = HashMap::new();

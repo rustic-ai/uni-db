@@ -153,11 +153,17 @@ fn body_rows(w: i64) -> Vec<RecordBatch> {
 /// was shown as the fact's derivation.
 #[tokio::test]
 async fn explain_prefers_a_clause_whose_values_are_known_to_match() {
-    let program = compiled(
-        "CREATE RULE r AS MATCH (n:First) YIELD KEY n, unknown.fn(n.w) AS v \
+    for uncomputable in ["unknown.fn(n.w)", "similar_to('a', 'b')"] {
+        assert_second_clause_explains(uncomputable).await;
+    }
+}
+
+async fn assert_second_clause_explains(uncomputable: &str) {
+    let program = compiled(&format!(
+        "CREATE RULE r AS MATCH (n:First) YIELD KEY n, {uncomputable} AS v \
          CREATE RULE r AS MATCH (n:Second) YIELD KEY n, n.w AS v \
          EXPLAIN RULE r",
-    );
+    ));
     let facts = RowStore::from([(
         "r".to_string(),
         RowRelation::new(
@@ -189,8 +195,71 @@ async fn explain_prefers_a_clause_whose_values_are_known_to_match() {
     assert_eq!(tree.children.len(), 1, "{tree:?}");
     assert_eq!(
         tree.children[0].clause_index, 1,
-        "explained by a clause that yields another value: {tree:?}"
+        "{uncomputable}: explained by a clause that yields another value: {tree:?}"
     );
+}
+
+/// `EXPLAIN RULE r` over one fact, `n` with `v` 5, whose clause has one body
+/// row binding `n` to a node with `w` 0.
+async fn explain_error(program: &str) -> String {
+    let program = compiled(program);
+    let facts = RowStore::from([(
+        "r".to_string(),
+        RowRelation::new(
+            vec!["n".to_string(), "v".to_string()],
+            vec![HashMap::from([
+                ("n".to_string(), node(0)),
+                ("v".to_string(), Value::Int(5)),
+            ])],
+        ),
+    )]);
+    let source = Source {
+        body: HashMap::from([("First".to_string(), body_rows(0))]),
+    };
+    explain_rule(
+        &explain_query(&program),
+        &program,
+        &source,
+        &LocyConfig::default(),
+        &facts,
+        &mut LocyStats::default(),
+        None,
+        None,
+    )
+    .await
+    .map(|tree| format!("{tree:?}"))
+    .expect_err("the evaluation failure is reported")
+    .to_string()
+}
+
+/// A yielded value whose evaluation fails is an error. It counted as "could
+/// not be compared", so the fact was explained by a row that may not yield it.
+#[tokio::test]
+async fn explain_reports_a_yielded_value_that_fails_to_evaluate() {
+    let error = explain_error(
+        "CREATE RULE r AS MATCH (n:First) YIELD KEY n, 1 / n.w AS v \
+         EXPLAIN RULE r",
+    )
+    .await;
+    assert!(error.contains("zero"), "{error}");
+}
+
+/// A source that hands over no parameters has each `$name` refused by name,
+/// in the command and in the rule it explains.
+#[tokio::test]
+async fn a_source_without_parameters_refuses_each_parameter() {
+    for program in [
+        "CREATE RULE r AS MATCH (n:First) YIELD KEY n, 5 AS v \
+         EXPLAIN RULE r WHERE n.w = $limit",
+        "CREATE RULE r AS MATCH (n:First) YIELD KEY n, $limit AS v \
+         EXPLAIN RULE r",
+    ] {
+        let error = explain_error(program).await;
+        assert!(
+            error.contains("ParameterMissing") && error.contains("limit"),
+            "{program}: {error}"
+        );
+    }
 }
 
 /// A column no decoder reads used to give every fact NULL in it, a value a
@@ -218,9 +287,7 @@ fn an_undecodable_value_is_an_error_everywhere() {
     use arrow_schema::{DataType, Field};
     use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF};
     use datafusion::scalar::ScalarValue;
-    use uni_query::query::df_graph::common::{
-        cv_array_to_large_list, extract_vids_from_cypher_value_column,
-    };
+    use uni_query::query::df_graph::common::{extract_vids_from_cypher_value_column, loop_lists};
     use uni_query_functions::df_udfs::{create_cypher_size_udf, create_id_udf, scalar_to_value};
 
     let scalar = ScalarValue::try_from_array(&garbage(), 0).unwrap();
@@ -238,10 +305,7 @@ fn an_undecodable_value_is_an_error_everywhere() {
             "entity column",
             extract_vids_from_cypher_value_column(garbage().as_ref()).is_ok(),
         ),
-        (
-            "list column",
-            cv_array_to_large_list(garbage().as_ref()).is_ok(),
-        ),
+        ("list column", loop_lists(&garbage(), "a loop").is_ok()),
         ("function argument", scalar_to_value(&scalar).is_ok()),
         (
             "id()",

@@ -155,6 +155,15 @@ WHERE a.title = 'Attention Is All You Need'
 RETURN path, length(path) AS hops
 ```
 
+A path variable holds the whole pattern, in the order it is written, also where
+fixed relationships, variable-length ones and quantified groups alternate:
+
+```cypher
+// 2 to 4 relationships
+MATCH path = (a:Paper)-[:CITES*1..3]->(b:Paper)-[:AUTHORED_BY]->(c:Author)
+RETURN length(path), last(nodes(path)) = c
+```
+
 The relationship variable of a variable-length pattern holds a **list** of
 relationships, so list functions and comprehensions apply to it:
 
@@ -296,9 +305,12 @@ RETURN b.name
 ```
 
 **Restrictions.** A quantified pattern is compiled against declared
-relationship types, so an undeclared type is refused — either declare it, or
-write the sub-pattern without inner variable names so it is planned as an
-ordinary variable-length pattern. Nested quantifiers are not supported.
+relationship types, so an undeclared type is refused, alone or beside declared
+ones (`[:CITES|Undeclared]`) — either declare it, or write a sub-pattern of one
+relationship without inner variable names so it is planned as an ordinary
+variable-length pattern. A relationship type served by a plugin is refused in a
+quantified pattern and in a variable-length relationship. Nested quantifiers
+are not supported.
 
 ---
 
@@ -399,6 +411,15 @@ declared property or a schemaless one:
   rejected when the query is compiled.
 - `STARTS WITH`, `ENDS WITH` and `CONTAINS` with a non-string operand return
   NULL.
+- A list expression over a NULL list is NULL: `reduce`, `all`, `any`, `none`,
+  `single`, `[x IN xs | ..]` and `x IN xs`. Over a value that is no list it is an
+  error. A vector counts as the list of its numbers. Write
+  `coalesce(n.tags, [])` where a missing list is to be an empty one.
+- Most functions of a NULL are NULL, also `date.truncate('month', n.missing)`; without
+  the argument, `date.truncate('month')` takes the current date. `id`, `type`,
+  `labels`, `keys` and `properties` of a value they do not take are an error.
+- A map projection of a NULL is NULL: `n {.name}` after an `OPTIONAL MATCH` that
+  found no `n`.
 
 ### String Operations
 
@@ -861,7 +882,7 @@ String functions take strings: `NULL` gives `NULL`, and any other value is a typ
 
 Math functions take numbers: `NULL` gives `NULL`, and any other value (a string, a duration) is a type error. So are `stDev`, `variance` and the percentiles over a value that is not a number.
 
-`percentileDisc(x, p)` returns one of its inputs, unchanged: over integers it returns an integer, exactly. `percentileCont(x, p)` returns a float interpolated between the inputs around the percentile. The percentile `p` must be a number between `0.0` and `1.0`.
+`percentileDisc(x, p)` returns one of its inputs, unchanged: over integers it returns an integer, exactly. `percentileCont(x, p)` returns a float interpolated between the inputs around the percentile. The percentile `p` must be a number between `0.0` and `1.0`; a NULL is an error.
 
 | Function | Description | Example |
 |----------|-------------|---------|
@@ -1022,6 +1043,10 @@ SKIP 100
 LIMIT 25
 ```
 
+A count is a number, a parameter, or arithmetic over them. A count with
+`rand()`, such as `LIMIT toInteger(rand() * 10)`, is drawn anew each time the
+statement runs.
+
 ---
 
 ## CREATE Clause
@@ -1061,6 +1086,9 @@ CREATE (p)-[:AUTHORED_BY {position: 1}]->(a)
 // Create node and relationship together
 CREATE (p:Paper {title: 'New Paper'})-[:AUTHORED_BY]->(a:Author {name: 'New Author'})
 ```
+
+All properties can come from one parameter, `CREATE (p)-[:AUTHORED_BY $props]->(a)`.
+It must be a map; anything else, null included, is refused.
 
 A relationship needs both of its nodes. If a variable at an end is null, for
 example after an `OPTIONAL MATCH` that found nothing, `CREATE` and `MERGE` are
@@ -1503,6 +1531,13 @@ WHERE a.name = 'Alice' AND b.name = 'Bob'
 SET r.since = 2020
 ```
 
+The target is a property of a node or relationship that an earlier clause bound.
+A name that nothing binds is refused, and so is a part of a value: for a map in
+`n.address`, write `SET n.address = {city: 'Boston', zip: n.address.zip}`, not
+`SET n.address.city = 'Boston'`. A null target, as an `OPTIONAL MATCH` leaves one,
+is skipped. The same rules hold for `REMOVE`, for `ON CREATE SET` and `ON MATCH SET`,
+and in the body of a `FOREACH`.
+
 ### Setting Properties with Parameters
 
 ```cypher
@@ -1597,6 +1632,14 @@ RETURN r
 ```
 
 If the `KNOWS` relationship already exists between Alice and Bob, it is matched. Otherwise, it is created.
+Two such relationships are two matches, so `MERGE` returns two rows, also when the relationship has no name.
+
+A pattern of several relationships is matched as a whole, as in `MATCH`: no relationship is used twice in one match. If the whole pattern has no match, all of it is created, except what earlier clauses bound.
+
+```cypher
+// Matches only where two different relationships lead to b
+MERGE (a:Person {name: 'Alice'})-[:KNOWS]->(b:Person {name: 'Bob'})<-[:KNOWS]-(c:Person)
+```
 
 ---
 
@@ -2180,7 +2223,7 @@ YIELD path
 | Bipartite Check | `uni.algo.isBipartite` | Test bipartiteness |
 | Bridges | `uni.algo.bridges` | Find bridge edges |
 | Articulation Points | `uni.algo.articulationPoints` | Find cut vertices |
-| Elementary Circuits | `uni.algo.elementaryCircuits` | Find all simple cycles |
+| Elementary Circuits | `uni.algo.elementaryCircuits` | Find simple cycles, by default up to 10 nodes long |
 
 ```cypher
 // Topological sort (for DAGs)

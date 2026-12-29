@@ -1256,3 +1256,183 @@ async fn a_key_with_a_dot_is_no_path_of_an_index() -> anyhow::Result<()> {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
+
+/// Names that hold what the engine itself puts around a name, or that are its
+/// own: of a table, of a direction, of a copy written during a replacement.
+const LIKE_THE_ENGINES_OWN: [&str; 14] = [
+    "X",
+    "X_staging",
+    "X_staging_staging",
+    "staging",
+    "_staging",
+    "X_fwd",
+    "X_bwd_staging",
+    "X_L0",
+    "vertices",
+    "edges",
+    "vertices_X",
+    "deltas_X_fwd",
+    "main",
+    // The control: nothing of the engine's.
+    "X_other",
+];
+
+/// Declares each of [`LIKE_THE_ENGINES_OWN`] and gives the `i`th `i + 1`
+/// vertices, each at the end of a relationship of a type of the same name.
+async fn names_like_the_engines_own(path: &std::path::Path) -> anyhow::Result<Uni> {
+    let db = Uni::open(path.display().to_string()).build().await?;
+    for name in LIKE_THE_ENGINES_OWN {
+        db.schema()
+            .label(name)
+            .property_nullable("id", DataType::Int64)
+            .property_nullable("m", DataType::Int64)
+            .apply()
+            .await?;
+    }
+    let session = db.session();
+    for (i, name) in LIKE_THE_ENGINES_OWN.iter().enumerate() {
+        let name = quoted(name);
+        session
+            .run(&format!(
+                "UNWIND range(0, {i}) AS id \
+                 CREATE (:Hub)-[:{name}]->(:{name} {{id: id, m: 0}})"
+            ))
+            .await?;
+    }
+    db.flush().await?;
+    Ok(db)
+}
+
+/// The names of [`LIKE_THE_ENGINES_OWN`] whose vertices or relationships are
+/// not those [`names_like_the_engines_own`] wrote; vertex 0 has `m`.
+async fn wrong_of_the_engines_own(session: &uni_db::Session, of: &str, m: i64) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (i, name) in LIKE_THE_ENGINES_OWN.iter().enumerate() {
+        let want = i as i64 + 1;
+        let name = quoted(name);
+        for (statement, want) in [
+            (format!("MATCH (n:{name}) RETURN count(n) AS c"), want),
+            (format!("MATCH (n:{name}) RETURN sum(n.m) AS c"), m),
+            (
+                format!("MATCH (:Hub)-[r:{name}]->(:{name}) RETURN count(r) AS c"),
+                want,
+            ),
+        ] {
+            let got = count(session, &statement).await;
+            if !matches!(got, Ok(n) if n == want) {
+                wrong.push(format!("{of}: {statement}: {got:?}, want {want}"));
+            }
+        }
+    }
+    wrong
+}
+
+/// The table of `X_staging` was taken for a copy of the table of `X` that a
+/// crash had left, and that of `staging` for one of the table of all vertices;
+/// every open deleted them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_like_the_engines_own_reads_the_same_after_a_reopen() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = names_like_the_engines_own(dir.path()).await?;
+    let mut wrong = wrong_of_the_engines_own(&db.session(), "flushed", 0).await;
+    db.shutdown().await?;
+    for round in ["reopened", "reopened again"] {
+        let db = Uni::open(dir.path().display().to_string()).build().await?;
+        wrong.extend(wrong_of_the_engines_own(&db.session(), round, 0).await);
+        db.shutdown().await?;
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A compaction of `X` wrote its result in place of the table of `X_staging`
+/// first, and deleted that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_like_the_engines_own_outlives_every_compaction() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = names_like_the_engines_own(dir.path()).await?;
+    let session = db.session();
+    let fork = session.fork("f").await?;
+    for name in LIKE_THE_ENGINES_OWN {
+        let name = quoted(name);
+        session
+            .run(&format!("MATCH (n:{name} {{id: 0}}) SET n.m = 1"))
+            .await?;
+    }
+    db.flush().await?;
+    let mut wrong = Vec::new();
+    // The pass that writes each table anew. `db.compaction().compact(name)`
+    // merges the files of a table and replaces none.
+    let stats = db.storage().compact().await?;
+    if stats.semantic_passes < LIKE_THE_ENGINES_OWN.len() {
+        wrong.push(format!(
+            "premise: {} tables of {} written anew",
+            stats.semantic_passes,
+            LIKE_THE_ENGINES_OWN.len()
+        ));
+    }
+    for name in LIKE_THE_ENGINES_OWN {
+        if let Err(error) = db.compaction().compact(name).await {
+            wrong.push(format!("compaction of {name}: {error}"));
+        }
+    }
+    wrong.extend(wrong_of_the_engines_own(&session, "compacted", 1).await);
+    wrong.extend(wrong_of_the_engines_own(&fork, "fork", 0).await);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The storage engine keeps indexes of its own under names that start with
+/// `__lance`. One of the user's by such a name was accepted, and every flush of
+/// the label failed from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_named_like_the_storage_engines_own_is_refused() -> anyhow::Result<()> {
+    let mut wrong = Vec::new();
+    for name in ["__lance_frag_reuse", "__lance_mem_wal"] {
+        for statement in [
+            format!("CREATE INDEX {name} FOR (n:D) ON (n.k)"),
+            format!("CREATE FULLTEXT INDEX {name} FOR (n:D) ON EACH [n.body]"),
+            format!("CREATE INVERTED INDEX {name} FOR (n:D) ON (n.tags)"),
+            format!("CREATE VECTOR INDEX {name} FOR (n:D) ON (n.emb) OPTIONS {{type: 'flat'}}"),
+            format!("CREATE JSON FULLTEXT INDEX {name} FOR (n:D) ON doc"),
+        ] {
+            let db = Uni::temporary().build().await?;
+            db.schema()
+                .label("D")
+                .property_nullable("k", DataType::Int64)
+                .property_nullable("body", DataType::String)
+                .property_nullable("tags", DataType::List(Box::new(DataType::String)))
+                .property_nullable("emb", DataType::Vector { dimensions: 2 })
+                .property_nullable("doc", DataType::CypherValue)
+                .apply()
+                .await?;
+            let session = db.session();
+            let create = "CREATE (:D {k: 1, body: 'a', tags: ['a'], emb: [1.0, 0.0], \
+                          doc: {a: 'a'}})";
+            session.run(create).await?;
+            db.flush().await?;
+
+            match session.run(&statement).await {
+                Ok(_) => wrong.push(format!("{statement}: accepted")),
+                Err(error) if error.to_string().contains(name) => {}
+                Err(error) => wrong.push(format!("{statement}: {error}")),
+            }
+            // The control: the same statement with a name of the user's.
+            let control = statement.replace(name, "lance_mine");
+            if let Err(error) = session.run(&control).await {
+                wrong.push(format!("{control}: {error}"));
+            }
+            let schema = db.schema().current();
+            let held: Vec<&str> = schema.indexes.iter().map(|index| index.name()).collect();
+            if held != ["lance_mine"] {
+                wrong.push(format!("{statement}: the catalog holds {held:?}"));
+            }
+            session.run(create).await?;
+            if let Err(error) = db.flush().await {
+                wrong.push(format!("{statement}: the next flush: {error}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}

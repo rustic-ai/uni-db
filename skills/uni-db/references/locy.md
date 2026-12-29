@@ -610,6 +610,8 @@ DERIVE MERGE a, b                                             // MERGED_WITH edg
 
 `DERIVE MERGE a, b` creates a `MERGED_WITH` edge from `a` to `b`; it does not combine the two nodes. Properties on a `NEW` node are evaluated against the matched row and stored (with an internal `_skolem_id`), and one `NEW` node is created per matched row; edge properties are stored too.
 
+Each clause derives through its own head. The DERIVE command refuses a rule whose DERIVE clause has FOLD, REQUIRE, post-FOLD WHERE or BEST BY, or whose clauses have different PRIORITY values, and an endpoint the body does not bind to a node: put the FOLD in a `YIELD KEY` rule and derive from it with `IS`.
+
 NEW node wardedness constraint: companion node must be bound by MATCH, not solely by IS references (error: `WardednessViolation`).
 
 Session-level DERIVE collects mutations into `DerivedFactSet` (apply via `tx.apply()`). Transaction-level DERIVE applies immediately.
@@ -635,7 +637,7 @@ Execution: fork L0 buffer -> apply mutations -> re-evaluate strata -> execute bo
 ABDUCE [NOT] rule_name [WHERE expr]
 ```
 
-ABDUCE takes no `RETURN` (refused at parse time): the result is the list of candidate modifications, not rows. Narrow with `WHERE`, cap with `max_abduce_results`.
+ABDUCE takes no `RETURN` (refused at parse time): the result is the list of candidate modifications, not rows. Narrow with `WHERE`, cap with `max_abduce_results`. When `max_abduce_candidates` or `max_abduce_results` cut the list, `result.notices` names the option.
 
 "What modifications would make this rule hold (or stop holding)?" Three-phase: generate candidates -> validate (ASSUME-style: fork L0, apply, re-evaluate) -> return sorted by cost. Returns `CommandResult::Abduce(AbductionResult)`.
 For negative goals, candidate collection includes the current rule's MATCH
@@ -780,6 +782,7 @@ session.rules().clear().await?;
 | `stats` | `LocyStats` | Execution statistics |
 | `command_results` | `Vec<CommandResult>` | Ordered command outputs |
 | `warnings` | `Vec<RuntimeWarning>` | Runtime warnings |
+| `notices()` | `Vec<String>` | Texts beside `warnings`: a bound that cut an `ABDUCE`, the warnings a Cypher statement gives (Python: `result.notices`, `list[str]`) |
 | `compile_warnings` | `Vec<CompilerWarning>` | Compile-time warnings carried onto the result (Python: list of dicts) |
 | `approximate_groups` | `HashMap<String, Vec<String>>` | Approximate BDD groups |
 | `derived_fact_set` | `Option<DerivedFactSet>` | Collected session-level writes, including DERIVE and Cypher, in program order |

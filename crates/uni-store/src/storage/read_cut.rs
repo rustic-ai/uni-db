@@ -763,7 +763,7 @@ impl TurnWaiter {
     /// would otherwise hold every later one).
     pub async fn wait(&self, limit: std::time::Duration) {
         let cut = &self.cut;
-        let deadline = tokio::time::Instant::now() + limit;
+        let deadline = tokio::time::Instant::now() + uni_common::deadline::bounded_wait(limit);
         loop {
             let notified = cut.turn_changed.notified();
             tokio::pin!(notified);

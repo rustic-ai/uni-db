@@ -396,6 +396,76 @@ async fn shortest_path_through_virtual_midpoint_does_not_crash() -> anyhow::Resu
     Ok(())
 }
 
+// ── Groups and variable-length steps ──────────────────────────────────
+
+/// A relationship type a plugin serves is walked one step at a time. The
+/// variable-length walk reads the store and answered with no rows; it is
+/// refused, in a quantified group of every form and beside a stored type.
+#[tokio::test]
+async fn a_repeated_step_refuses_a_type_a_plugin_serves() -> anyhow::Result<()> {
+    let (db, _catalog) = fresh_db_with_catalog().await;
+    db.schema()
+        .label("Native")
+        .property("id", uni_db::DataType::Int64)
+        .edge_type("NativeRel", &["Native"], &["Native"])
+        .apply()
+        .await?;
+    for step in [
+        "-[:VirtualRel*1..2]->",
+        "-[:NativeRel|VirtualRel*1..2]->",
+        " (()-[:VirtualRel]->()){1} ",
+        " ((u)-[:VirtualRel]->(v)){1} ",
+        " ((u)-[:NativeRel|VirtualRel]->(v)){1,2} ",
+        " (()-[:NativeRel]->()-[:VirtualRel]->()){1} ",
+    ] {
+        let query = format!("MATCH (a:Native){step}(b) RETURN id(a) AS a");
+        let refused = db
+            .session()
+            .query(&query)
+            .await
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("{query}: answered"))?
+            .to_string();
+        anyhow::ensure!(
+            refused.contains("'VirtualRel'") && refused.contains("plugin"),
+            "{query}: {refused}"
+        );
+    }
+    Ok(())
+}
+
+/// The end of a group takes a label a plugin serves, as the end of a
+/// relationship does. No stored relationship ends at such a node, so none
+/// matches, while the same group reaches the stored node.
+#[tokio::test]
+async fn a_group_may_end_at_a_label_a_plugin_serves() -> anyhow::Result<()> {
+    let (db, catalog) = fresh_db_with_catalog().await;
+    db.schema()
+        .label("Native")
+        .property("id", uni_db::DataType::Int64)
+        .edge_type("NativeRel", &["Native"], &["Native"])
+        .apply()
+        .await?;
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:Native {id: 1})-[:NativeRel]->(:Native {id: 2})")
+        .await?;
+    tx.commit().await?;
+    let _ = db.session().query("MATCH (n:External) RETURN n").await?;
+    let label_id = db
+        .plugin_registry()
+        .virtual_label_by_name("External")
+        .expect("External label is allocated after the first MATCH");
+    populate_fixture(&catalog, label_id, &[]);
+    for step in ["-[:NativeRel]->", " ((u)-[:NativeRel]->(v)){1} "] {
+        for (label, want) in [("External", 0), ("Native", 1), ("External|Native", 1)] {
+            let query = format!("MATCH (a:Native){step}(b:{label}) RETURN id(b) AS b");
+            let read = db.session().query(&query).await?;
+            anyhow::ensure!(read.len() == want, "{query}: {} rows", read.len());
+        }
+    }
+    Ok(())
+}
+
 /// A traversal over a plugin-provided virtual edge type runs
 /// `CatalogEdgeScanExec` (#177).
 ///

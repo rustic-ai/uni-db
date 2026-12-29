@@ -53,7 +53,9 @@ use arrow_array::{
     PrimitiveArray, StringArray, StringViewArray, StructArray, new_null_array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
-use arrow_schema::{ArrowError, DataType as ArrowType, Field, Fields, IntervalUnit, TimeUnit};
+use arrow_schema::{
+    ArrowError, DataType as ArrowType, Field, FieldRef, Fields, IntervalUnit, TimeUnit,
+};
 
 use crate::api::error::UniError;
 use crate::core::schema::{DataType, PointType, sparse_vector_struct_fields};
@@ -566,6 +568,37 @@ fn variable_list<O: OffsetSizeTrait>(
         return map_entries(items.as_struct(), rows, cell);
     }
     Ok(Value::List(list_items(items, rows, cell.child(item))?))
+}
+
+/// The field of the elements of a column of lists.
+///
+/// `None` for every other type. A stored map has the type of a list of its
+/// entries, but is no list.
+///
+/// # Examples
+///
+/// ```
+/// use arrow_schema::{DataType, Field};
+/// use uni_common::arrow_value::list_element;
+///
+/// let numbers = DataType::new_list(DataType::Int64, true);
+/// assert_eq!(list_element(&numbers).unwrap().data_type(), &DataType::Int64);
+/// let key = Field::new("key", DataType::Utf8, false);
+/// let value = Field::new("value", DataType::Int64, true);
+/// let map = DataType::new_list(DataType::Struct(vec![key, value].into()), true);
+/// assert!(list_element(&map).is_none());
+/// assert!(list_element(&DataType::Int64).is_none());
+/// ```
+#[must_use]
+pub fn list_element(t: &ArrowType) -> Option<&FieldRef> {
+    match t {
+        ArrowType::List(item) | ArrowType::LargeList(item)
+            if map_entry_fields(item.data_type()).is_none() =>
+        {
+            Some(item)
+        }
+        _ => None,
+    }
 }
 
 /// The key and value fields, if `item` is the entry of a stored map.

@@ -32,8 +32,8 @@ use uni_query::deep_stack::{self, DropOnStack};
 struct PreparedQueryInner {
     ast: uni_query::CypherQuery,
     /// Planned under `env`, before the statement-level rewrites (applied per
-    /// execution). A `SKIP`/`LIMIT` parameter is a `CountExpr::Param`,
-    /// resolved against each execution's parameters.
+    /// execution). A `SKIP`/`LIMIT` that reads a parameter or calls `rand()`
+    /// is a `CountExpr::Param`, resolved for each execution.
     plan: uni_query::LogicalPlan,
     /// The environment the plan was built under, with deferred parameters.
     /// Each execution binds its parameters into a copy of it, so the

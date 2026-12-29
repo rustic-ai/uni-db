@@ -5,6 +5,7 @@
 
 use crate::algo::ProjectionBuilder;
 use crate::algo::algorithms::{Algorithm, NegativeCycleError};
+use crate::algo::notices::Notices;
 use crate::algo::procedures::{
     AlgoContext, AlgoProcedure, AlgoResultRow, ProcedureSignature, ValueType,
 };
@@ -66,6 +67,35 @@ pub fn arg_f64(args: &[Value], i: usize, name: &str) -> Result<f64> {
     args.get(i)
         .and_then(Value::as_f64)
         .ok_or_else(|| anyhow!("`{name}` must be a number"))
+}
+
+/// Extract a required `f64` argument that must be in a range; see [`arg_f64`].
+///
+/// `range` says in words what `accepts` asks for ("between 0 and 1").
+///
+/// # Errors
+///
+/// As [`arg_f64`]. A number that `accepts` refuses is reported with the
+/// `InvalidOption:` tag, so the API reports `UniError::InvalidArgument`.
+pub(crate) fn arg_f64_where(
+    args: &[Value],
+    i: usize,
+    procedure: &str,
+    name: &str,
+    range: &str,
+    accepts: impl Fn(f64) -> bool,
+) -> Result<f64> {
+    let value = arg_f64(args, i, name)?;
+    if accepts(value) {
+        return Ok(value);
+    }
+    Err(OptionError::new(
+        procedure,
+        Some(name),
+        OptionErrorKind::OutOfRange,
+        format!("option '{name}' must be {range}, got {value}"),
+    )
+    .into())
 }
 
 /// Extract a required `u64` argument by index. See [`arg_f64`] for the
@@ -302,18 +332,37 @@ pub trait GraphAlgoAdapter: Send + Sync + 'static {
 
 /// Runs `algorithm` on the blocking pool.
 ///
+/// What the algorithm has to say about its answer is lost; a caller that can
+/// pass it on uses [`run_blocking_with_notices`].
+///
+/// # Errors
+///
+/// Why the statement had to stop, or that the algorithm panicked.
+pub async fn run_blocking<A: Algorithm>(
+    projection: crate::algo::GraphProjection,
+    config: A::Config,
+) -> Result<A::Result> {
+    run_blocking_with_notices::<A>(projection, config, &Notices::default()).await
+}
+
+/// Runs `algorithm` on the blocking pool and collects what it has to say about
+/// its answer in `notices`.
+///
 /// Every algorithm behind a procedure starts here, so this is where a
 /// statement's deadline and cancellation reach one.
 ///
 /// # Errors
 ///
-/// Why the statement had to stop, or that the algorithm panicked.
-pub(crate) async fn run_blocking<A: Algorithm>(
+/// As [`run_blocking`].
+pub async fn run_blocking_with_notices<A: Algorithm>(
     projection: crate::algo::GraphProjection,
     config: A::Config,
+    notices: &Notices,
 ) -> Result<A::Result> {
     let limits = uni_common::statement_limits::current();
-    let work = move || crate::algo::interrupt::run(|| A::run(&projection, config));
+    let notices = notices.clone();
+    let work =
+        move || notices.collect(|| crate::algo::interrupt::run(|| A::run(&projection, config)));
     let result = tokio::task::spawn_blocking(move || match limits {
         Some(limits) => limits.enter(work),
         None => work(),
@@ -372,10 +421,23 @@ where
 
     fn execute_with_projection(
         &self,
-        _ctx: AlgoContext,
+        ctx: AlgoContext,
         args: Vec<Value>,
         projection: crate::algo::GraphProjection,
     ) -> BoxStream<'static, Result<AlgoResultRow>> {
+        self.execute_with_notices(ctx, args, Some(projection), &Notices::default())
+    }
+
+    fn execute_with_notices(
+        &self,
+        ctx: AlgoContext,
+        args: Vec<Value>,
+        projection: Option<crate::algo::GraphProjection>,
+        notices: &Notices,
+    ) -> BoxStream<'static, Result<AlgoResultRow>> {
+        let Some(projection) = projection else {
+            return self.execute_with_native_terminals(ctx, args);
+        };
         // V2 entry point — `args[0]` and `args[1]` are placeholder
         // empty arrays; the projection is supplied directly. Specific
         // algorithm args start at position 2.
@@ -385,9 +447,11 @@ where
             Err(e) => return stream::once(async { Err(e) }).boxed(),
         };
         let specific_args = args[2..].to_vec();
+        let notices = notices.clone();
         let stream = async_stream::try_stream! {
             let config = A::to_config(specific_args)?;
-            let result = run_blocking::<A::Algo>(projection, config).await?;
+            let result =
+                run_blocking_with_notices::<A::Algo>(projection, config, &notices).await?;
             let rows = A::map_result(result)?;
             for row in rows {
                 yield row;

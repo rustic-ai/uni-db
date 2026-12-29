@@ -10,6 +10,10 @@
 
 use super::*;
 
+/// What the names of the storage engine's own indexes start with
+/// (`__lance_frag_reuse`, `__lance_mem_wal`).
+const ENGINE_INDEX_PREFIX: &str = "__lance";
+
 /// Lifecycle status of an index.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum IndexStatus {
@@ -1254,9 +1258,21 @@ impl Schema {
     /// the index the name had (and let a refused type in as "recorded"). A
     /// made-up name is enough for that: `idx_A_B_c` is the index on `A(B_c)`
     /// and on `A_B(c)`. The other label is named to those who may read it.
+    ///
+    /// A new index named like one of the storage engine's own is refused too:
+    /// it was read as that index, and every flush of its label failed. One
+    /// already recorded is not, so that a store that holds one still opens.
     #[must_use]
     pub fn index_name_clash(&self, index: &IndexDefinition) -> Option<String> {
-        let existing = self.indexes.iter().find(|i| i.name() == index.name())?;
+        let Some(existing) = self.indexes.iter().find(|i| i.name() == index.name()) else {
+            return index.name().starts_with(ENGINE_INDEX_PREFIX).then(|| {
+                format!(
+                    "'{}' starts with '{ENGINE_INDEX_PREFIX}', as the names of the storage \
+                     engine's own indexes do; choose another name",
+                    index.name()
+                )
+            });
+        };
         let same_kind = std::mem::discriminant(existing) == std::mem::discriminant(index);
         if same_kind
             && existing.label() == index.label()
@@ -1641,6 +1657,27 @@ mod point_and_refusal_tests {
             );
         }
         schema
+    }
+
+    /// A new index may not be named like the storage engine's own; one that a
+    /// store holds already is recorded again as it is.
+    #[test]
+    fn the_names_of_the_engines_own_indexes_are_refused_for_new_ones() {
+        let named = |name: &str| ScalarIndexConfig {
+            name: name.to_string(),
+            ..config("w")
+        };
+        let mut schema = Schema::default();
+        for name in ["__lance_frag_reuse", "__lance_mem_wal", "__lance"] {
+            let refused = schema.scalar_index_name_clash(&named(name)).unwrap();
+            assert!(refused.contains(name), "{refused}");
+        }
+        for name in ["__lanc", "lance_mem_wal", "x__lance"] {
+            assert_eq!(schema.scalar_index_name_clash(&named(name)), None);
+        }
+        let held = named("__lance_mem_wal");
+        schema.indexes.push(IndexDefinition::Scalar(held.clone()));
+        assert_eq!(schema.scalar_index_name_clash(&held), None);
     }
 
     /// The name of an index on a relationship type is taken too.

@@ -20,6 +20,13 @@ HERE = Path(__file__).resolve().parent
 FIXTURE = HERE / "fixtures" / "source_patterns"
 
 MUST_REPORT = [
+    "answer-bound: `MAX_ROWS` at crates/uni-query/src/bounds.rs:4 is not listed",
+    "answer-bound: `MAX_GONE` is listed for crates/uni-query/src/bounds.rs but is not there",
+    "answer-bound: line 5 of the listing is not a new",
+    "user-wait: `Instant::now() +` at crates/demo/src/waits.rs:5, "
+    "`tokio::time::interval(` at crates/demo/src/waits.rs:9; the allowlist has 0",
+    "name-split: `QName::parse(` at crates/demo/src/plugin_names.rs:5, "
+    "`.rsplit_once('.')` at crates/demo/src/plugin_names.rs:9; the allowlist has 0",
     "`demo::unregistered` (crates/demo/src/lib.rs:8) is not in",
     "`demo::wrong-kind` (crates/demo/src/lib.rs:17) is listed as 'error'",
     "`demo::stale` is listed but no longer in source",
@@ -29,6 +36,7 @@ MUST_REPORT = [
     "`Executor::root_with_writer(` at crates/demo/src/lib.rs:39 builds a planner/executor",
     "`PlannerEnv::detached(` at crates/demo/src/lib.rs:43 builds a planner/executor",
     "`Executor::root(` appears 2 times in crates/uni/src/api/mod.rs",
+    "`IndexManager::new(` at crates/uni-bulk/src/index_managers.rs:4 builds an index manager from",
     "exhaustive-match: `lost_lint` (crates/demo/src/walk.rs:15) lacks",
     "exhaustive-match: `renamed_away` is no longer defined in crates/demo/src/walk.rs",
     "exhaustive-match: crates/demo/src/gone.rs (listed for `anything`) does not exist",
@@ -80,6 +88,12 @@ MUST_REPORT = [
     "expression-text: `to_string_repr` at crates/demo/src/expressions.rs:3, "
     "crates/demo/src/expressions.rs:6 uses the text",
     "expression-text: `to_string_repr` is no longer in crates/demo/src/expressions_gone.rs",
+    # free-variables: the names alone (not with `complete`).
+    "free-variables: `.free_variables()` at crates/demo/src/reads.rs:4 is read without",
+    "free-variables: `.free_variables()` at crates/demo/src/reads.rs:9 is read without",
+    # write-target: a part of a target taken apart without an `else`.
+    "write-target: `if let Expr::Property(..)` at crates/uni-query/src/query/executor/write.rs:4",
+    "write-target: `if let Value::Map(..)` at crates/uni-query/src/query/executor/write.rs:12",
     # plugin-scope.
     "plugin-scope: `scoped_with_session_context(` at crates/demo/src/scope.rs:4",
     "plugin-scope: `current_session_plugin_registry(` at crates/demo/src/scope.rs:8",
@@ -117,12 +131,27 @@ MUST_REPORT = [
     "`FilterExpr::Raw(` appears 1 times in crates/demo/src/text.rs (lines 9)",
     "crates/demo/src/text.rs formats a statement from values 2 times (lines 12, 15)",
     "at bindings/uni-pydantic/src/names.py:4 accepts a trailing newline",
+    # ogm-state.
+    "ogm-state: `._vid` at bindings/uni-pydantic/src/state.py:5",
+    "ogm-state: `._pending_new` at bindings/uni-pydantic/src/state.py:6",
+    "ogm-state: `._identity_map` at bindings/uni-pydantic/src/state.py:7",
+    "ogm-state: `._identity_map` at bindings/uni-pydantic/src/state.py:8",
+    "ogm-state: `._dirty` at bindings/uni-pydantic/src/state.py:9",
+    "ogm-state: `._mark_clean` at bindings/uni-pydantic/src/state.py:10",
+    "ogm-state: `._changed` at bindings/uni-pydantic/src/state.py:11",
     # binding-lock.
     "binding-lock: `inner` at bindings/uni-db/src/builders.rs:4",
     "binding-lock: `shared` at bindings/uni-db/src/builders.rs:5",
     "binding-lock: `short` at bindings/uni-db/src/builders.rs:6",
     "binding-lock: `pl` at bindings/uni-db/src/builders.rs:7",
-    "binding-lock: allowlisted `lazy` is no longer a mutex in bindings/uni-db/src/types.rs",
+    "binding-lock: allowlisted `live` is no longer a mutex in bindings/uni-db/src/sync_api.rs",
+    # pyclass-borrow.
+    "pyclass-borrow: `commit` at bindings/uni-db/src/sync_api.rs:4",
+    "pyclass-borrow: `run` at bindings/uni-db/src/sync_api.rs:8",
+    "pyclass-borrow: `.borrow(` at bindings/uni-db/src/sync_api.rs:13",
+    "pyclass-borrow: `.borrow_mut(` at bindings/uni-db/src/sync_api.rs:14",
+    "pyclass-borrow: allowlisted `refresh` no longer detaches exclusively in "
+    "bindings/uni-db/src/builders.rs",
     # cancel-lock.
     "cancel-lock: `AsyncSession::cancel` at bindings/uni-db/src/async_api.rs:6",
     "cancel-lock: `AsyncSession::__aexit__` at bindings/uni-db/src/async_api.rs:17",
@@ -138,6 +167,11 @@ MUST_REPORT = [
     "file-name: `Path::from` at crates/demo/src/paths.rs:4 in `marker`",
     "file-name: `.join` at crates/demo/src/paths.rs:8 in `below`",
     "file-name: `format!` at crates/demo/src/paths.rs:12 in `dataset`",
+    "file-name: `format!` at crates/uni-bulk/src/tables.rs:2 makes a table's name",
+    "file-name: `format!` at crates/uni-bulk/src/tables.rs:6 makes a table's name",
+    # open-path-panic.
+    "open-path-panic: `.expect` at crates/uni-store/src/snapshot/manager.rs:3 in `manifest`",
+    "open-path-panic: `unreachable!` at crates/uni-store/src/snapshot/manager.rs:9 in `kind`",
     # raw-seconds.
     "raw-seconds: `from_secs_f64(` at bindings/uni-db/src/builders.rs:15",
     "raw-seconds: `try_from_secs_f64(` at bindings/uni-db/src/builders.rs:19",
@@ -152,10 +186,24 @@ MUST_REPORT = [
     "gated-test: `other_package_resilience` (crates/uni-bulk/tests/gated.rs:4, package uni-bulk)",
 ]
 MUST_NOT_REPORT = [
+    "crates/demo/src/waits.rs:13",
+    "crates/demo/src/waits.rs:18",
+    "crates/demo/src/waits.rs:21",
+    "crates/demo/src/waits.rs:26",
+    "crates/demo/src/plugin_names.rs:14",
+    "crates/demo/src/plugin_names.rs:17",
+    "crates/demo/src/plugin_names.rs:22",
+    # A poisoned lock and a unit test.
+    "crates/uni-store/src/snapshot/manager.rs:15",
+    "crates/uni-store/src/snapshot/manager.rs:21",
     # A constant path, one in prose, a list of text and one in a unit test.
     "crates/demo/src/paths.rs:16",
     "crates/demo/src/paths.rs:17",
     "crates/demo/src/paths.rs:23",
+    # A message about a table, prose and a unit test.
+    "crates/uni-bulk/src/tables.rs:10",
+    "crates/uni-bulk/src/tables.rs:11",
+    "crates/uni-bulk/src/tables.rs:17",
     # statement-runner in prose and in a unit-test module.
     "crates/demo/src/runner.rs:7",
     "crates/demo/src/runner.rs:15",
@@ -243,6 +291,11 @@ MUST_NOT_REPORT = [
     "crates/demo/src/text.rs:2",
     "bindings/uni-pydantic/src/names.py:5",
     "bindings/uni-pydantic/src/names.py:6",
+    # ogm-state: reading the state, prose, and the core itself pass.
+    "bindings/uni-pydantic/src/state.py:16",
+    "bindings/uni-pydantic/src/state.py:17",
+    "bindings/uni-pydantic/src/state.py:18",
+    "bindings/uni-pydantic/src/_core.py",
     # binding-lock: a tokio mutex, the wrapper, prose, a unit test, the
     # wrapper's own file and an allowlisted field pass.
     "binding-lock: `tasks`",
@@ -250,7 +303,12 @@ MUST_NOT_REPORT = [
     "binding-lock: `in_prose`",
     "binding-lock: `in_unit_test`",
     "bindings/uni-db/src/shared.rs",
-    "binding-lock: `inner` at bindings/uni-db/src/types.rs",
+    "binding-lock: `lazy` at bindings/uni-db/src/types.rs",
+    # pyclass-borrow: prose, a refused borrow, a setter that does not detach.
+    "bindings/uni-db/src/sync_api.rs:18",
+    "bindings/uni-db/src/sync_api.rs:20",
+    "pyclass-borrow: `fetch`",
+    "pyclass-borrow: `set`",
     # cancel-lock: a lock in prose, in another method, after the
     # cancellation, or in another type passes.
     "`AsyncSession::cancellation_token`",
@@ -296,6 +354,7 @@ def main() -> int:
          "--registry", str(FIXTURE / "failpoints.txt"),
          "--exhaustive", str(FIXTURE / "exhaustive_fns.txt"),
          "--consumed", str(FIXTURE / "consumed_inputs.txt"),
+         "--answer-bounds", str(FIXTURE / "answer_bounds.txt"),
          "--value-keys", str(FIXTURE / "value_key_sites.txt"),
          "--value-decode", str(FIXTURE / "value_decode_sites.txt"),
          "--expression-text", str(FIXTURE / "expression_text_sites.txt")],

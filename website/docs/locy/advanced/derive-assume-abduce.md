@@ -32,6 +32,36 @@ DERIVE merge_paths
 
 The commands run during Phase 2 command dispatch, in program order, on the derived facts of the current state.
 
+What a head can say:
+
+- Each clause of a rule derives through its own head. A `YIELD` clause of the
+  same rule writes nothing.
+- An endpoint names a node the rule's body binds, or is marked `NEW`. Any other
+  endpoint is refused. Labels and properties written on a bound endpoint are
+  ignored; set them with a Cypher command.
+- A variable marked `NEW` in two patterns of one head makes two nodes.
+- A property map is evaluated for each matched row. It may read every variable
+  of the body, `ALONG` values and `$params`.
+- `FOLD`, `REQUIRE`, a `WHERE` after `FOLD`, `BEST BY`, and `PRIORITY` values
+  that differ between clauses work on the groups of a `KEY`, which a `DERIVE`
+  head does not declare. The `DERIVE` command refuses such a rule and writes
+  nothing. State them in a `YIELD` rule and derive from that:
+
+```locy
+CREATE RULE big AS
+MATCH (a:Account)-[t:TRANSFER]->(b:Account)
+FOLD total = SUM(t.amount)
+REQUIRE total > 1000
+YIELD KEY a, KEY b, total
+
+CREATE RULE link AS
+MATCH (a:Account)
+WHERE a IS big TO b
+DERIVE (a)-[:LARGE_FLOW]->(b)
+
+DERIVE link
+```
+
 ### DERIVE as a command
 
 Iterates over a named rule's facts in the current state, applies an optional WHERE filter, and executes the mutations the rule's `DERIVE` clause describes:
@@ -191,7 +221,9 @@ carry the pattern's endpoint labels, in id order; when the goal's `WHERE` reads
 only that relationship's endpoint variables (`ABDUCE t WHERE a.name = 'A'` for a
 hop out of `a`) it filters the pairs. At most `max_abduce_candidates` pairs are
 proposed in total, so a goal that needs edges into nodes late in id order may
-need a larger budget or a more selective `WHERE`. An edit that needs two new
+need a larger budget or a more selective `WHERE`: when there were more pairs, or
+more results than `max_abduce_results`, `result.notices` (Rust: `result.notices()`)
+names the option that cut them. An edit that needs two new
 edges is never validated, since each candidate is a single edge.
 
 When the relationship type has required properties (`NOT NULL`, or held to exist

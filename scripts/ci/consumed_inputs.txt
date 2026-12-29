@@ -25,6 +25,12 @@ ignore crates/uni-query/src/query/executor/write.rs execute_create_edge_type Pro
 ignore crates/uni-query/src/query/executor/write.rs execute_create_edge_type PropertyDefinition.default -- consumed by `evaluate_property_defaults` into `defaults` before the draft closure
 destructure crates/uni-locy/src/compiler/mod.rs extract_commands ExplainRule -- the compiler is the only consumer of the EXPLAIN RULE node: every field must reach the compiled command
 destructure crates/uni-locy/src/compiler/mod.rs extract_commands AbduceQuery -- the compiler is the only consumer of the ABDUCE node: every field must reach the compiled command
+destructure crates/uni-query/src/query/df_graph/locy_derive.rs refuse_unhonored_parts CompiledClause -- DERIVE honors or refuses every part of a clause: a FOLD, REQUIRE or PRIORITY was ignored, and rows it discards were written
+ignore crates/uni-query/src/query/df_graph/locy_derive.rs refuse_unhonored_parts CompiledClause.match_pattern -- evaluated by `resolve_clause_with_is_refs`
+ignore crates/uni-query/src/query/df_graph/locy_derive.rs refuse_unhonored_parts CompiledClause.where_conditions -- evaluated by `resolve_clause_with_is_refs`
+ignore crates/uni-query/src/query/df_graph/locy_derive.rs refuse_unhonored_parts CompiledClause.priority -- compared between the clauses before the loop
+ignore crates/uni-query/src/query/df_graph/locy_derive.rs refuse_unhonored_parts CompiledClause.model_invocations -- taken from YIELD items only; a model call in a DERIVE head is an unknown function there
+ignore crates/uni-query/src/query/df_graph/locy_derive.rs refuse_unhonored_parts CompiledClause.hidden_yield_cols -- columns of a YIELD
 
 destructure crates/uni/src/api/mod.rs UniBuilder::build_holding UniBuilder -- every builder input must be read when the database opens (`schema_file` was not)
 destructure crates/uni-query/src/query/planner.rs plan_schema_command CreateScalarIndex -- `options` (index type) and `where_clause` (refused) were dropped
@@ -54,6 +60,7 @@ options crates/uni-query/src/query/executor/ddl_procedures.rs parse_label_config
 options bindings/uni-db/src/core.rs create_index_definition_from_config -- Python schema-builder index config dicts
 options crates/uni-plugin/src/traits/algorithm.rs GraphProjectionSpec::from_config_object -- projection keys of a guest algorithm's trailing config (and each scope, and uni.algo.gcpagerank), per Native / Cypher / Named mode; the algorithm's own keys stay its signature's
 options crates/uni-plugin-builtin/src/algorithms/bridge.rs read_provider_config -- config map of the first-party providers uni.path.expand, uni.algo.reachability, uni.algo.pagerank, uni.algo.sssp, uni.algo.gcoverlap, uni.algo.gcwalks
+options crates/uni-plugin-builtin/src/algorithms/bridge.rs read_provider_args -- positional arguments, by name, of uni.algo.gcpagerank, uni.algo.gcwalks and uni.algo.gcoverlap: an out-of-range one became the default
 options crates/uni-query/src/nlp/analyze.rs AnalyzeOptions::from_value -- uni.nlp.words / uni.nlp.sentences options and the Python analyze_words / analyze_sentences keywords
 options crates/uni-query/src/query/planner.rs QueryPlanner::parse_fulltext_options -- CREATE FULLTEXT INDEX OPTIONS: tokenizer, analyzer filters and with_positions, every value typed
 options crates/uni-plugin-builtin/src/procedures/periodic.rs parse_iterate_options -- uni.periodic.iterate options_json: batchSize, params, parallel (only false)

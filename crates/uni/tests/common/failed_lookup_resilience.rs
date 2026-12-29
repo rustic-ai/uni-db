@@ -165,13 +165,16 @@ async fn a_promote_that_cannot_check_primary_applies_nothing_resilience() -> Res
     Ok(())
 }
 
-/// A snapshot whose manifest cannot be read is an error, not a snapshot that
-/// does not exist.
+/// A damaged manifest does not hide the other snapshots, and the snapshot it
+/// belongs to is an error to whoever asks for it by its id (7.0.2 RFC, C3, fix
+/// 5). A manifest whose read failed is an error of the list too: see
+/// `a_failed_read_of_a_manifest_fails_the_list` in `uni-store`.
 #[tokio::test]
-async fn listing_snapshots_reports_an_unreadable_manifest_resilience() -> Result<()> {
+async fn listing_snapshots_leaves_out_a_damaged_manifest_resilience() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = people(dir.path()).await?;
-    let id = db.create_snapshot("kept").await?;
+    let id = db.create_snapshot("damaged").await?;
+    let other = db.create_snapshot("kept").await?;
     let listed = db.list_snapshots().await?;
     assert!(
         listed.iter().any(|m| m.snapshot_id == id),
@@ -180,17 +183,28 @@ async fn listing_snapshots_reports_an_unreadable_manifest_resilience() -> Result
 
     let manifest = catalog(dir.path(), &format!("manifests/{id}.json"));
     std::fs::write(manifest, b"{ not a manifest")?;
-    let listed = db.list_snapshots().await;
-    assert!(
-        listed.is_err(),
-        "the unreadable snapshot is missing from the list without a word: {:?}",
-        listed.map(|l| l.into_iter().map(|m| m.snapshot_id).collect::<Vec<_>>())
-    );
-    let called = db
+    let mut listed = Vec::new();
+    for manifest in db.list_snapshots().await? {
+        listed.push(manifest.snapshot_id);
+    }
+    let mut called = Vec::new();
+    let result = db
         .session()
         .query("CALL uni.admin.snapshot.list() YIELD snapshot_id RETURN snapshot_id")
-        .await;
-    assert!(called.is_err(), "{:?}", called.map(|r| r.rows().len()));
+        .await?;
+    for row in result.rows() {
+        called.push(row.get::<String>("snapshot_id")?);
+    }
+    for ids in [&listed, &called] {
+        assert!(ids.contains(&other) && !ids.contains(&id), "{ids:?}");
+    }
+    let restored = db.restore_snapshot(&id).await;
+    assert!(
+        restored
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains(&format!("{id}.json"))),
+        "{restored:?}"
+    );
     Ok(())
 }
 

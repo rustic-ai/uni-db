@@ -7,7 +7,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, RecordBatch};
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::compute::{is_null, nullif};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::Result;
 use datafusion::logical_expr::ColumnarValue;
@@ -123,34 +123,12 @@ impl PhysicalExpr for ReduceExecExpr {
         let list_val = self.list_expr.evaluate(batch)?;
         let list_array = list_val.into_array(batch.num_rows())?;
 
-        // Decode CypherValue-encoded arrays (LargeBinary → LargeList<LargeBinary>).
         // An untyped list's elements stay Cypher values: the body was compiled
         // for that (`compile_reduce`), and decoding them as any narrower type
         // would coerce them — as the accumulator's type, floats became integers.
-        let list_array = if let DataType::LargeBinary = list_array.data_type() {
-            crate::query::df_graph::common::cv_array_to_large_list(list_array.as_ref())?
-        } else {
-            list_array
-        };
-
-        // Normalize to LargeList
-        let list_array = if let DataType::List(field) = list_array.data_type() {
-            let target_type = DataType::LargeList(field.clone());
-            cast(&list_array, &target_type)
-                .map_err(|e| crate::typed_error::df_error_with(format!("Cast failed: {}", e), e))?
-        } else {
-            list_array
-        };
-
-        let large_list = list_array
-            .as_any()
-            .downcast_ref::<datafusion::arrow::array::LargeListArray>()
-            .ok_or_else(|| {
-                datafusion::error::DataFusionError::Execution("Expected LargeListArray".to_string())
-            })?;
-
-        let offsets = large_list.offsets();
-        let values = large_list.values();
+        let lists = super::common::loop_lists(&list_array, "reduce()")?;
+        let offsets = lists.offsets();
+        let values = lists.values();
 
         // 2. Evaluate initial value -> current accumulator
         let init_val = self.initial_expr.evaluate(batch)?;
@@ -274,6 +252,11 @@ impl PhysicalExpr for ReduceExecExpr {
                     &interleave_indices,
                 )?;
             }
+        }
+
+        // No step ran for a null list, so its row still holds the start value.
+        if lists.null_count() > 0 {
+            current_acc = nullif(&current_acc, &is_null(&lists)?)?;
         }
 
         Ok(ColumnarValue::Array(current_acc))

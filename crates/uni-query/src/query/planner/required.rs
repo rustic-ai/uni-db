@@ -214,7 +214,7 @@ impl Reads {
 impl Visitor for Reads {
     fn visit_expr(&mut self, expr: &Expr) {
         if let Expr::FunctionCall { name, .. } = expr {
-            self.unrepeatable |= is_unrepeatable_builtin(name);
+            self.unrepeatable |= !functions::is_repeatable(name);
         }
         match expr {
             Expr::Variable(name) => self.value(name),

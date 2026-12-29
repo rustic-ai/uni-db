@@ -140,6 +140,8 @@ pub fn is_not_found(err: &anyhow::Error) -> bool {
         .is_some_and(|e| matches!(e, object_store::Error::NotFound { .. }))
 }
 
+pub use uni_common::core::stored::parse_stored;
+
 /// Returns `true` when an error means a Lance dataset does not exist.
 ///
 /// Distinguishes "this index was never created" — where an empty result is the
@@ -291,7 +293,7 @@ pub async fn list_with_timeout(
     let mut results = Vec::new();
 
     // Set a deadline for the entire listing operation
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = tokio::time::Instant::now() + uni_common::deadline::bounded_wait(timeout);
 
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());

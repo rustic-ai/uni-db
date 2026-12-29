@@ -34,6 +34,7 @@
 
 mod id_map;
 pub mod interrupt;
+pub mod notices;
 pub mod projection;
 pub mod reduce;
 pub mod rng;

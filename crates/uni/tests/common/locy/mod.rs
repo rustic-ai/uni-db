@@ -1,4 +1,5 @@
 pub mod btic_cypher_test;
+pub mod locy_abduce_bounds;
 pub mod locy_abduce_identity;
 pub mod locy_abduce_schema_rules;
 pub mod locy_assume_incremental;
@@ -163,3 +164,5 @@ pub mod locy_calibration_inputs;
 pub mod locy_recursion_limits;
 // Equivalent values are one fact: `1` and `1.0`, on every path, in one spelling.
 pub mod locy_fact_identity;
+// A `$parameter` means its value in every position of every command.
+pub mod locy_parameter_positions;

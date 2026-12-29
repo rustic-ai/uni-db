@@ -1,0 +1,5 @@
+# What reaching a bound does: file | constant | effect | reason
+crates/uni-query/src/bounds.rs | HOP_LIMIT | warning | tells the statement
+crates/uni-query/src/bounds.rs | MAX_KEYS | plan only | another plan
+crates/uni-query/src/bounds.rs | MAX_GONE | error | no longer there
+crates/uni-query/src/bounds.rs | MAX_QUIET | silent | not an effect

@@ -414,12 +414,31 @@ impl CustomPlugin {
     /// is already registered as a native plugin (they remain marked
     /// `active=false` in the store).
     ///
+    /// A declaration that no longer fits is marked inactive too, which
+    /// `uni.plugin.listDeclared()` reports: a body an earlier release accepted
+    /// and this one does not parse, or one the registry refuses. Failing would
+    /// leave no way to drop it.
+    ///
     /// # Errors
     ///
-    /// Returns [`CustomError::Registration`] on registrar errors
-    /// other than `DuplicateRegistration` (which is expected for
-    /// shadowed declarations and downgrades the record to inactive).
+    /// None today for what a store holds; a [`CustomError`] that says nothing
+    /// about one declaration is returned.
     pub fn reactivate_into_registry(&self) -> Result<(), CustomError> {
+        self.reactivate(true)
+    }
+
+    /// [`Self::reactivate_into_registry`] for a handle that may not write:
+    /// which declarations are inactive is known to this handle only, and the
+    /// next writable open records it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::reactivate_into_registry`].
+    pub fn reactivate_read_only(&self) -> Result<(), CustomError> {
+        self.reactivate(false)
+    }
+
+    fn reactivate(&self, record_changes: bool) -> Result<(), CustomError> {
         let declarations = self.declarations();
         let mut records = self.store.list();
         // The active ones first: a record that was shadowed must not take the
@@ -436,61 +455,40 @@ impl CustomPlugin {
                 // Record-only: nothing installs its kind here.
                 continue;
             };
-            let mut record = record;
-            match install_result {
-                Ok(()) if !record.active => {
-                    record.active = true;
-                    self.store.replace(record.clone());
-                    if let Err(e) = self.persistence.save(&record) {
-                        tracing::error!(
-                            error = %e,
-                            "could not persist that a declaration is active again; it will be \
-                             re-derived on the next restart",
-                        );
-                    }
-                }
-                Ok(()) => {}
-                // A stored trigger declaration that no longer parses (an event
-                // filter an earlier release accepted and ignored, such as a
-                // misspelt verb) is not installed: it is marked inactive,
-                // which `uni.plugin.listDeclared()` reports, and the open
-                // continues. Failing the open would leave no way to drop it.
-                Err(CustomError::BodyParse(reason)) if record.kind == "trigger" => {
+            let active = match install_result {
+                Ok(()) => true,
+                Err(CustomError::NativeShadow(_)) => false,
+                Err(e @ (CustomError::BodyParse(_) | CustomError::Registration(_))) => {
                     tracing::error!(
-                        trigger = %record.qname,
-                        %reason,
-                        "a declared trigger no longer parses and was not installed; it is \
-                         listed as inactive by uni.plugin.listDeclared(). Drop it with \
-                         uni.plugin.dropDeclared() and declare it again with a valid filter",
+                        qname = %record.qname,
+                        kind = %record.kind,
+                        reason = %e,
+                        "a declaration no longer fits and was not installed; it is listed as \
+                         inactive by uni.plugin.listDeclared(). Drop it with \
+                         uni.plugin.dropDeclared() and declare it again",
                     );
-                    record.active = false;
-                    self.store.replace(record.clone());
-                    if let Err(e) = self.persistence.save(&record) {
-                        tracing::error!(
-                            error = %e,
-                            "could not persist an inactive declared trigger during \
-                             reactivation; it will be re-derived on the next restart",
-                        );
-                    }
-                }
-                Err(CustomError::NativeShadow(_)) => {
-                    record.active = false;
-                    self.store.replace(record.clone());
-                    // #233 P3: recorded rather than propagated. This is the
-                    // boot hydration path, and the downgrade is re-derived from
-                    // persisted state on every restart, so a failed write here
-                    // converges by itself — failing startup over it would be
-                    // worse than the condition. Same reasoning as
-                    // `SchedulerHost::spawn`'s degraded load.
-                    if let Err(e) = self.persistence.save(&record) {
-                        tracing::error!(
-                            error = %e,
-                            "could not persist a native-shadow downgrade during reactivation; \
-                             it will be re-derived on the next restart",
-                        );
-                    }
+                    false
                 }
                 Err(e) => return Err(e),
+            };
+            if active == record.active {
+                continue;
+            }
+            let record = DeclaredPlugin { active, ..record };
+            self.store.replace(record.clone());
+            // #233 P3: recorded rather than propagated. What is active is
+            // derived again from the stored records on every restart, so a
+            // failed write converges by itself; failing the open over it would
+            // be worse than the condition. Same reasoning as
+            // `SchedulerHost::spawn`'s degraded load.
+            if record_changes && let Err(e) = self.persistence.save(&record) {
+                tracing::error!(
+                    qname = %record.qname,
+                    active,
+                    error = %e,
+                    "could not persist whether a declaration is active; it is derived again on \
+                     the next restart",
+                );
             }
         }
         Ok(())

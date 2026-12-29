@@ -44,7 +44,7 @@ use uni_plugin::{
 };
 
 use crate::decode::{
-    array_value_at, declared_plugin_id, eval_err_to_fn, local_part, map_plugin_error,
+    array_value_at, declared_plugin_id, eval_err_to_fn, installed_name, map_plugin_error,
     type_str_to_arrow,
 };
 use crate::eval::eval_expr;
@@ -343,10 +343,7 @@ pub fn install_aggregate_into_registry(
         DeclaredAggregateFn::new(init, update, finalize, arg_names, return_dt).named(&record.qname);
     let signature = agg.signature().clone();
 
-    let qname = QName::new(
-        declared_plugin_id(&record.qname),
-        local_part(&record.qname).to_ascii_lowercase(),
-    );
+    let qname = installed_name(&record.qname);
     let plugin = SyntheticAggregatePlugin {
         plugin_id: PluginId::new(declared_plugin_id(&record.qname)),
         qname: qname.clone(),

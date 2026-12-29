@@ -4,7 +4,7 @@
 
 # Python API — Symbol Reference
 
-Complete symbol surface of the `uni_db` Python bindings, **generated from `bindings/uni-db/uni_db/__init__.pyi`** at version 7.0.1.
+Complete symbol surface of the `uni_db` Python bindings, **generated from `bindings/uni-db/uni_db/__init__.pyi`** at version 7.0.2.
 
 This page is exhaustive and always in sync with the type stubs — it is regenerated in CI. For narrative documentation, worked examples and the recommended patterns, start at the [Python API guide](python-api.md).
 
@@ -1678,6 +1678,7 @@ Result of a Locy program evaluation.
 | `stats` | `Any` |
 | `command_results` | `Any` |
 | `warnings` | `Any` |
+| `notices` | `list[str]` |
 | `compile_warnings` | `list[dict[str, str]]` |
 | `approximate_groups` | `Any` |
 | `derived_fact_set` | `Any` |

@@ -4550,7 +4550,8 @@ async fn precompute_graph_feature_maps(
                 e,
             )
         })?;
-        let mut stream = procedure.execute_with_projection(algo_ctx, args, projection);
+        let notices = uni_algo::algo::notices::Notices::default();
+        let mut stream = procedure.execute_with_notices(algo_ctx, args, Some(projection), &notices);
         let mut score_map: HashMap<u64, f64> = HashMap::new();
         let sig = procedure.signature();
         let node_idx = sig
@@ -4597,6 +4598,14 @@ async fn precompute_graph_feature_maps(
             if let (Some(vid), Some(score)) = (vid, score) {
                 score_map.insert(vid, score);
             }
+        }
+        for notice in notices.take() {
+            super::push_warning(
+                &graph_algo.warnings,
+                crate::types::QueryWarning::Other(format!(
+                    "FEATURE '{fn_name}' runs {proc_name} with its default options: {notice}"
+                )),
+            );
         }
         out.insert(fn_name, Arc::new(score_map));
     }

@@ -6,12 +6,14 @@
 
 use crate::convert;
 use crate::core::{self, OpenMode};
-use crate::shared::Shared;
+use crate::shared::{Shared, Turn};
+use crate::streams::{CURSOR_BUSY, CommitReader, CursorState};
+use crate::sync_api::STATEMENT_RUNNING;
 use crate::types::*;
 use ::uni_db::Uni;
 use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Borrow the active transaction out of a locked guard, raising the standard
@@ -1830,21 +1832,24 @@ impl AsyncTransaction {
     /// between DERIVE evaluation and apply raises a stale-derived-facts
     /// error. Pass `require_fresh=False` to apply regardless of staleness,
     /// or `max_version_gap=n` to bound the allowed gap.
+    ///
+    /// The facts are taken once the transaction is known to be active: a
+    /// refused call leaves them to another one.
     #[pyo3(signature = (derived, require_fresh=true, max_version_gap=None))]
     fn apply<'py>(
         &self,
         py: Python<'py>,
-        derived: &mut crate::types::PyDerivedFactSet,
+        derived: &Bound<'py, PyDerivedFactSet>,
         require_fresh: bool,
         max_version_gap: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let dfs = derived.inner.take().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("DerivedFactSet already consumed")
-        })?;
+        PyDerivedFactSet::check(derived)?;
+        let derived = derived.clone().unbind();
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = active_tx(&guard)?;
+            let dfs = Python::attach(|py| PyDerivedFactSet::take(derived.bind(py)))?;
             let result = {
                 let mut builder = tx.apply_with(dfs);
                 // `require_fresh=False` without a gap bound is the explicit
@@ -1917,10 +1922,13 @@ impl AsyncTransaction {
     }
 
     /// Commit the transaction, returning a CommitResult.
+    ///
+    /// Waits for a statement of another task. Inside a Python callback, which
+    /// cannot wait, it raises `RuntimeError` instead.
     fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
+        let turn = Turn::of(&self.inner, STATEMENT_RUNNING)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut guard = inner.lock().await;
+            let mut guard = turn.take().await;
             let tx = guard.take().ok_or_else(|| {
                 crate::exceptions::UniTransactionAlreadyCompletedError::new_err(
                     "Transaction already completed",
@@ -1940,10 +1948,13 @@ impl AsyncTransaction {
     }
 
     /// Rollback the transaction.
+    ///
+    /// Waits for a statement of another task. Inside a Python callback, which
+    /// cannot wait, it raises `RuntimeError` instead.
     fn rollback<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
+        let turn = Turn::of(&self.inner, STATEMENT_RUNNING)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut guard = inner.lock().await;
+            let mut guard = turn.take().await;
             let tx = guard.take().ok_or_else(|| {
                 crate::exceptions::UniTransactionAlreadyCompletedError::new_err(
                     "Transaction already completed",
@@ -2027,18 +2038,18 @@ impl AsyncTransaction {
     }
 
     /// Create an apply builder with staleness controls.
+    ///
+    /// The facts are taken when it runs, once the transaction is known to be
+    /// active: a refused call leaves them to another one.
     fn apply_with(
         &self,
         py: Python<'_>,
         derived: Py<crate::types::PyDerivedFactSet>,
     ) -> PyResult<AsyncApplyBuilder> {
-        let mut dfs_ref = derived.borrow_mut(py);
-        let dfs = dfs_ref.inner.take().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("DerivedFactSet already consumed")
-        })?;
+        PyDerivedFactSet::check(derived.bind(py))?;
         Ok(AsyncApplyBuilder {
             inner: self.inner.clone(),
-            derived: Some(dfs),
+            derived,
             allow_stale: false,
             max_version_gap: None,
         })
@@ -2105,6 +2116,10 @@ impl AsyncTransaction {
     }
 
     /// Async context manager exit — rolls back if still active.
+    ///
+    /// Cancels a statement that another task still runs, and waits for its
+    /// end. Inside a Python callback that wait might never end, so there it
+    /// raises `RuntimeError`, and the statement and the transaction go on.
     #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
     fn __aexit__<'py>(
         &self,
@@ -2113,19 +2128,17 @@ impl AsyncTransaction {
         _exc_val: Option<Py<PyAny>>,
         _exc_tb: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let turn = Turn::of(&self.inner, STATEMENT_RUNNING)?;
         let inner = self.inner.clone();
         let token = self.cancellation_token.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut guard = match inner.try_lock() {
-                Ok(guard) => guard,
-                // Another task is still running a statement on this
-                // transaction. What it does is rolled back anyway, so stop it
-                // instead of waiting for it to finish.
-                Err(_) => {
-                    token.cancel();
-                    inner.lock().await
-                }
-            };
+            // Another task may still be running a statement on this
+            // transaction. What it does is rolled back anyway, so stop it
+            // instead of waiting for it to finish.
+            if matches!(turn, Turn::Waiting(_)) && inner.try_lock().is_err() {
+                token.cancel();
+            }
+            let mut guard = turn.take().await;
             if let Some(tx) = guard.take() {
                 // Transaction still active — roll it back.
                 // The Rust Drop impl will also auto-rollback, but explicit is clearer.
@@ -3257,9 +3270,7 @@ impl AsyncSession {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let guard = inner.lock().await;
             let stream = guard.watch();
-            Ok(AsyncCommitStream {
-                inner: Arc::new(tokio::sync::Mutex::new(Some(stream))),
-            })
+            Ok(AsyncCommitStream::new(stream))
         })
     }
 
@@ -3408,9 +3419,19 @@ impl AsyncSession {
 // ============================================================================
 
 /// An async iterator over commit notifications.
+///
+/// `close()` also ends the wait of a reader in another task.
 #[pyclass(name = "AsyncCommitStream")]
 pub struct AsyncCommitStream {
-    pub(crate) inner: Arc<tokio::sync::Mutex<Option<::uni_db::CommitStream>>>,
+    reader: Arc<CommitReader>,
+}
+
+impl AsyncCommitStream {
+    pub(crate) fn new(stream: ::uni_db::CommitStream) -> Self {
+        Self {
+            reader: Arc::new(CommitReader::new(stream)),
+        }
+    }
 }
 
 #[pymethods]
@@ -3420,16 +3441,10 @@ impl AsyncCommitStream {
     }
 
     fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
+        let turn = self.reader.turn()?;
+        let reader = self.reader.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut guard = inner.lock().await;
-            let stream = match guard.as_mut() {
-                Some(s) => s,
-                None => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyStopAsyncIteration, _>(""));
-                }
-            };
-            match stream.next().await {
+            match reader.next(turn).await {
                 Some(n) => Ok(crate::types::PyCommitNotification::from(n)),
                 None => Err(PyErr::new::<pyo3::exceptions::PyStopAsyncIteration, _>("")),
             }
@@ -3438,10 +3453,9 @@ impl AsyncCommitStream {
 
     /// Close the stream, releasing resources.
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
+        let reader = self.reader.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut guard = inner.lock().await;
-            guard.take();
+            reader.close();
             Ok(())
         })
     }
@@ -3694,52 +3708,46 @@ impl AsyncBulkWriter {
 ///
 /// Implements Python's async iterator (`__aiter__`/`__anext__`) and async context
 /// manager (`__aenter__`/`__aexit__`).
+///
+/// Tasks may share one cursor: their calls run one after the other, and each
+/// row is returned once. A Python callback (a plugin function, a hook) does not
+/// wait: its call raises `RuntimeError` while another one runs.
 #[pyclass]
 pub struct AsyncQueryCursor {
-    cursor: Arc<tokio::sync::Mutex<Option<core::QueryCursor>>>,
-    buffer: Arc<tokio::sync::Mutex<VecDeque<core::Row>>>,
+    state: Arc<tokio::sync::Mutex<CursorState>>,
     #[pyo3(get)]
     columns: Vec<String>,
 }
 
-/// Pull the next single row, refilling from the batch stream as needed.
-///
-/// Free function over the cursor/buffer `Arc`s so the awaitable cursor methods
-/// can drive it without rebuilding a throwaway `AsyncQueryCursor`.
-///
-/// The error type is deliberately `UniError`, not `String`: stringifying here
-/// erases the variant, and every caller is then forced to invent an exception
-/// class. They all guessed `PyRuntimeError`, so a retriable conflict surfaced
-/// through `fetch_one`/`fetch_many`/`async for` could not be recognised by
-/// `_retry.RETRIABLE_EXCEPTIONS`, which matches by class. The sync twin
-/// (`sync_api.rs`) and `fetch_all` below both keep the typed error; this path
-/// was the odd one out.
-async fn next_row_async(
-    cursor: &Arc<tokio::sync::Mutex<Option<core::QueryCursor>>>,
-    buffer: &Arc<tokio::sync::Mutex<VecDeque<core::Row>>>,
-) -> Result<Option<core::Row>, uni_common::UniError> {
-    {
-        let mut buf = buffer.lock().await;
-        if let Some(row) = buf.pop_front() {
-            return Ok(Some(row));
+impl AsyncQueryCursor {
+    fn new(cursor: core::QueryCursor) -> Self {
+        Self {
+            columns: cursor.columns().to_vec(),
+            state: Arc::new(tokio::sync::Mutex::new(CursorState::new(cursor))),
         }
     }
-    // Buffer empty – fetch next batch from cursor.
-    let mut guard = cursor.lock().await;
-    let cursor = match guard.as_mut() {
-        Some(c) => c,
-        None => return Ok(None),
-    };
-    match cursor.next_batch().await {
-        Some(Ok(rows)) => {
-            let mut buf = buffer.lock().await;
-            let mut iter = rows.into_iter();
-            let first = iter.next();
-            buf.extend(iter);
-            Ok(first)
-        }
-        Some(Err(e)) => Err(e),
-        None => Ok(None),
+
+    /// The turn of a new call.
+    ///
+    /// # Errors
+    ///
+    /// Returns `RuntimeError` inside a Python callback while another call runs.
+    fn turn(&self) -> PyResult<Turn<CursorState>> {
+        Turn::of(&self.state, CURSOR_BUSY)
+    }
+
+    /// An awaitable for up to `n` rows; fewer only when there are no more.
+    fn next_rows<'py>(&self, py: Python<'py>, n: usize) -> PyResult<Bound<'py, PyAny>> {
+        let turn = self.turn()?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let rows = turn
+                .take()
+                .await
+                .next_rows(n)
+                .await
+                .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            Python::attach(|py| convert::rows_to_py(py, rows))
+        })
     }
 }
 
@@ -3747,13 +3755,12 @@ async fn next_row_async(
 impl AsyncQueryCursor {
     /// Fetch a single row, or `None` if exhausted.
     fn fetch_one<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let cursor = self.cursor.clone();
-        let buffer = self.buffer.clone();
+        let turn = self.turn()?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            match next_row_async(&cursor, &buffer).await {
-                Ok(Some(row)) => Python::attach(|py| Ok(Some(convert::row_to_py(py, &row)?))),
-                Ok(None) => Ok(None),
-                Err(e) => Err(crate::exceptions::uni_error_to_pyerr(e)),
+            let row = turn.take().await.next_row().await;
+            match row.map_err(crate::exceptions::uni_error_to_pyerr)? {
+                Some(row) => Python::attach(|py| Ok(Some(convert::row_to_py(py, &row)?))),
+                None => Ok(None),
             }
         })
     }
@@ -3761,55 +3768,21 @@ impl AsyncQueryCursor {
     /// Fetch up to `n` rows.
     #[pyo3(signature = (n))]
     fn fetch_many<'py>(&self, py: Python<'py>, n: usize) -> PyResult<Bound<'py, PyAny>> {
-        let cursor = self.cursor.clone();
-        let buffer = self.buffer.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            // Not `with_capacity(n)`: `n` is the caller's, and usually an upper bound.
-            let mut rows = Vec::new();
-            for _ in 0..n {
-                match next_row_async(&cursor, &buffer).await {
-                    Ok(Some(row)) => rows.push(row),
-                    Ok(None) => break,
-                    Err(e) => return Err(crate::exceptions::uni_error_to_pyerr(e)),
-                }
-            }
-            Python::attach(|py| convert::rows_to_py(py, rows))
-        })
+        self.next_rows(py, n)
     }
 
     /// Fetch all remaining rows.
     fn fetch_all<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let cursor_arc = self.cursor.clone();
-        let buffer_arc = self.buffer.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            // Drain buffer first
-            let mut rows: Vec<core::Row> = {
-                let mut buf = buffer_arc.lock().await;
-                buf.drain(..).collect()
-            };
-            // Take and consume the cursor
-            let cursor_opt = {
-                let mut guard = cursor_arc.lock().await;
-                guard.take()
-            };
-            if let Some(cursor) = cursor_opt {
-                let remaining = cursor
-                    .collect_remaining()
-                    .await
-                    .map_err(crate::exceptions::uni_error_to_pyerr)?;
-                rows.extend(remaining);
-            }
-            Python::attach(|py| convert::rows_to_py(py, rows))
-        })
+        self.next_rows(py, usize::MAX)
     }
 
     /// Close the cursor, releasing resources.
+    ///
+    /// Waits for a call of another task that is reading.
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let cursor_arc = self.cursor.clone();
-        let buffer_arc = self.buffer.clone();
+        let turn = self.turn()?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let _ = cursor_arc.lock().await.take();
-            buffer_arc.lock().await.clear();
+            turn.take().await.close();
             Ok(())
         })
     }
@@ -3819,15 +3792,14 @@ impl AsyncQueryCursor {
     }
 
     fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let cursor = self.cursor.clone();
-        let buffer = self.buffer.clone();
+        let turn = self.turn()?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            match next_row_async(&cursor, &buffer).await {
-                Ok(Some(row)) => Python::attach(|py| convert::row_to_py(py, &row)),
-                Ok(None) => Err(pyo3::exceptions::PyStopAsyncIteration::new_err(
+            let row = turn.take().await.next_row().await;
+            match row.map_err(crate::exceptions::uni_error_to_pyerr)? {
+                Some(row) => Python::attach(|py| convert::row_to_py(py, &row)),
+                None => Err(pyo3::exceptions::PyStopAsyncIteration::new_err(
                     "end of cursor",
                 )),
-                Err(e) => Err(crate::exceptions::uni_error_to_pyerr(e)),
             }
         })
     }
@@ -3846,11 +3818,9 @@ impl AsyncQueryCursor {
         _exc_val: Option<Py<PyAny>>,
         _exc_tb: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let cursor_arc = self.cursor.clone();
-        let buffer_arc = self.buffer.clone();
+        let turn = self.turn()?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let _ = cursor_arc.lock().await.take();
-            buffer_arc.lock().await.clear();
+            turn.take().await.close();
             Ok(false) // don't suppress exceptions
         })
     }
@@ -4003,12 +3973,7 @@ impl AsyncSessionQueryBuilder {
                 .cursor()
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)?;
-            let columns = cursor.columns().to_vec();
-            Ok(AsyncQueryCursor {
-                cursor: Arc::new(tokio::sync::Mutex::new(Some(cursor))),
-                buffer: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
-                columns,
-            })
+            Ok(AsyncQueryCursor::new(cursor))
         })
     }
 
@@ -4542,12 +4507,7 @@ impl AsyncTxQueryBuilder {
                 .cursor()
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)?;
-            let columns = cursor.columns().to_vec();
-            Ok(AsyncQueryCursor {
-                cursor: Arc::new(tokio::sync::Mutex::new(Some(cursor))),
-                buffer: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
-                columns,
-            })
+            Ok(AsyncQueryCursor::new(cursor))
         })
     }
 }
@@ -4883,7 +4843,7 @@ impl AsyncTxLocyBuilder {
 #[pyclass(name = "AsyncApplyBuilder")]
 pub struct AsyncApplyBuilder {
     inner: Arc<tokio::sync::Mutex<Option<::uni_db::Transaction>>>,
-    derived: Option<uni_locy::DerivedFactSet>,
+    derived: Py<PyDerivedFactSet>,
     allow_stale: bool,
     max_version_gap: Option<u64>,
 }
@@ -4912,16 +4872,16 @@ impl AsyncApplyBuilder {
     }
 
     /// Execute the apply (returns awaitable ApplyResult).
-    fn run<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn run<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        let dfs = self.derived.take().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("DerivedFactSet already consumed")
-        })?;
+        PyDerivedFactSet::check(self.derived.bind(py))?;
+        let derived = self.derived.clone_ref(py);
         let allow_stale = self.allow_stale;
         let max_version_gap = self.max_version_gap;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let guard = inner.lock().await;
             let tx = active_tx(&guard)?;
+            let dfs = Python::attach(|py| PyDerivedFactSet::take(derived.bind(py)))?;
             let mut builder = tx.apply_with(dfs);
             if allow_stale && max_version_gap.is_none() {
                 builder = builder.allow_stale();

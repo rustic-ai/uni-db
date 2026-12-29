@@ -41,6 +41,11 @@ Cancelling the token attached to an evaluation aborts it with `UniError::Cancell
 
 Locy has two warning channels. **Runtime warnings** (`RuntimeWarningCode`) surface in `result.warnings` at evaluation time. **Compile-time warnings** (`WarningCode`) surface in `compile_warnings` when the program is compiled. Both are informational; the program still runs.
 
+`result.notices` (Rust: `result.notices()`) holds texts without a code: a bound that cut an
+`ABDUCE` (`max_abduce_candidates`, `max_abduce_results`), and what a Cypher statement would warn
+of, such as the default bound of 100 hops that ended a `[:R*]` search or an algorithm of a
+`FEATURE` that had not settled.
+
 ### Runtime warnings (`result.warnings`)
 
 - `SharedProbabilisticDependency`: multiple proof paths inside one MNOR/MPROD group reuse shared evidence, and the value was computed as if they did not — exact mode was off, or a group exceeded `max_bdd_variables` and fell back. The result may overestimate. `RuntimeWarning::probability` carries the structured diagnostic: `inference_mode` (`approximate`, `exact`, `top_k_proofs`), `resolution` (`not_attempted`, `fallback`), the `reason`, the groups detected and fallen back, and the configured and effective variable limits.

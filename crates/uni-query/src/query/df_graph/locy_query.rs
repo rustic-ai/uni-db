@@ -148,8 +148,7 @@ fn apply_return_clause(
         }
     };
 
-    // Project columns. Params are merged into each row so $name references
-    // in RETURN expressions (e.g. RETURN $agent_id AS id) resolve correctly.
+    // Project columns.
     //
     // Sort keys are computed here too, from the row *before* projection with
     // the returned aliases laid over it, so `ORDER BY` can name a returned alias
@@ -178,10 +177,7 @@ fn apply_return_clause(
             }
             let keys = match &rc.order_by {
                 Some(sort_items) => {
-                    let scope = Bindings {
-                        returned: Some(&new_row),
-                        ..bindings
-                    };
+                    let scope = bindings.returning(&new_row);
                     sort_items
                         .iter()
                         .map(|item| eval_bound(&item.expr, &scope).map(Cow::into_owned))

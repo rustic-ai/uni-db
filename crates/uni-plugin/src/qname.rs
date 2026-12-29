@@ -176,6 +176,34 @@ impl QName {
         self.namespace == Self::BUILTIN_NS
     }
 
+    /// Whether both names read the same, wherever each puts its split.
+    ///
+    /// A name that arrives as text does not say which dot ends the namespace,
+    /// and registrations differ in it (see [`Self::candidate_splits`]):
+    /// `("uni", "system.compaction")` and `("uni.system", "compaction")` are
+    /// both written `uni.system.compaction`. `==` compares the parts and so
+    /// tells them apart; compare with this whenever one side was text.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use uni_plugin::QName;
+    /// let registered = QName::new("uni", "system.compaction");
+    /// let written = QName::parse("uni.system.compaction").unwrap();
+    /// assert_ne!(registered, written);
+    /// assert!(registered.same_name(&written));
+    /// ```
+    #[must_use]
+    pub fn same_name(&self, other: &Self) -> bool {
+        self.text().eq(other.text())
+    }
+
+    /// The bytes of the dotted name.
+    fn text(&self) -> impl Iterator<Item = u8> + '_ {
+        let namespace = self.namespace.bytes();
+        namespace.chain(Some(b'.')).chain(self.local.bytes())
+    }
+
     /// Cypher-style case-insensitive equality.
     ///
     /// Cypher function-call sites compare names case-insensitively
@@ -205,6 +233,19 @@ impl FromStr for QName {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_name_ignores_the_split_and_nothing_else() {
+        let name = QName::new("a", "b.c");
+        for same in [QName::new("a.b", "c"), name.clone()] {
+            assert!(name.same_name(&same) && same.same_name(&name), "{same}");
+        }
+        for other in ["a.b", "a.b.c.d", "a.b.C", "a.bc.d", "x.b.c"] {
+            for split in QName::candidate_splits(other) {
+                assert!(!name.same_name(&split), "{split}");
+            }
+        }
+    }
 
     #[test]
     fn parse_simple() {

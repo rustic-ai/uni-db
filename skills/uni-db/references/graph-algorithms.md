@@ -91,13 +91,13 @@ Registered as algorithm providers rather than in the static catalog above. They 
 |---|---|---|
 | `uni.algo.reachability` | `sourceVid` (Int), optional `{nodeLabels, edgeTypes, reverse}` | `nodeId`, `distance` (Int hops; source at 0) |
 | `uni.algo.sssp` | `sourceVid` (Int), optional `{nodeLabels, edgeTypes, weightProperty}` | `nodeId`, `distance` (Float) |
-| `uni.algo.pagerank` | optional `{nodeLabels, edgeTypes, weightProperty, damping, maxIterations}` | `nodeId`, `rank` |
+| `uni.algo.pagerank` | optional `{nodeLabels, edgeTypes, damping, maxIterations}` | `nodeId`, `rank` |
 | `uni.path.expand` | `sourceVid` (Int), optional `{nodeLabels, edgeTypes, direction: 'out'\|'in'\|'both', minLevel, maxLevel}` | `nodeId`, `level` |
 | `uni.algo.gcpagerank` | `sourceVid`, optional `alpha`, `config` | `nodeId`, `score` (personalized PageRank) |
 | `uni.algo.gcwalks` | `sourceVids`, optional `walkLength` (10), `walksPerNode` (1), `p` (1.0), `q` (1.0), `seed` (0), `config` | `walk_id`, `step`, `nodeId` (node2vec / DeepWalk walks) |
 | `uni.algo.gcoverlap` | optional `metric` (`'count'`\|`'jaccard'`\|`'overlap'`\|`'cosine'`\|`'adamic_adar'`), `pairMode` (`'adjacent'`\|`'topk'`), `k`, `config` | `srcId`, `dstId`, `value` (neighbourhood overlap of adjacent pairs) |
 
-`uni.algo.pagerank` (lowercase, vertex-centric program, yields `rank`) is a different procedure from `uni.algo.pageRank` (§4, positional args, yields `score`). Without `nodeLabels` / `edgeTypes` the provider procedures project the whole graph.
+`uni.algo.pagerank` (lowercase, yields `rank`) is a deprecated second spelling of `uni.algo.pageRank` (§4, yields `score`), removed in 8.0.0. Both compute the same measure; this one always runs `maxIterations` updates. Without `nodeLabels` / `edgeTypes` the provider procedures project the whole graph.
 
 ```cypher
 CALL uni.algo.reachability($startVid, {edgeTypes: ['KNOWS']})
@@ -140,6 +140,8 @@ RETURN nodeId, score
 - A `graphRef` weight (`weightProperty` / `weightColumn`) is the algorithm's weight argument (`capacityProperty` for fordFulkerson / maxFlow). It is refused on an algorithm that reads no edge weights, and when the config gives the weight argument another value. With a Cypher graphRef the weight comes only from `weightColumn`; with a Named one, from the projection.
 - `includeReverse` may only repeat what the algorithm reads (see "Directed vs. Undirected"); a named projection built with `includeReverse: false` is refused by an algorithm that reads in-edges.
 - shortestPath, allSimplePaths and astar refuse a `graphRef` map.
+
+- An answer cut by `limit` / `maxLength`, or a measure whose `maxIterations` ran out before it settled, puts a warning that names the option in `result.warnings`.
 
 ### Execution Modes
 
@@ -225,9 +227,9 @@ Yields:   path (List), cost (Float), rank (Int)
 
 ```
 Args:     startNode (Node), endNode (Node), relationshipTypes (List), maxLength (Int)
-Optional: nodeLabels (List, default: null)
+Optional: nodeLabels (List, default: null), limit (Int, default: 1000)
 Yields:   path (List of node ids)
-Note:     Builds a projection over relationshipTypes; returns at most 1000 paths.
+Note:     Builds a projection over relationshipTypes. Past `limit` paths the statement warns.
 ```
 
 ### uni.algo.allPairsShortestPath
@@ -487,10 +489,13 @@ Yields:   path (List)
 ### uni.algo.elementaryCircuits / maximalCliques / graphColoring
 
 ```
-uni.algo.elementaryCircuits(nodeLabels, relationshipTypes[, limit = 1000])  YIELD cycle (List)
+uni.algo.elementaryCircuits(nodeLabels, relationshipTypes[, limit = 1000, minLength = 1, maxLength = 10])
+                                                                            YIELD cycle (List)
 uni.algo.maximalCliques(nodeLabels, relationshipTypes[, minSize = 2])       YIELD clique (List)
 uni.algo.graphColoring(nodeLabels, relationshipTypes)                       YIELD nodeId, color
 ```
+
+`elementaryCircuits` counts a self-loop as a circuit of one node. A cut by `limit` or `maxLength` is a warning.
 
 ---
 

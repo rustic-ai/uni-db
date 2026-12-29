@@ -239,27 +239,32 @@ impl Accumulator {
     }
 
     /// The aggregate's value.
-    pub(crate) fn finish(&self) -> Value {
-        match self {
+    ///
+    /// # Errors
+    ///
+    /// For a percentile aggregate of values whose percentile is NULL.
+    pub(crate) fn finish(&self) -> anyhow::Result<Value> {
+        let name = self.name();
+        let required = |p: Option<f64>, values: &[Value]| {
+            uni_query_functions::percentile::required_percentile(p, values, name)
+                .map_err(|e| anyhow::anyhow!(e))
+        };
+        Ok(match self {
             Accumulator::Count(c) => Value::Int(*c),
             Accumulator::Sum(total) => total.sum(),
             Accumulator::Min(extreme) | Accumulator::Max(extreme) => extreme.value(),
             Accumulator::Avg { sum, count } => sum.avg(*count),
             Accumulator::Collect(v) => Value::List(v.clone()),
-            Accumulator::Distinct { inner, .. } => inner.finish(),
+            Accumulator::Distinct { inner, .. } => return inner.finish(),
             Accumulator::PercentileDisc { values, percentile } => {
-                uni_query_functions::percentile::percentile_disc(
-                    &mut values.clone(),
-                    percentile.unwrap_or(0.0),
-                )
+                let p = required(*percentile, values)?;
+                uni_query_functions::percentile::percentile_disc(&mut values.clone(), p)
             }
             Accumulator::PercentileCont { values, percentile } => {
-                uni_query_functions::percentile::percentile_cont(
-                    &mut values.clone(),
-                    percentile.unwrap_or(0.0),
-                )
+                let p = required(*percentile, values)?;
+                uni_query_functions::percentile::percentile_cont(&mut values.clone(), p)
             }
-        }
+        })
     }
 }
 
@@ -1238,7 +1243,7 @@ mod tests {
             let mut acc = Accumulator::new("COUNT", true);
             acc.update(&a, false).unwrap();
             acc.update(&b, false).unwrap();
-            acc.finish()
+            acc.finish().unwrap()
         };
         assert_eq!(
             distinct(Value::Float(TWO_63), Value::Int(i64::MAX)),
@@ -1273,7 +1278,7 @@ mod tests {
                             acc.update(v, false).unwrap();
                         }
                         acc.update(&Value::Null, false).unwrap();
-                        assert_eq!(acc.finish(), *want, "{op} of {pair:?}");
+                        assert_eq!(acc.finish().unwrap(), *want, "{op} of {pair:?}");
                     }
                 }
             }
@@ -1292,13 +1297,13 @@ mod tests {
                 min_acc.update(v, false).unwrap();
                 max_acc.update(v, false).unwrap();
             }
-            assert_eq!(min_acc.finish(), Value::Float(TWO_53 as f64));
-            assert_eq!(max_acc.finish(), Value::Int(TWO_53 + 1));
+            assert_eq!(min_acc.finish().unwrap(), Value::Float(TWO_53 as f64));
+            assert_eq!(max_acc.finish().unwrap(), Value::Int(TWO_53 + 1));
         }
         let mut max_acc = Accumulator::new("MAX", false);
         max_acc.update(&Value::Float(TWO_63), false).unwrap();
         max_acc.update(&Value::Int(i64::MAX), false).unwrap();
-        assert_eq!(max_acc.finish(), Value::Float(TWO_63));
+        assert_eq!(max_acc.finish().unwrap(), Value::Float(TWO_63));
     }
 
     #[test]
@@ -1319,13 +1324,13 @@ mod tests {
             for v in &values {
                 acc.update(v, false).unwrap();
             }
-            assert_eq!(acc.finish(), want, "{op}(DISTINCT)");
+            assert_eq!(acc.finish().unwrap(), want, "{op}(DISTINCT)");
         }
         let mut acc = Accumulator::new("COUNT", true);
         for v in [Value::Int(i64::MAX), Value::Float(TWO_63)] {
             acc.update(&v, false).unwrap();
         }
-        assert_eq!(acc.finish(), Value::Int(2));
+        assert_eq!(acc.finish().unwrap(), Value::Int(2));
     }
 
     #[test]
@@ -1344,7 +1349,7 @@ mod tests {
         acc.update(&Value::Int(1), false).unwrap();
         acc.update(&Value::Null, false).unwrap(); // null skipped
         acc.update(&Value::Int(2), false).unwrap();
-        assert_eq!(acc.finish(), Value::Int(2));
+        assert_eq!(acc.finish().unwrap(), Value::Int(2));
     }
 
     #[test]
@@ -1353,7 +1358,7 @@ mod tests {
         acc.update(&Value::Int(1), true).unwrap();
         acc.update(&Value::Null, true).unwrap(); // wildcard counts nulls
         acc.update(&Value::Int(2), true).unwrap();
-        assert_eq!(acc.finish(), Value::Int(3));
+        assert_eq!(acc.finish().unwrap(), Value::Int(3));
     }
 
     #[test]
@@ -1362,7 +1367,7 @@ mod tests {
         acc.update(&Value::Int(10), false).unwrap();
         acc.update(&Value::Float(2.5), false).unwrap();
         acc.update(&Value::Null, false).unwrap(); // null skipped
-        assert_eq!(acc.finish(), Value::Float(12.5));
+        assert_eq!(acc.finish().unwrap(), Value::Float(12.5));
     }
 
     #[test]
@@ -1388,12 +1393,12 @@ mod tests {
             max_acc.update(v, false).unwrap();
         }
         assert_eq!(
-            min_acc.finish(),
+            min_acc.finish().unwrap(),
             y2010,
             "MIN over dates must return the earliest"
         );
         assert_eq!(
-            max_acc.finish(),
+            max_acc.finish().unwrap(),
             y2030,
             "MAX over dates must return the latest"
         );
@@ -1405,13 +1410,13 @@ mod tests {
         acc.update(&Value::Int(10), false).unwrap();
         acc.update(&Value::Int(20), false).unwrap();
         acc.update(&Value::Int(30), false).unwrap();
-        assert_eq!(acc.finish(), Value::Float(20.0));
+        assert_eq!(acc.finish().unwrap(), Value::Float(20.0));
     }
 
     #[test]
     fn test_accumulator_avg_empty() {
         let acc = Accumulator::new("AVG", false);
-        assert_eq!(acc.finish(), Value::Null);
+        assert_eq!(acc.finish().unwrap(), Value::Null);
     }
 
     #[test]
@@ -1422,8 +1427,8 @@ mod tests {
             min_acc.update(v, false).unwrap();
             max_acc.update(v, false).unwrap();
         }
-        assert_eq!(min_acc.finish(), Value::Int(1));
-        assert_eq!(max_acc.finish(), Value::Int(3));
+        assert_eq!(min_acc.finish().unwrap(), Value::Int(1));
+        assert_eq!(max_acc.finish().unwrap(), Value::Int(3));
     }
 
     #[test]
@@ -1433,7 +1438,7 @@ mod tests {
         acc.update(&Value::Null, false).unwrap(); // null skipped
         acc.update(&Value::String("b".into()), false).unwrap();
         assert_eq!(
-            acc.finish(),
+            acc.finish().unwrap(),
             Value::List(vec![Value::String("a".into()), Value::String("b".into()),])
         );
     }
@@ -1445,13 +1450,13 @@ mod tests {
         acc.update(&Value::String("b".into()), false).unwrap();
         acc.update(&Value::String("a".into()), false).unwrap(); // duplicate
         acc.update(&Value::Null, false).unwrap(); // null skipped
-        assert_eq!(acc.finish(), Value::Int(2));
+        assert_eq!(acc.finish().unwrap(), Value::Int(2));
     }
 
     #[test]
     fn test_accumulator_percentile_empty() {
         let acc = Accumulator::new_with_percentile("PERCENTILEDISC", false, 0.5);
-        assert_eq!(acc.finish(), Value::Null);
+        assert_eq!(acc.finish().unwrap(), Value::Null);
     }
 
     // ── ORDER BY tests ───────────────────────────────────────────────
@@ -1509,17 +1514,25 @@ mod tests {
         let mut acc = Accumulator::new("COUNT", true);
         acc.update(&Value::Int(1), false).unwrap();
         acc.update(&Value::Float(1.0), false).unwrap();
-        assert_eq!(acc.finish(), Value::Int(1), "1 and 1.0 count once");
+        assert_eq!(acc.finish().unwrap(), Value::Int(1), "1 and 1.0 count once");
 
         let mut acc = Accumulator::new("COUNT", true);
         acc.update(&Value::Int(1), false).unwrap();
         acc.update(&Value::String("1".to_string()), false).unwrap();
-        assert_eq!(acc.finish(), Value::Int(2), "1 and '1' are distinct");
+        assert_eq!(
+            acc.finish().unwrap(),
+            Value::Int(2),
+            "1 and '1' are distinct"
+        );
 
         let mut acc = Accumulator::new("COUNT", true);
         acc.update(&Value::Int(1), false).unwrap();
         acc.update(&Value::Bool(true), false).unwrap();
-        assert_eq!(acc.finish(), Value::Int(2), "1 and true are distinct");
+        assert_eq!(
+            acc.finish().unwrap(),
+            Value::Int(2),
+            "1 and true are distinct"
+        );
 
         // Non-integral and non-finite floats keep float identity; NaN and
         // signed zero are one bucket each.
@@ -1530,6 +1543,10 @@ mod tests {
         acc.update(&Value::Float(f64::NAN), false).unwrap();
         acc.update(&Value::Float(0.0), false).unwrap();
         acc.update(&Value::Float(-0.0), false).unwrap();
-        assert_eq!(acc.finish(), Value::Int(3), "1.5, NaN, 0 -> 3 buckets");
+        assert_eq!(
+            acc.finish().unwrap(),
+            Value::Int(3),
+            "1.5, NaN, 0 -> 3 buckets"
+        );
     }
 }

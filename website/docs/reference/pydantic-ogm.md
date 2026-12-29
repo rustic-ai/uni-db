@@ -348,6 +348,29 @@ commit fails, the transaction is rolled back, the error is raised unchanged, and
 session keeps its pending changes: new entities stay unsaved, dirty ones stay dirty,
 deletions stay pending, so you can fix the cause and call `commit()` again.
 
+Once the transaction has committed, every `after_*` hook runs, also when an earlier one
+fails. The first error is raised at the end, with the others as notes on it. The data is
+stored then, and the session knows it: calling `commit()` again writes nothing twice.
+
+An unsaved entity waits for one commit only. `add()` raises `SessionError` for an entity
+that is already stored, or that waits in another session or transaction; adding it twice
+to the same session has no effect. An update of a node that something else has deleted
+raises `SessionError`, and nothing of that commit is stored; `rollback()` drops the change
+and makes the entity unsaved.
+
+A change is noticed when a field is assigned. A list or dict changed in place
+(`alice.tags.append("x")`) is not noticed; assign it to have it stored:
+
+```python
+alice.tags.append("x")
+alice.tags = alice.tags
+session.commit()
+```
+
+In an `AsyncUniSession`, a task that is cancelled while the database commits waits until
+the outcome is known and recorded, and runs the `after_*` hooks, before `CancelledError`
+is raised. A commit cancelled earlier is rolled back.
+
 ### Creating Edges
 
 ```python
@@ -606,7 +629,9 @@ except Exception:
 `tx.create_edge` accepts a node that is persisted or was `tx.add`-ed to the same
 transaction; any other unsaved node raises `NotPersisted`. When a commit fails, the
 transaction rolls back and the nodes it had created get their unsaved state back
-(no `vid`, not in the session's identity map), so they can be added again.
+(no `vid`, not in the session's identity map), so they can be added again. A
+transaction that has ended, or is being committed, takes nothing more: `add` and
+`create_edge` raise `TransactionError`.
 
 ---
 
@@ -652,11 +677,16 @@ class Person(UniNode):
 | `@before_delete` | Before delete |
 | `@after_delete` | After the delete's transaction commits |
 | `@before_load` | Before hydration from DB |
-| `@after_load` | After hydration from DB |
+| `@after_load` | After hydration from DB, also by `refresh()` |
+
+In an `after_*` hook of a write, the entity is stored and `is_dirty` is `False`. A field
+the hook sets is a new change, which the next `commit()` writes. A field that
+`@after_load` sets is a computed value, not a change: it is not written back.
 
 `@before_load` receives the raw property dict before an instance exists, so it must be a
 `classmethod` (either decorator order); a plain method raises `SchemaError` at class
 definition. Hooks run for node models only: a hook on a `UniEdge` raises `SchemaError`.
+The decorator alone makes a method a hook, whatever its name: `_stamp` runs as `stamp` does.
 
 ---
 

@@ -956,11 +956,28 @@ impl UniInner {
         // The fork's own latest snapshot, recorded at each fork flush under
         // `catalog/forks/{fork_id}/latest`. `None` for a fork that never
         // flushed.
-        let fork_latest_snapshot = forked_storage
+        let mut fork_latest_snapshot = forked_storage
             .snapshot_manager()
             .load_latest_snapshot()
             .await
             .map_err(UniError::Internal)?;
+        if fork_latest_snapshot.is_none() {
+            // A fork that never flushed has no manifest; one whose pointer a
+            // power loss emptied has, and resumes from its newest, as the
+            // primary's open does.
+            fork_latest_snapshot = forked_storage
+                .snapshot_manager()
+                .newest_snapshot()
+                .await
+                .map_err(UniError::Internal)?;
+            if let Some(manifest) = &fork_latest_snapshot {
+                tracing::warn!(
+                    fork_id = %scope.fork_id(),
+                    snapshot_id = %manifest.snapshot_id,
+                    "the fork's `latest` pointer is missing; resuming from its newest manifest"
+                );
+            }
+        }
         // The fork's MVCC version floor: above the parent's fork-point HWM, so
         // in-tx fork reads see inherited rows, AND above every version the
         // fork itself already flushed, exactly as primary's open resumes from
@@ -1028,6 +1045,12 @@ impl UniInner {
             !self.is_read_only(),
         )
         .await?;
+        if !self.is_read_only() {
+            forked_writer_arc
+                .set_aside_torn_wal_tail()
+                .await
+                .map_err(UniError::Internal)?;
+        }
         if replayed > 0 {
             // As on the primary: the replayed ids may lie above what the
             // allocator's file and the fork's manifest record.
@@ -1051,6 +1074,16 @@ impl UniInner {
         // as the declaration would have. See `migrate_post_fork_labels`.
         if !self.is_read_only() {
             migrate_post_fork_labels(&scope, &merged_schema, &forked_writer_arc)
+                .await
+                .map_err(UniError::Internal)?;
+        }
+        // Rows of vertices under labels they have left, which the fork took over
+        // from a primary not mended yet or wrote itself. A fork made just now
+        // took over mended ones.
+        #[cfg(feature = "lance-backend")]
+        if !self.is_read_only() && vertices_at_fork_point.is_none() {
+            forked_storage
+                .repair_fork_rows(&fork_info.parent_snapshot_id)
                 .await
                 .map_err(UniError::Internal)?;
         }
@@ -1320,7 +1353,7 @@ impl Uni {
     /// uni_plugin::traits::background::BackgroundJobProvider) must
     /// have been registered into the [`uni_plugin::PluginRegistry`]
     /// (via `PluginRegistrar::background_job`) before its qname can
-    /// be scheduled.
+    /// be scheduled; a name nobody provides is refused.
     #[must_use]
     pub fn scheduler_host(&self) -> &Arc<crate::scheduler::SchedulerHost> {
         &self.inner.scheduler_host
@@ -1334,13 +1367,14 @@ impl Uni {
     /// uni_plugin::traits::background::BackgroundJobProvider) must
     /// already be registered in the [`uni_plugin::PluginRegistry`]
     /// (via `PluginRegistrar::background_job` during plugin
-    /// registration); otherwise the scheduler driver logs a warning
-    /// on each tick that `id` is due.
+    /// registration). The provider is found by the name as written, wherever
+    /// `id` is split into namespace and local part.
     ///
     /// # Errors
     ///
-    /// Returns an error if the schedule could not be made durable. The job is
-    /// not scheduled then; one that already was keeps its schedule.
+    /// [`UniError::InvalidArgument`] when no provider has the name, and an
+    /// error if the schedule could not be made durable. The job is not
+    /// scheduled then; one that already was keeps its schedule.
     pub fn periodic_schedule(
         &self,
         id: uni_plugin::QName,
@@ -1354,7 +1388,7 @@ impl Uni {
             id,
             schedule,
         )
-        .map_err(|e| UniError::Internal(anyhow::anyhow!("{e}")))
+        .map_err(|e| UniError::recover(&e).unwrap_or_else(|| UniError::Internal(e.into())))
     }
 
     /// Cancel a scheduled job. Returns `true` if a job with this id
@@ -1749,24 +1783,15 @@ impl Uni {
     ///
     /// # Errors
     ///
-    /// [`UniError::Internal`] when the snapshots cannot be listed, or when one
-    /// of them cannot be read: it would otherwise be missing from the list
-    /// with nothing to say so.
+    /// [`UniError::Internal`] when the snapshots cannot be listed or one of
+    /// their manifests not be read. A manifest that is damaged is left out,
+    /// with a warning in the log: one bad file must not hide the others.
     pub async fn list_snapshots(&self) -> Result<Vec<SnapshotManifest>> {
-        let sm = self.inner.storage.snapshot_manager();
-        let ids = sm.list_snapshots().await.map_err(UniError::Internal)?;
-        let mut manifests = Vec::new();
-        for id in ids {
-            // A snapshot deleted since the listing is no longer available.
-            if let Some(m) = sm
-                .load_snapshot_if_present(&id)
-                .await
-                .map_err(UniError::Internal)?
-            {
-                manifests.push(m);
-            }
-        }
-        Ok(manifests)
+        let snapshots = self.inner.storage.snapshot_manager();
+        snapshots
+            .sound_snapshots()
+            .await
+            .map_err(UniError::Internal)
     }
 
     /// Restore the database to a snapshot taken with [`Self::create_snapshot`]
@@ -2983,8 +3008,9 @@ impl UniBuilder {
             &plugin_registry,
             persistence_data_path.as_deref(),
             &custom_functions,
+            read_only,
         )
-        .expect("BuiltinPlugin / ApocCorePlugin registration must succeed against fresh registry");
+        .map_err(|e| UniError::Internal(anyhow::Error::new(e)))?;
         let custom_persistence_sink = builtin_install.cypher_sink;
         let builtin_plugins = builtin_install.plugins;
 
@@ -3016,12 +3042,11 @@ impl UniBuilder {
 
         // Tables, indexes and snapshot manifests, under the location's table
         // root, with both object-store clients configured from one map.
-        let mut storage = StorageManager::new_with_location_opts(
+        let mut storage = StorageManager::new_with_location(
             &location,
             layout,
             schema_manager.clone(),
             config.clone(),
-            read_only,
         )
         .await
         .map_err(UniError::Internal)?;
@@ -3223,27 +3248,11 @@ impl UniBuilder {
 
             if has_manifests {
                 // Manifests exist but latest pointer is missing — try to recover from manifests
-                let snapshot_ids = storage
+                let newest = storage
                     .snapshot_manager()
-                    .list_snapshots()
+                    .newest_snapshot()
                     .await
                     .map_err(UniError::Internal)?;
-                // Snapshot ids are random, so the newest manifest is the one
-                // with the highest version mark, not the last id listed.
-                let mut newest: Option<uni_common::core::snapshot::SnapshotManifest> = None;
-                for id in &snapshot_ids {
-                    let manifest = storage
-                        .snapshot_manager()
-                        .load_snapshot(id)
-                        .await
-                        .map_err(UniError::Internal)?;
-                    let key = |m: &uni_common::core::snapshot::SnapshotManifest| {
-                        (m.version_high_water_mark, m.created_at)
-                    };
-                    if newest.as_ref().is_none_or(|n| key(&manifest) > key(n)) {
-                        newest = Some(manifest);
-                    }
-                }
                 if let Some(manifest) = newest {
                     tracing::warn!(
                         "Latest snapshot pointer missing but found manifest '{}'. \
@@ -3679,6 +3688,14 @@ impl UniBuilder {
                 !read_only,
             )
             .await?;
+            // Before anything is written to the log. A torn last segment with
+            // another behind it is damage no open may skip.
+            if !read_only {
+                writer
+                    .set_aside_torn_wal_tail()
+                    .await
+                    .map_err(UniError::Internal)?;
+            }
             if replayed > 0 {
                 info!("WAL recovery: replayed {} mutations", replayed);
                 writer.raise_id_floor_from_l0().await;
@@ -3726,6 +3743,21 @@ impl UniBuilder {
                 .await
                 .map_err(UniError::Internal)?;
         }
+        // Rows this open copies into label tables, for the counts of the manifest.
+        let mut backfilled_rows = Vec::new();
+        // What earlier releases left wrong in the store is mended before it
+        // serves (`uni-store/src/storage/repairs.rs`). First the tables they
+        // deleted, which everything after this reads.
+        #[cfg(feature = "lance-backend")]
+        if !read_only {
+            backfilled_rows.extend(
+                storage
+                    .refill_staging_labels()
+                    .await
+                    .map_err(UniError::Internal)?,
+            );
+            fail::fail_point!("storage::repair-after-staging");
+        }
         // A label declaration whose backfill a crash cut short (#304): the
         // catalog may already declare the label while its flushed rows are
         // still only in the main table. Finished here, before any write can
@@ -3735,18 +3767,12 @@ impl UniBuilder {
         let recovered_backfills = if read_only {
             Vec::new()
         } else {
-            let recovered = storage
+            storage
                 .recover_label_backfills()
                 .await
-                .map_err(UniError::Internal)?;
-            for (label, rows) in &recovered {
-                writer
-                    .record_backfilled_rows(label, *rows)
-                    .await
-                    .map_err(UniError::Internal)?;
-            }
-            recovered
+                .map_err(UniError::Internal)?
         };
+        backfilled_rows.extend(recovered_backfills.iter().cloned());
         // A scalar index recorded before its property's type had a key (a
         // #356-era catalog, or a property typed after the index was declared)
         // is upgraded to a keyed one here, before the store serves: the key
@@ -3773,12 +3799,24 @@ impl UniBuilder {
             if !upgraded.is_empty() || !reconciled.is_empty() || !built.is_empty() {
                 storage.publish_cut().await.map_err(UniError::Internal)?;
             }
+            storage
+                .repair_stored_rows(fork_registry.is_stored().await)
+                .await
+                .map_err(UniError::Internal)?;
             // Vertices an older binary bulk-loaded without registering them
             // in their label's UID index are registered once, so fork promote
             // finds them. After the conformance check above, which reads the
             // latest manifest's writer features before this publishes one.
             storage
                 .register_missing_uids()
+                .await
+                .map_err(UniError::Internal)?;
+        }
+        // Counted once the repairs are recorded: this takes the manifest the
+        // next flush starts from, which must have their marks.
+        for (label, rows) in &backfilled_rows {
+            writer
+                .record_backfilled_rows(label, *rows)
                 .await
                 .map_err(UniError::Internal)?;
         }
@@ -4239,8 +4277,12 @@ impl UniBuilder {
             .expect("builtin uni manifest must pass the default Disabled policy");
             let mut r = PluginRegistrar::new(plugin_id, &caps, &plugin_registry);
             uni_plugin_builtin::procedures::periodic::register_into(&mut r, &scheduler_ctrl)
-                .expect("uni.periodic.* registration");
-            r.commit_to_registry().expect("uni.periodic.* commit");
+                .and_then(|()| r.commit_to_registry())
+                .map_err(|e| {
+                    UniError::Internal(
+                        anyhow::Error::new(e).context("could not register uni.periodic.*"),
+                    )
+                })?;
         }
 
         let db = Uni {

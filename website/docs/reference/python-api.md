@@ -1,6 +1,6 @@
 # Python API Reference
 
-Complete reference for the `uni_db` Python bindings (v7.0.1). All operations go through the **Session** (reads, Locy) or **Transaction** (writes, bulk loading) obtained from a `Uni` instance.
+Complete reference for the `uni_db` Python bindings (v7.0.2). All operations go through the **Session** (reads, Locy) or **Transaction** (writes, bulk loading) obtained from a `Uni` instance.
 
 ## Installation
 
@@ -458,6 +458,8 @@ with session.watch() as stream:
 stream = session.watch_with().labels(["Person"]).build()
 ```
 
+`stream.close()` ends the wait of a reader in another thread or task.
+
 #### Hooks
 
 | Method | Description |
@@ -488,7 +490,7 @@ session.add_hook("audit", AuditHook())
 | `session.capabilities()` | `SessionCapabilities` | Session capabilities snapshot |
 | `session.id()` | `str` | Session identifier |
 | `session.cancellation_token()` | `CancellationToken` | Cooperative cancellation token |
-| `session.cancel()` | `None` | Cancel in-progress operations; does not wait for them |
+| `session.cancel()` | `None` | Cancel in-progress operations, also those of other threads; does not wait for them |
 
 Context manager support cancels in-progress operations on exit:
 
@@ -496,6 +498,10 @@ Context manager support cancels in-progress operations on exit:
 with db.session() as session:
     result = session.query("MATCH (n) RETURN n LIMIT 10")
 ```
+
+Threads may share a session. While one of them runs a statement, `pin_to_version()`,
+`pin_to_timestamp()`, `refresh()` and changes of the hooks raise `RuntimeError`, and
+while one pins the session every other call does.
 
 ---
 
@@ -557,13 +563,25 @@ with session.tx() as tx:
 |--------|---------|-------------|
 | `tx.commit()` | `CommitResult` | Commit the transaction |
 | `tx.rollback()` | `None` | Rollback the transaction |
-| `tx.cancel()` | `None` | Cancel in-progress operations |
+| `tx.cancel()` | `None` | Cancel in-progress operations, also those of other threads |
 | `tx.rules()` | `RuleRegistry` | Transaction-scoped rule registry |
 | `tx.id()` | `str` | Transaction identifier |
 | `tx.started_at_version()` | `int` | Database version when started |
 | `tx.is_dirty()` | `bool` | Whether the transaction has uncommitted changes |
-| `tx.is_completed()` | `bool` | Whether committed or rolled back |
+| `tx.is_completed()` | `bool` | Whether committed or rolled back, or being committed by another thread |
 | `tx.cancellation_token()` | `CancellationToken` | Cooperative cancellation token |
+
+Threads may share a transaction. While one of them runs a statement, `commit()` and
+`rollback()` raise `RuntimeError` and the transaction goes on. Leaving the `with` block
+cancels such a statement, waits for its end and rolls back. Once one thread commits, every
+other call raises `UniTransactionAlreadyCompletedError`.
+
+A Python callback (a plugin function, a session hook, a classifier, a progress callback) runs
+while a statement waits for it, so it cannot wait for a statement in turn. Leaving the `with`
+block there, or ending an async transaction, raises `RuntimeError` while a statement of that
+transaction runs, and changes nothing. The same holds for a cursor or a commit stream that is
+being read. Do not work around it by waiting in the callback for another thread that makes the
+call: that waits forever.
 
 ---
 
@@ -1852,6 +1870,9 @@ Also supports Python iterator protocol:
 for row in cursor:
     print(row)
 ```
+
+Threads, or the tasks of an async cursor, may share a cursor: their calls run one after the
+other, and each row is returned once.
 
 ---
 

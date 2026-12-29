@@ -3,9 +3,10 @@
 //! Pregel is shipped as a *library atop [`AlgorithmProvider`]*, not a revived
 //! plugin surface kind: a [`VertexProgram`] defines per-vertex `init`/`compute`
 //! plus an optional message `combine`, and [`run_pregel`] drives supersteps over
-//! a frozen `GraphView`. Concrete first-party programs ([`PageRankProvider`],
-//! [`SsspProvider`]) wrap a program as an `AlgorithmProvider`, inheriting the
-//! already-wired CALL dispatch and `HostQuery` capability gate.
+//! a frozen `GraphView`. [`SsspProvider`] wraps a first-party program as an
+//! `AlgorithmProvider`, inheriting the already-wired CALL dispatch and
+//! `HostQuery` capability gate. [`PageRankProvider`], once a program too, is a
+//! second spelling of `uni.algo.pageRank` and lives here with its options.
 //!
 //! # Model
 //!
@@ -26,12 +27,16 @@ use arrow_schema::{DataType, Field, Schema};
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use uni_algo::algo::algorithms::{PageRank, PageRankConfig};
+use uni_algo::algo::procedure_template::run_blocking;
 use uni_common::core::id::Vid;
 use uni_plugin::FnError;
 use uni_plugin::traits::algorithm::{
     AlgorithmContext, AlgorithmHost, AlgorithmProvider, AlgorithmSignature, GraphProjectionSpec,
     GraphView,
 };
+
+use crate::algorithms::bridge::AlgorithmHostBridge;
 
 /// The result of one vertex's superstep: its next state, the messages it emits
 /// (`(target_slot, message)`), and whether it votes to halt.
@@ -82,7 +87,7 @@ pub trait VertexProgram: Send + Sync {
     /// exhausting `max_supersteps` without quiescing means the algorithm did
     /// not converge, which [`run_pregel`] reports as an error instead of
     /// silently truncating (GraphCompute proposal §5.2). Fixed-schedule
-    /// programs (e.g. PageRank, which never halts a vertex) return `false`:
+    /// programs (which never halt a vertex) return `false`:
     /// reaching the superstep count is their intended, correct stopping point.
     fn converges_by_quiescence(&self) -> bool {
         true
@@ -228,7 +233,7 @@ pub fn run_pregel<P: VertexProgram>(
 
     // A convergence-style program that ran its full budget without quiescing did
     // not converge: report it instead of truncating silently (§5.2). Fixed
-    // schedules (PageRank) opt out via `converges_by_quiescence() == false`, for
+    // schedules opt out via `converges_by_quiescence() == false`, for
     // which reaching `max_supersteps` is the intended stopping point.
     if program.converges_by_quiescence() && !quiesced {
         return Err(PregelStopped::Incomplete(PregelIncomplete {
@@ -249,12 +254,15 @@ fn pregel_output_schema(value_name: &str) -> Arc<Schema> {
 }
 
 /// Project a `GraphView` via the host, run `program`, and stream one
-/// `(nodeId, value)` row per vertex. Shared by the concrete providers.
+/// `(nodeId, value)` row per vertex.
+///
+/// The program gets one superstep more than there are vertices. A shortest path
+/// has fewer edges than that, and the last superstep finds nothing left to do;
+/// only a cycle that keeps shortening the way uses them up.
 fn run_program_to_stream<P: VertexProgram + 'static>(
     host: &dyn AlgorithmHost,
     program: P,
     spec: GraphProjectionSpec,
-    max_supersteps: usize,
     out_schema: Arc<Schema>,
     algorithm: &'static str,
 ) -> Result<SendableRecordBatchStream, FnError> {
@@ -269,6 +277,7 @@ fn run_program_to_stream<P: VertexProgram + 'static>(
             .map_err(|e| crate::algorithms::bridge::projection_error("pregel", e))?;
         // Non-convergence surfaces as a typed incomplete outcome (§5.2), not a
         // plain execution error, so a caller can tell "did not converge" apart.
+        let max_supersteps = view.vertex_count().saturating_add(1);
         let values = run_pregel(&program, view.as_ref(), max_supersteps)
             .map_err(|e| e.into_df_error(algorithm))?;
 
@@ -309,68 +318,13 @@ const PAGERANK_DAMPING: f64 = 0.85;
 /// Default iteration count when the caller does not specify one.
 const PAGERANK_ITERS: usize = 20;
 
-/// Vertex program for damped PageRank with a summing combiner.
-struct PageRankProgram {
-    damping: f64,
-    vertex_count: usize,
-}
-
-impl VertexProgram for PageRankProgram {
-    type State = f64;
-    type Message = f64;
-
-    fn init(&self, _slot: u32, _view: &dyn GraphView) -> f64 {
-        1.0 / self.vertex_count as f64
-    }
-
-    fn compute(
-        &self,
-        slot: u32,
-        state: &f64,
-        inbox: &[f64],
-        superstep: usize,
-        view: &dyn GraphView,
-    ) -> VertexStep<f64, f64> {
-        let rank = if superstep == 0 {
-            *state
-        } else {
-            let sum: f64 = inbox.iter().sum();
-            (1.0 - self.damping) / self.vertex_count as f64 + self.damping * sum
-        };
-
-        let out_degree = view.out_degree(slot);
-        let mut messages = Vec::new();
-        if out_degree > 0 {
-            let contribution = rank / f64::from(out_degree);
-            for &nb in view.out_neighbors(slot) {
-                messages.push((nb, contribution));
-            }
-        }
-        // Never self-halts: runs the full fixed iteration budget.
-        VertexStep {
-            state: rank,
-            messages,
-            halt: false,
-        }
-    }
-
-    fn combine(&self, a: &f64, b: &f64) -> Option<f64> {
-        Some(a + b)
-    }
-
-    fn output(&self, state: &f64) -> f64 {
-        *state
-    }
-
-    // PageRank never halts a vertex; it runs a fixed iteration schedule, so
-    // reaching `max_supersteps` is its intended stopping point, not a
-    // non-convergence error (see `run_pregel` / proposal §5.2).
-    fn converges_by_quiescence(&self) -> bool {
-        false
-    }
-}
-
-/// First-party `uni.algo.pagerank` provider (Pregel PageRank).
+/// First-party `uni.algo.pagerank` provider: a second spelling of
+/// `uni.algo.pageRank`, deprecated and gone in 8.0.0.
+///
+/// Both run the PageRank of `uni-algo`. This one takes its options as a map,
+/// runs exactly `maxIterations` updates and names its column `rank`. It was a
+/// program of its own once, which lost the rank of nodes without an outbound
+/// edge and stopped one update early.
 ///
 /// `CALL uni.algo.pagerank([{nodeLabels, edgeTypes, damping, maxIterations}])`
 /// yields `(nodeId INT, rank FLOAT)`.
@@ -394,7 +348,8 @@ impl PageRankProvider {
                     Field::new("nodeId", DataType::Int64, false),
                     Field::new("rank", DataType::Float64, false),
                 ],
-                docs: "uni.algo.pagerank([config]) — damped PageRank over a projection".to_owned(),
+                docs: "uni.algo.pagerank([config]) — deprecated spelling of uni.algo.pageRank"
+                    .to_owned(),
                 df_composable: true,
                 ..Default::default()
             },
@@ -421,67 +376,62 @@ impl AlgorithmProvider for PageRankProvider {
         let args = parse_args(ctx.config_json)?;
         // PageRank here is unweighted: `weightProperty` is not read, so it is
         // refused as unknown rather than accepted and dropped.
-        let (spec, (damping, iters)) = crate::algorithms::bridge::read_provider_config(
+        let (mut spec, (damping, iterations)) = crate::algorithms::bridge::read_provider_config(
             "uni.algo.pagerank",
             args.first(),
             |o| {
                 let damping = o
                     .take_in::<f64, _>("damping", 0.0..=1.0)?
                     .unwrap_or(PAGERANK_DAMPING);
-                let iters = o
+                let iterations = o
                     .take_in::<usize, _>("maxIterations", 1..)?
                     .unwrap_or(PAGERANK_ITERS);
-                Ok((damping, iters))
+                Ok((damping, iterations))
             },
         )?;
 
-        // vertex_count is not known until projection; defer program build into
-        // the stream by projecting first. We build the program with the view's
-        // count inside `run_program_to_stream`? — instead, wrap in a tiny shim:
-        // project here to learn n, then run. To keep the borrow rules simple we
-        // pass the count via a closure-built program.
+        let bridge = host
+            .as_any()
+            .downcast_ref::<AlgorithmHostBridge>()
+            .ok_or_else(|| FnError::new(0x824, "pagerank: host is not the algorithm bridge"))?;
+        // PageRank collects the rank a node receives over its inbound edges.
+        spec.include_reverse = true;
+        let config = PageRankConfig {
+            damping_factor: damping,
+            max_iterations: iterations,
+            // Never reached: every iteration asked for is run.
+            tolerance: 0.0,
+        };
+
         let out_schema = pregel_output_schema("rank");
-        let projection = host.project(&spec);
+        let projection = bridge.project_owned(&spec);
         let schema_for_batch = Arc::clone(&out_schema);
         let stream = futures::stream::once(async move {
-            let view = projection
+            let graph = projection
                 .await
                 .map_err(|e| crate::algorithms::bridge::projection_error("pagerank", e))?;
-            let program = PageRankProgram {
-                damping,
-                vertex_count: view.vertex_count().max(1),
-            };
-            // PageRank is a fixed-schedule program, so this never errors, but
-            // handle the `Result` explicitly rather than unwrapping. Tag it for
-            // uniformity with the convergence-style providers (§5.2).
-            let values = run_pregel(&program, view.as_ref(), iters)
-                .map_err(|e| e.into_df_error("uni.algo.pagerank"))?;
-            let mut node_ids: Vec<i64> = Vec::with_capacity(values.len());
-            #[allow(
+            let ranks = run_blocking::<PageRank>(graph, config)
+                .await
+                .map_err(|e| match e.downcast::<uni_common::UniError>() {
+                    Ok(interrupted) => DataFusionError::External(Box::new(interrupted)),
+                    Err(other) => DataFusionError::Execution(format!("pagerank: {other}")),
+                })?
+                .scores;
+            #[expect(
                 clippy::cast_possible_wrap,
                 reason = "vids fit i64 in practice; Cypher integers are i64"
             )]
-            for (slot, _) in values.iter().enumerate() {
-                node_ids.push(view.to_vid(slot as u32).as_u64() as i64);
-            }
-            RecordBatch::try_new(
-                schema_for_batch,
-                vec![
-                    Arc::new(Int64Array::from(node_ids)),
-                    Arc::new(Float64Array::from(values)),
-                ],
-            )
-            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+            let node_ids = ranks.iter().map(|(vid, _)| vid.as_u64() as i64);
+            let node_ids = Int64Array::from_iter_values(node_ids);
+            let ranks = Float64Array::from_iter_values(ranks.iter().map(|(_, rank)| *rank));
+            RecordBatch::try_new(schema_for_batch, vec![Arc::new(node_ids), Arc::new(ranks)])
+                .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, stream)))
     }
 }
 
 // ── SSSP (single-source shortest path) ───────────────────────────────────────
-
-/// Default superstep budget for SSSP; a shortest path visits at most `V` hops,
-/// so a generous cap avoids infinite loops on pathological weights.
-const SSSP_MAX_SUPERSTEPS: usize = 10_000;
 
 /// Vertex program for single-source shortest path with a `min` combiner.
 ///
@@ -620,7 +570,6 @@ impl AlgorithmProvider for SsspProvider {
             host,
             program,
             spec,
-            SSSP_MAX_SUPERSTEPS,
             pregel_output_schema("distance"),
             "uni.algo.sssp",
         )

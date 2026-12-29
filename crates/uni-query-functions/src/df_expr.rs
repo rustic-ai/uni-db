@@ -215,18 +215,13 @@ fn infer_common_scalar_type(scalars: &[ScalarValue]) -> datafusion::arrow::datat
     }
 }
 
-/// Whether a map with these keys has a field only the engine's own node,
-/// relationship and path structs have.
-fn spells_an_entity<'a>(keys: impl Iterator<Item = &'a str> + Clone) -> bool {
+/// Whether a map with these keys has an identity field of the engine's node and
+/// relationship structs, or the fields of a path's.
+fn spells_an_entity<'a>(mut keys: impl Iterator<Item = &'a str> + Clone) -> bool {
     let is_path = ["nodes", "relationships"]
         .iter()
         .all(|part| keys.clone().any(|key| key == *part));
-    if is_path {
-        return true;
-    }
-    let map = keys.map(|key| (key.to_owned(), Value::Int(0))).collect();
-    uni_common::value::entity_ref_from_map(&map).is_some()
-        || map.keys().any(|key| key == "_vid" || key == "_eid")
+    is_path || keys.any(|key| key == "_vid" || key == "_eid")
 }
 
 /// CypherValue list UDF names (LargeBinary-encoded lists).
@@ -808,43 +803,45 @@ fn translate_null_check(
     })
 }
 
-/// Try to translate a property access as a temporal/duration accessor.
+/// `base.prop` as the component of a temporal value, `base_expr` being `base`.
 ///
-/// Returns `Some(expr)` if `prop` is a duration or temporal accessor,
-/// `None` otherwise.
-fn try_temporal_accessor(base_expr: DfExpr, prop: &str) -> Option<DfExpr> {
-    if crate::datetime::is_duration_accessor(prop) {
-        Some(dummy_udf_expr(
-            "_duration_property",
-            vec![base_expr, lit(prop.to_string())],
-        ))
-    } else if crate::datetime::is_temporal_accessor(prop) {
-        Some(dummy_udf_expr(
-            "_temporal_property",
-            vec![base_expr, lit(prop.to_string())],
-        ))
-    } else {
-        None
+/// `None` if no temporal value has a component called `prop`. A map in `base`
+/// answers with its own key of that name.
+fn try_temporal_accessor(base: &Expr, base_expr: &DfExpr, prop: &str) -> Option<DfExpr> {
+    let is_duration = crate::datetime::is_duration_accessor(prop);
+    if !is_duration && !crate::datetime::is_temporal_accessor(prop) {
+        return None;
     }
+    // Only a computed duration is known to be one, which types the answer.
+    let may_be_a_map = matches!(
+        base,
+        Expr::Variable(_) | Expr::Property(..) | Expr::ArrayIndex { .. } | Expr::Parameter(_)
+    );
+    let accessor = if is_duration && !may_be_a_map {
+        "_duration_property"
+    } else {
+        "_temporal_property"
+    };
+    Some(dummy_udf_expr(
+        accessor,
+        vec![base_expr.clone(), lit(prop.to_string())],
+    ))
 }
 
 /// Translate a property access expression (e.g., `n.name`) to DataFusion.
+///
+/// Only a property of a variable can be a column of its own, `n.name`. In
+/// `n.m.x` the base is the value of `n.m`, and `x` a key of it.
 fn translate_property_access(
     base: &Expr,
     prop: &str,
     context: Option<&TranslationContext>,
 ) -> Result<DfExpr> {
-    if let Ok(var_name) = extract_variable_name(base) {
-        let is_graph_entity = context.is_some_and(|ctx| ctx.is_graph_entity(&var_name));
-
-        if !is_graph_entity
-            && let Some(expr) =
-                try_temporal_accessor(DfExpr::Column(Column::from_name(&var_name)), prop)
-        {
-            return Ok(expr);
+    if let Expr::Variable(var_name) = base {
+        let col_name = format!("{var_name}.{prop}");
+        if context.is_some_and(|ctx| ctx.is_graph_entity(var_name)) {
+            return Ok(DfExpr::Column(Column::from_name(col_name)));
         }
-
-        let col_name = format!("{}.{}", var_name, prop);
 
         // Check if this property is available as a correlated parameter
         // (e.g., in CALL subqueries where outer columns are injected as params).
@@ -853,60 +850,26 @@ fn translate_property_access(
         // WHERE d.v = 1 … }` next to an outer `d` filtered by the outer one's
         // `v`.
         if let Some(ctx) = context
-            && !is_graph_entity
-            && !ctx.loop_variables.contains(&var_name)
+            && !ctx.loop_variables.contains(var_name)
             && let Some(value) = ctx.parameters.get(&col_name)
         {
             return value_to_scalar(value).map(lit);
         }
-
-        // Nested property access on non-graph variable (e.g., m.a.b where m is a map):
-        // recursively translate the base expression and chain index() calls.
-        if !is_graph_entity && matches!(base, Expr::Property(_, _)) {
-            let base_expr = cypher_expr_to_df(base, context)?;
-            return Ok(dummy_udf_expr(
-                "index",
-                vec![base_expr, lit(prop.to_string())],
-            ));
-        }
-
-        if is_graph_entity {
-            Ok(DfExpr::Column(Column::from_name(col_name)))
-        } else {
-            let base_expr = DfExpr::Column(Column::from_name(var_name));
-            Ok(dummy_udf_expr(
-                "index",
-                vec![base_expr, lit(prop.to_string())],
-            ))
-        }
-    } else {
-        // Base is a complex expression (e.g., function call result, array index, parameter).
-        if let Some(expr) = try_temporal_accessor(cypher_expr_to_df(base, context)?, prop) {
-            return Ok(expr);
-        }
-
-        // Special case: Parameter base (e.g., $session.tenant_id).
-        if let Expr::Parameter(param_name) = base {
-            if let Some(ctx) = context
-                && let Some(value) = ctx.parameters.get(param_name)
-            {
-                if let Value::Map(map) = value {
-                    let extracted = map.get(prop).cloned().unwrap_or(Value::Null);
-                    return value_to_scalar(&extracted).map(lit);
-                }
-                return Ok(lit(ScalarValue::Null));
-            }
-            return Err(anyhow::Error::new(uni_common::UniError::ParameterMissing {
-                names: vec![param_name.to_string()],
-            }));
-        }
-
-        let base_expr = cypher_expr_to_df(base, context)?;
-        Ok(dummy_udf_expr(
-            "index",
-            vec![base_expr, lit(prop.to_string())],
-        ))
     }
+
+    // A map given as a parameter (e.g., $session.tenant_id) holds the key now.
+    if let Expr::Parameter(name) = base
+        && let Some(Value::Map(map)) = context.and_then(|ctx| ctx.parameters.get(name))
+    {
+        return value_to_scalar(map.get(prop).unwrap_or(&Value::Null)).map(lit);
+    }
+    let base_expr = match base {
+        // What else the name may stand for was looked up as `n.name` above.
+        Expr::Variable(name) => DfExpr::Column(Column::from_name(name)),
+        _ => cypher_expr_to_df(base, context)?,
+    };
+    Ok(try_temporal_accessor(base, &base_expr, prop)
+        .unwrap_or_else(|| dummy_udf_expr("index", vec![base_expr, lit(prop.to_string())])))
 }
 
 /// Translate a list literal expression to DataFusion.
@@ -1161,13 +1124,42 @@ fn case_expr(
     ))
 }
 
+/// The column of the ids of `entity`, if it is a node or relationship variable
+/// that has one (`n._vid`, `r._eid`).
+///
+/// A variable bound by `UNWIND` over a collected list is a single CypherValue
+/// column with no `{var}._vid` beside it, and naming one failed with `No field
+/// named "f._vid"`. An entity `CREATE` or `MERGE` bound has its id column as a
+/// scanned one does; it is tracked in the hint lists rather than in
+/// `variable_kinds`, so both are consulted.
+fn id_column(entity: &Expr, context: Option<&TranslationContext>) -> Option<DfExpr> {
+    let (Expr::Variable(var), Some(ctx)) = (entity, context) else {
+        return None;
+    };
+    let kind = ctx.variable_kinds.get(var);
+    let id = if kind == Some(&VariableKind::Edge) || ctx.mutation_edge_hints.contains(var) {
+        COL_EID
+    } else if kind == Some(&VariableKind::Node) || ctx.node_variable_hints.contains(var) {
+        COL_VID
+    } else {
+        return None;
+    };
+    Some(DfExpr::Column(Column::from_name(format!("{var}.{id}"))))
+}
+
 /// Translate a map projection expression to DataFusion.
+///
+/// The first argument of the call says whether there is a `base`: one that is
+/// null makes the projection null.
 fn translate_map_projection(
     base: &Expr,
     items: &[MapProjectionItem],
     context: Option<&TranslationContext>,
 ) -> Result<DfExpr> {
-    let mut args = Vec::new();
+    let mut args = vec![match id_column(base, context) {
+        Some(id) => id,
+        None => cypher_expr_to_df(base, context)?,
+    }];
     for item in items {
         match item {
             MapProjectionItem::Property(prop) => {
@@ -2234,40 +2226,12 @@ fn translate_planned_function(
                 .map(|id| cast_expr(id, datafusion::arrow::datatypes::DataType::Utf8)),
         ),
         "id" => {
-            // When called with a bare variable (ID(n)), rewrite to the internal
-            // identity column reference (_vid for nodes, _eid for edges).
-            if let Some(Expr::Variable(var)) = args.first() {
-                let kind = context.and_then(|ctx| ctx.variable_kinds.get(var));
-                let is_edge = kind == Some(&VariableKind::Edge)
-                    || context.is_some_and(|ctx| ctx.mutation_edge_hints.iter().any(|h| h == var));
-                // Only rewrite to the identity column when the variable really is
-                // bound to one. A variable bound by `UNWIND` over a collected list
-                // is a single CypherValue column with no `{var}._vid` beside it,
-                // and rewriting regardless produced `Schema error: No field named
-                // "f._vid"`. Handing the whole entity to the `id` UDF lets it read
-                // the id out of the encoding instead.
-                // A CREATE/MERGE-bound entity is bound to identity columns just
-                // as a scan-bound one is; it is simply tracked in the hint lists
-                // rather than in `variable_kinds`, so both have to be consulted.
-                let is_bound_entity = matches!(kind, Some(VariableKind::Node | VariableKind::Edge))
-                    || context.is_some_and(|ctx| {
-                        ctx.mutation_edge_hints.iter().any(|h| h == var)
-                            || ctx.node_variable_hints.iter().any(|h| h == var)
-                    });
-                if !is_bound_entity {
-                    return Some(Ok(dummy_udf_expr("id", df_args.to_vec())));
-                }
-                let id_suffix = if is_edge { COL_EID } else { COL_VID };
-                Some(Ok(dummy_udf_expr(
-                    "id",
-                    vec![DfExpr::Column(Column::from_name(format!(
-                        "{}.{}",
-                        var, id_suffix
-                    )))],
-                )))
-            } else {
-                Some(Ok(dummy_udf_expr("id", df_args.to_vec())))
-            }
+            // `id` takes a column of ids, `_id_of` the entity itself.
+            let id = args.first().and_then(|arg| id_column(arg, context));
+            Some(Ok(match id {
+                Some(id) => dummy_udf_expr("id", vec![id]),
+                None => dummy_udf_expr("_id_of", df_args.to_vec()),
+            }))
         }
         "created_at" | "updated_at" => {
             // Rewrite `created_at(n)` / `updated_at(n)` to the underlying
@@ -2413,10 +2377,8 @@ fn translate_planned_function(
                     )))
                 }
             } else {
-                // Can't translate without variable - force fallback
-                Some(Err(anyhow::anyhow!(
-                    "hasLabel requires variable as first argument for DataFusion translation"
-                )))
+                // What is no variable has no column of labels.
+                Some(Ok(dummy_udf_expr("_cypher_has_labels", df_args.to_vec())))
             }
         }
         _ => None,

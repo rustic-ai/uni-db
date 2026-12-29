@@ -800,14 +800,11 @@ impl Executor {
                 )])])
             }
             "uni.admin.snapshot.list" => {
-                let sm = self.storage.snapshot_manager();
-                let ids = sm.list_snapshots().await?;
-                let mut results = Vec::new();
-                for id in ids {
-                    // A snapshot deleted since the listing is gone; one that
-                    // cannot be read is an error, not a missing row.
-                    if let Some(m) = sm.load_snapshot_if_present(&id).await? {
-                        results.push(HashMap::from([
+                let snapshots = self.storage.snapshot_manager().sound_snapshots().await?;
+                Ok(snapshots
+                    .into_iter()
+                    .map(|m| {
+                        HashMap::from([
                             ("snapshot_id".to_string(), Value::String(m.snapshot_id)),
                             (
                                 "name".to_string(),
@@ -821,10 +818,9 @@ impl Executor {
                                 "version_hwm".to_string(),
                                 Value::Int(m.version_high_water_mark as i64),
                             ),
-                        ]));
-                    }
-                }
-                Ok(results)
+                        ])
+                    })
+                    .collect())
             }
             "uni.admin.snapshot.restore" => {
                 let id = self

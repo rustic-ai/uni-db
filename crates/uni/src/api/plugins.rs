@@ -211,10 +211,19 @@ pub(crate) fn procedure_side_effects(
 /// The `Plugin`-typed built-ins go through the same stage → check manifest →
 /// init → commit order as `Uni::add_plugin`; they are returned so teardown
 /// pairs each `init` with a `shutdown`.
+///
+/// It also installs the declarations stored in the data directory. A
+/// `read_only` handle records nothing about them.
+///
+/// # Errors
+///
+/// A built-in could not be registered, or the stored declarations could not be
+/// read; the error names their file.
 pub(crate) fn register_builtin_plugins(
     registry: &Arc<uni_plugin::PluginRegistry>,
     data_path: Option<&std::path::Path>,
     custom_functions: &Arc<std::sync::RwLock<uni_query::CustomFunctionRegistry>>,
+    read_only: bool,
 ) -> std::result::Result<BuiltinInstall, uni_plugin::PluginError> {
     use uni_plugin::{Plugin, PluginRegistrar};
 
@@ -320,7 +329,12 @@ pub(crate) fn register_builtin_plugins(
                     custom_functions,
                 )),
             ));
-        plugin.reactivate_into_registry().map_err(|e| {
+        let reactivated = if read_only {
+            plugin.reactivate_read_only()
+        } else {
+            plugin.reactivate_into_registry()
+        };
+        reactivated.map_err(|e| {
             uni_plugin::PluginError::internal(format!("uni-plugin-custom reactivate: {e}"))
         })?;
         installed.push(install_builtin(Arc::new(plugin), registry)?);

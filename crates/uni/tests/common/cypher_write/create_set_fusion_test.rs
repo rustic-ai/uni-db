@@ -290,3 +290,82 @@ async fn set_value_referencing_created_var_does_not_fuse() -> Result<()> {
     assert_eq!(r.rows()[0].get::<i64>("x").unwrap(), 42);
     Ok(())
 }
+
+/// A `SET` whose value reads the graph sees everything the `CREATE` made, so
+/// it is not evaluated while the `CREATE` runs.
+#[tokio::test]
+async fn set_value_with_a_subquery_reads_what_create_made() -> Result<()> {
+    let mut wrong = Vec::new();
+    for declared in [false, true] {
+        let db = Uni::in_memory().build().await?;
+        if declared {
+            db.schema()
+                .label("A")
+                .property_nullable("n", DataType::Int64)
+                .label("C")
+                .property_nullable("n", DataType::Int64)
+                .property_nullable("k", DataType::Int64)
+                .edge_type("S", &["A"], &["C"])
+                .property_nullable("k", DataType::Int64)
+                .apply()
+                .await?;
+        }
+        db.session()
+            .run("CREATE (:A {n: 1}), (:A {n: 2}), (:A {n: 3})")
+            .await?;
+        for (write, read, want) in [
+            // Each new node has the one relationship it was made with.
+            (
+                "MATCH (a:A) CREATE (c:C {n: a.n})<-[:S]-(a) SET c.k = COUNT { (c)<-[:S]-() }",
+                "MATCH (c:C) RETURN c.k AS k",
+                vec![1, 1, 1],
+            ),
+            (
+                "MATCH (a:A) CREATE (c:C {n: a.n})<-[:S]-(a) SET c.k = size([(c)<-[:S]-(z) | 1])",
+                "MATCH (c:C) RETURN c.k AS k",
+                vec![1, 1, 1],
+            ),
+            (
+                "MATCH (a:A) CREATE (c:C {n: a.n})<-[r:S]-(a) SET r.k = COUNT { (c)<-[:S]-() }",
+                "MATCH ()-[r:S]->() RETURN r.k AS k",
+                vec![1, 1, 1],
+            ),
+            // The subquery names no variable of the CREATE and still reads it.
+            (
+                "CREATE (c:C) SET c.k = COUNT { MATCH (z:C) RETURN z }",
+                "MATCH (c:C) RETURN c.k AS k",
+                vec![1],
+            ),
+            (
+                "CREATE (c:C) SET c.k = CASE WHEN EXISTS { MATCH (z:C) RETURN z } THEN 1 ELSE 0 END",
+                "MATCH (c:C) RETURN c.k AS k",
+                vec![1],
+            ),
+            (
+                "UNWIND [1, 2, 3] AS i CREATE (c:C {n: i}) SET c.k = COUNT { MATCH (z:C) RETURN z }",
+                "MATCH (c:C) RETURN c.k AS k",
+                vec![3, 3, 3],
+            ),
+        ] {
+            let tx = db.session().tx().await?;
+            if let Err(e) = tx.execute(write).await {
+                wrong.push(format!("declared {declared}: {write}: {e:#}"));
+                continue;
+            }
+            let mut got: Vec<Option<i64>> = Vec::new();
+            for row in tx.query(read).await?.rows() {
+                got.push(row.values()[0].as_i64());
+            }
+            got.sort_unstable();
+            let want: Vec<Option<i64>> = want.into_iter().map(Some).collect();
+            if got != want {
+                wrong.push(format!(
+                    "declared {declared}: {write}: {got:?}, want {want:?}"
+                ));
+            }
+            tx.rollback();
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+    Ok(())
+}

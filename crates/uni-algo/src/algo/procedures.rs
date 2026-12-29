@@ -208,6 +208,29 @@ pub trait AlgoProcedure: Send + Sync {
         .boxed()
     }
 
+    /// Execute as [`Self::execute_with_projection`] does, or without a
+    /// `projection` as [`Self::execute_with_native_terminals`], and collect in
+    /// `notices` what the algorithm says about its answer: that a bound cut it,
+    /// or that a measure had not settled.
+    ///
+    /// The notices are complete once the stream has ended. The caller passes
+    /// them on as warnings of the statement.
+    ///
+    /// The default forwards to those methods and collects nothing. An algorithm
+    /// that can cut its answer overrides this method.
+    fn execute_with_notices(
+        &self,
+        ctx: AlgoContext,
+        args: Vec<Value>,
+        projection: Option<crate::algo::GraphProjection>,
+        _notices: &crate::algo::notices::Notices,
+    ) -> Pin<Box<dyn Stream<Item = Result<AlgoResultRow>> + Send + 'static>> {
+        match projection {
+            Some(projection) => self.execute_with_projection(ctx, args, projection),
+            None => self.execute_with_native_terminals(ctx, args),
+        }
+    }
+
     /// True if this algorithm consumes `(startNode, endNode, edgeType,
     /// …)` arguments and wants
     /// [`Self::execute_with_native_terminals`] dispatch instead of the

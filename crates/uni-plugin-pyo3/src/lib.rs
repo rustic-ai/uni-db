@@ -63,6 +63,8 @@ pub(crate) mod adapter_scalar_helpers;
 #[cfg(feature = "pyo3")]
 pub mod arrow_bridge;
 #[cfg(feature = "pyo3")]
+pub mod callback;
+#[cfg(feature = "pyo3")]
 pub mod graph_compute;
 #[cfg(feature = "pyo3")]
 pub mod loader;

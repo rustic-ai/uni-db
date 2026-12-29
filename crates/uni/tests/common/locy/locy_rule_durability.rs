@@ -346,3 +346,68 @@ async fn a_change_that_was_not_stored_is_not_made() -> Result<()> {
     assert_eq!(db.rules().list(), ["other"]);
     Ok(())
 }
+
+/// Rules a DERIVE command refuses, `(name, source)`.
+const REFUSED_BY_DERIVE: &[(&str, &str)] = &[
+    (
+        "folds",
+        "CREATE RULE folds AS MATCH (a:A)-[e:E]->(b:B) FOLD c = SUM(e.w) REQUIRE c > 100 \
+         DERIVE (a)-[:X]->(b)",
+    ),
+    (
+        "ranked",
+        "CREATE RULE ranked PRIORITY 1 AS MATCH (a:A)-[e:E]->(b:B) DERIVE (a)-[:X]->(b)\n\
+         CREATE RULE ranked PRIORITY 2 AS MATCH (a:A)-[e:E]->(b:B) DERIVE (a)-[:Y]->(b)",
+    ),
+    (
+        "dangling",
+        "CREATE RULE dangling AS MATCH (a:A)-[e:E]->(b:B) DERIVE (a)-[:X]->(q)",
+    ),
+];
+
+/// A database at `path` with one `E` and the rules of [`REFUSED_BY_DERIVE`].
+async fn store_with_refused_rules(path: &str) -> Result<()> {
+    let db = Uni::open(path).build().await?;
+    let tx = db.session().tx().await?;
+    tx.execute("CREATE (:A {n: 'a1'})-[:E {w: 5}]->(:B {n: 'b1'})")
+        .await?;
+    tx.commit().await?;
+    for (_, source) in REFUSED_BY_DERIVE {
+        db.rules().register(source).await?;
+    }
+    db.flush().await?;
+    Ok(())
+}
+
+/// Only the DERIVE command refuses these rules. They still register, and a
+/// store that holds them opens and runs its other rules.
+#[tokio::test]
+async fn a_store_with_rules_derive_refuses_opens() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().to_str().unwrap().to_string();
+    store_with_refused_rules(&path).await?;
+
+    let db = Uni::open(&path).build().await?;
+    assert_eq!(db.rules().count(), REFUSED_BY_DERIVE.len());
+    let result = db
+        .session()
+        .locy("CREATE RULE y AS MATCH (a:A) YIELD KEY a\nQUERY y RETURN a.n AS n")
+        .await?;
+    assert_eq!(result.rows().map(Vec::len), Some(1));
+    Ok(())
+}
+
+/// A registered rule is refused by DERIVE as one the program defines is.
+#[tokio::test]
+async fn derive_refuses_a_registered_rule_after_a_reopen() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().to_str().unwrap().to_string();
+    store_with_refused_rules(&path).await?;
+
+    let db = Uni::open(&path).build().await?;
+    for (name, _) in REFUSED_BY_DERIVE {
+        let run = db.session().locy(&format!("DERIVE {name}")).await;
+        assert!(run.is_err(), "DERIVE {name} was not refused: {run:?}");
+    }
+    Ok(())
+}

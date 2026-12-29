@@ -67,6 +67,54 @@ reverse adjacency the algorithm reads itself. Algorithms are read-only: to keep
 a result, `YIELD` it and `SET` it in the same query, for example
 `CALL uni.algo.labelPropagation(...) YIELD nodeId, communityId MATCH (n) WHERE id(n) = nodeId SET n.community = communityId`.
 
+## What the Scores Mean
+
+- A projection keeps parallel relationships and self-loops. Flows, PageRank,
+  degrees and walks count each of them. `nodeSimilarity`, `triangleCount`, `kCore` and
+  `maximalCliques` are defined on simple graphs: they take each neighbor once and
+  leave out self-loops. Two relationships between the same two nodes are two ways,
+  so neither is one of the `bridges`.
+- `closeness` is one over the mean distance to the nodes that can be reached, so
+  it is at most 1. In a graph of several parts, `wassermanFaust: true` scales it by
+  the share of the graph that is reached.
+- `uni.algo.pagerank` is a deprecated second spelling of `uni.algo.pageRank`,
+  removed in 8.0.0. It takes its options as one map, names its column `rank` and
+  runs exactly `maxIterations` updates; `pageRank` with a `tolerance` of 0 gives
+  the same scores.
+- `louvain` and `labelPropagation` read the graph as undirected.
+- A relationship without the weight property counts as 1.0.
+- A score that is not a finite number is returned as `null`.
+- An option outside its range is refused, as an unknown one is: `dampingFactor`
+  outside 0 to 1, a `samplingSize` of 0, a `returnFactor` or `inOutFactor` that is not
+  positive.
+
+## When an Answer Is Cut
+
+Some searches are bounded by default, since a dense graph has more paths and circuits
+than anybody can wait for. A statement whose answer was cut has a warning that names
+the option to raise (`result.warnings`); an answer without one is whole.
+
+| Algorithm | Option | Default |
+|---|---|---|
+| `allSimplePaths` | `limit` (after `nodeLabels`) | 1000 paths |
+| `elementaryCircuits` | `limit` | 1000 circuits |
+| `elementaryCircuits` | `maxLength` | 10 nodes |
+| `pageRank`, `eigenvectorCentrality`, `katzCentrality`, `labelPropagation`, `louvain` | `maxIterations` | by algorithm |
+
+A measure warns when its last round still changed more than its `tolerance`: the scores
+are close to the final ones, and more rounds bring them closer. `elementaryCircuits` also
+takes `minLength` (default 1); a relationship from a node to itself is a circuit of one
+node.
+
+```cypher
+CALL uni.algo.elementaryCircuits(
+  {nodeLabels: ['Account'], edgeTypes: ['TRANSFER']},
+  {minLength: 3, maxLength: 6, limit: 5000}
+)
+YIELD cycle
+RETURN cycle
+```
+
 ## Named Projections and Transactions
 
 `uni.graph.project(name, graphRef, config)` registers a named projection in a
@@ -110,6 +158,9 @@ CREATE MODEL risk_scorer AS
   OUTPUT PROB risk
   USING xervo('classify/risk-v1')
 ```
+
+The algorithms run with their default options. One that had not settled by then is
+named in `result.notices`.
 
 See [Neural Predicates](../locy/advanced/neural-predicates.md) for the full reference.
 

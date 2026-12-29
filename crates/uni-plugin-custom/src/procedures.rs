@@ -22,7 +22,7 @@ use uni_plugin::{
 
 use super::{CustomError, DeclaredPlugin, DeclaredPluginStore, DeclaredScalarFn, Persistence};
 use crate::declarations::Declarations;
-use crate::decode::{declared_plugin_id, local_part, map_plugin_error, type_str_to_arrow};
+use crate::decode::{declared_plugin_id, installed_name, map_plugin_error, type_str_to_arrow};
 
 // -------------------------------------------------------------
 // Signatures
@@ -430,17 +430,9 @@ impl ProcedurePlugin for DeclareFunctionProcedure {
 /// registered, so a dropped one kept running until the database was reopened.
 pub(crate) fn unregister_declared(registry: &PluginRegistry, qname: &str) {
     let plugin = PluginId::new(declared_plugin_id(qname));
-    if let Ok(q) = QName::parse(qname) {
-        registry.remove_named_unique(&plugin, &q);
-    }
-    // Under the name `install_synthesized_procedure` gives it.
-    registry.remove_procedure(
-        &plugin,
-        &QName::new(
-            declared_plugin_id(qname),
-            local_part(qname).to_ascii_lowercase(),
-        ),
-    );
+    let installed = installed_name(qname);
+    registry.remove_named_unique(&plugin, &installed);
+    registry.remove_procedure(&plugin, &installed);
     // A declared trigger's name is the first line of its docs.
     registry.remove_triggers(&plugin, |t| {
         t.subscription().docs.lines().next() == Some(qname)
@@ -497,10 +489,7 @@ pub fn install_function_into_registry(
     // Cypher canonicalizes function names to lowercase at
     // lookup time; mirror that here so user-declared camelCase
     // qnames are still resolvable.
-    let qname = QName::new(
-        declared_plugin_id(&record.qname),
-        local_part(&record.qname).to_ascii_lowercase(),
-    );
+    let qname = installed_name(&record.qname);
     let plugin = SyntheticScalarPlugin {
         plugin_id: PluginId::new(declared_plugin_id(&record.qname)),
         qname,
@@ -536,10 +525,7 @@ pub(super) fn install_synthesized_procedure(
     let plugin = synthesizer
         .synthesize(record)
         .map_err(CustomError::BodyParse)?;
-    let qname = QName::new(
-        declared_plugin_id(&record.qname),
-        local_part(&record.qname).to_ascii_lowercase(),
-    );
+    let qname = installed_name(&record.qname);
     let signature = plugin.signature().clone();
     let caps = {
         let mut s = uni_plugin::CapabilitySet::new();

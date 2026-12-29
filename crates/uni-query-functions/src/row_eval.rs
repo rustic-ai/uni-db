@@ -49,7 +49,7 @@ pub trait RowEnv {
     }
 
     /// Whether an integer may stand for a node whose properties are not here,
-    /// so that a property of it is null and not an error.
+    /// so that a property and a function of it are null and not an error.
     fn has_bare_ids(&self) -> bool {
         false
     }
@@ -331,6 +331,9 @@ fn walk<'a>(expr: &'a Expr, scope: Scope<'a>) -> Result<Cow<'a, Value>> {
         }
         Expr::MapProjection { base, items } => {
             let base = walk(base, scope)?;
+            if node::is_absent(&base) {
+                return made(Value::Null);
+            }
             let mut map = HashMap::new();
             for item in items {
                 match item {
@@ -382,6 +385,12 @@ fn call<'a>(name: &'a str, args: &'a [Expr], scope: Scope<'a>) -> Result<Cow<'a,
         .map(|arg| walk(arg, scope))
         .collect::<Result<Vec<_>>>()?;
     let args: Vec<&Value> = args.iter().map(|arg| &**arg).collect();
+    if let [Value::Int(_)] = args[..]
+        && scope.env.has_bare_ids()
+        && crate::functions::is_of_an_element(name)
+    {
+        return Ok(Cow::Owned(Value::Null));
+    }
     if let Some(answer) = scope.env.own_function(name, &args) {
         return answer.map(Cow::Owned);
     }
@@ -398,9 +407,10 @@ pub mod node {
     use std::collections::HashMap;
 
     use anyhow::{Result, anyhow, bail};
+    use uni_common::core::id::Vid;
     use uni_common::core::schema::is_reserved_property_name;
     use uni_common::semantics::{self, NotBoolean};
-    use uni_common::value::EdgeTypeRef;
+    use uni_common::value::{EdgeTypeRef, entity_property_container, is_absent_entity_map};
     use uni_common::{TemporalValue, Value, statement_limits};
     use uni_cypher::ast::{BinaryOp, CypherLiteral, Expr, Quantifier, UnaryOp};
 
@@ -573,6 +583,41 @@ pub mod node {
         ))
     }
 
+    /// Whether `value` is null, or stands for an entity an `OPTIONAL MATCH` did
+    /// not find: a map of an entity's fields with a null id.
+    #[must_use]
+    pub fn is_absent(value: &Value) -> bool {
+        match value {
+            Value::Null => true,
+            Value::Map(map) => is_absent_entity_map(map),
+            _ => false,
+        }
+    }
+
+    /// The node that `relationship` starts at, if `start`, or ends at; `None`
+    /// for null.
+    ///
+    /// # Errors
+    ///
+    /// For a value that is no relationship, or one that does not say.
+    pub fn endpoint(relationship: &Value, start: bool) -> Result<Option<Vid>> {
+        if is_absent(relationship) {
+            return Ok(None);
+        }
+        let function = if start { "startNode" } else { "endNode" };
+        let Some((source, target)) = relationship.edge_endpoints() else {
+            bail!(
+                "TypeError: InvalidArgumentValue - {function}() requires a relationship \
+                 argument, got {}",
+                relationship.type_name()
+            );
+        };
+        match if start { source } else { target } {
+            Some(vid) => Ok(Some(vid)),
+            None => bail!("{function}(): the relationship was read without its nodes"),
+        }
+    }
+
     /// The elements of a list, or of a vector; `None` for null.
     ///
     /// # Errors
@@ -728,7 +773,9 @@ pub mod node {
     /// If a value of the type of `base` has no properties.
     pub fn properties(base: &Value) -> Result<HashMap<String, Value>> {
         let properties = match base {
-            Value::Map(map) => map,
+            // An entity's own map of them round-trips raw `Bytes`, which its
+            // columns beside it do not.
+            Value::Map(map) => entity_property_container(map).unwrap_or(map),
             Value::Node(node) => &node.properties,
             Value::Edge(edge) => &edge.properties,
             Value::Null => return Ok(HashMap::new()),
@@ -751,7 +798,7 @@ pub mod node {
         labels: &[String],
         type_name: impl FnOnce(u32) -> Option<String>,
     ) -> Value {
-        if entity.is_null() {
+        if is_absent(entity) {
             return Value::Null;
         }
         if let Some(own) = entity.entity_labels() {

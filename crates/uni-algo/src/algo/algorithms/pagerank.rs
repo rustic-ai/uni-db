@@ -6,6 +6,7 @@
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::Algorithm;
 use crate::algo::interrupt::checkpoint;
+use crate::algo::notices::unsettled;
 use rayon::prelude::*;
 use uni_common::core::id::Vid;
 
@@ -122,6 +123,10 @@ impl Algorithm for PageRank {
             }
         }
 
+        if !converged {
+            unsettled(iterations, config.tolerance);
+        }
+
         // Map results back to VIDs
         let results = scores
             .into_iter()
@@ -165,6 +170,7 @@ mod tests {
         // CSR offsets [V+1]: vertex slot -> start index in in_neighbors.
         graph.in_offsets = vec![0, 0, 1, 2];
         graph.in_neighbors = vec![0, 1];
+        graph.reverse_built = true;
 
         let config = PageRankConfig {
             damping_factor: 0.85,

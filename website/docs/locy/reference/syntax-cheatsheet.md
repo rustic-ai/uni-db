@@ -24,6 +24,9 @@ A `NEW` node's properties (`NEW n:Label {k: v}`) are evaluated against the
 matched row and stored with it, alongside an internal `_skolem_id`. One `NEW`
 node is created per matched row.
 
+A `DERIVE` clause takes no `FOLD`, `REQUIRE`, `BEST BY` or `PRIORITY` that differs
+between clauses: put them in a `YIELD` rule and derive from it with `IS`.
+
 The second `WHERE` (after `FOLD`) filters on aggregated values — equivalent to SQL's `HAVING`. It can reference FOLD output columns and KEY columns.
 
 `REQUIRE` takes the same kind of condition but belongs to the rule's *definition*: in a recursive rule it is applied to every iteration, so it constrains what the rule derives, where the post-FOLD `WHERE` only filters the converged answer. It must be one-way — a lower bound over a non-decreasing fold (`MSUM`, `MAX`/`MMAX`, `COUNT`/`MCOUNT`, `MNOR`) or an upper bound over a non-increasing one (`MIN`/`MMIN`, `MPROD`) — or the compiler rejects it. The direction comes from the aggregate registry, so a plugin aggregate that declares one can carry a `REQUIRE` too.

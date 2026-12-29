@@ -1091,7 +1091,8 @@ fn enqueue_deferral(
         warn!(trigger = %name, "Defer with no queue wired; dropping");
         return;
     };
-    let fire_at = StdInstant::now() + until.delay.unwrap_or(Duration::ZERO);
+    let fire_at = StdInstant::now()
+        + uni_common::deadline::bounded_wait(until.delay.unwrap_or(Duration::ZERO));
     queue.push(
         DeferredItem {
             plugin,
@@ -2910,7 +2911,8 @@ impl DeferralQueue {
                 // `None` falls back to "next tick" — matches the legacy
                 // semantics. The trigger may have updated the payload on
                 // re-defer; propagate the new one.
-                let fire_at = StdInstant::now() + until.delay.unwrap_or(Duration::ZERO);
+                let fire_at = StdInstant::now()
+                    + uni_common::deadline::bounded_wait(until.delay.unwrap_or(Duration::ZERO));
                 item.payload = until.payload;
                 self.push(item, fire_at);
             });

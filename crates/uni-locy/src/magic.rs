@@ -99,9 +99,9 @@ use uni_cypher::locy_ast::{
     IsReference, LocyYieldItem, QualifiedName, RuleCondition, RuleOutput, YieldClause,
     resolve_yield_column_names,
 };
+use uni_cypher::visit::reads_only;
 
 use crate::binding_plan::{ClauseBinding, ColumnKind, ColumnKinds, VarSource};
-use crate::compiler::free_variables;
 use crate::is_binding::binding_sequence;
 use crate::names::{name_matches, resolve_unique};
 use crate::types::YieldColumn;
@@ -1111,7 +1111,7 @@ fn magic_clause(
     for condition in &clause.where_conditions {
         if let RuleCondition::Expression(expr) = condition
             && !has_local_scope(expr)
-            && free_variables(expr).iter().all(|v| available.contains(v))
+            && reads_only(expr, |name| available.contains(name))
         {
             conditions.push(condition.clone());
         }
@@ -1119,8 +1119,7 @@ fn magic_clause(
     self::clause(Pattern { paths }, conditions, items)
 }
 
-/// Whether `expr` holds a subquery or a construct binding its own variables,
-/// whose free names the scope walk does not report.
+/// Whether `expr` holds a subquery or a construct that binds its own variables.
 fn has_local_scope(expr: &Expr) -> bool {
     if matches!(
         expr,

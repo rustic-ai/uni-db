@@ -9,6 +9,7 @@
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::{Algorithm, on_growing_stack};
 use crate::algo::interrupt::checkpoint;
+use crate::algo::notices::notice;
 use uni_common::core::id::Vid;
 
 pub struct AllSimplePaths;
@@ -54,6 +55,12 @@ impl Algorithm for AllSimplePaths {
             return AllSimplePathsResult { paths: Vec::new() };
         };
 
+        // One path more than asked for shows that there are more.
+        let limit = config.limit;
+        let config = AllSimplePathsConfig {
+            limit: limit.saturating_add(1),
+            ..config
+        };
         let mut paths = Vec::new();
         let mut current_path = Vec::new();
         let mut visited = vec![false; graph.vertex_count()];
@@ -70,6 +77,13 @@ impl Algorithm for AllSimplePaths {
             &mut visited,
             &mut paths,
         );
+
+        if paths.len() > limit {
+            paths.truncate(limit);
+            notice(|| {
+                format!("there are more paths than the {limit} returned; raise limit for more")
+            });
+        }
 
         let mapped_paths = paths
             .into_iter()

@@ -21,12 +21,15 @@ use std::time::{Duration, SystemTime};
 
 use parking_lot::Mutex;
 
-use uni_plugin::PluginRegistry;
 use uni_plugin::qname::QName;
 use uni_plugin::scheduler::{
     SchedulerControl, SchedulerJobRecord, SchedulerPersistence, SchedulerPersistenceError,
 };
-use uni_plugin::traits::background::Schedule;
+use uni_plugin::traits::background::{
+    BackgroundJobProvider, ConcurrencyLimit, JobContext, JobDefinition, JobOutcome, RetryPolicy,
+    Schedule,
+};
+use uni_plugin::{Capability, CapabilitySet, FnError, PluginId, PluginRegistrar, PluginRegistry};
 
 use uni_plugin_host::scheduler::SchedulerHost;
 use uni_plugin_host::shutdown::ShutdownHandle;
@@ -104,20 +107,50 @@ impl SchedulerPersistence for RecordingPersistence {
     }
 }
 
+/// A job with nothing to do. Only a job somebody provides can be scheduled.
+struct Idle(JobDefinition);
+
+impl BackgroundJobProvider for Idle {
+    fn definition(&self) -> &JobDefinition {
+        &self.0
+    }
+
+    fn execute(&self, _ctx: JobContext<'_>) -> Result<JobOutcome, FnError> {
+        Ok(JobOutcome::Done)
+    }
+}
+
+/// A registry that provides the job `id`.
+fn providing(id: &QName) -> Arc<PluginRegistry> {
+    let registry = Arc::new(PluginRegistry::new());
+    let caps = CapabilitySet::from_iter_of([Capability::BackgroundJob { max_concurrent: 0 }]);
+    let mut registrar = PluginRegistrar::new(PluginId::new("test"), &caps, &registry);
+    registrar
+        .background_job(Arc::new(Idle(JobDefinition {
+            id: id.clone(),
+            schedule: Schedule::Manual,
+            concurrency: ConcurrencyLimit::Exclusive,
+            timeout: Duration::from_secs(5),
+            retry: RetryPolicy::Never,
+            docs: String::new(),
+        })))
+        .expect("the job registers");
+    registrar.commit_to_registry().expect("commit");
+    registry
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_cancel_does_not_persist_cancellation() {
-    let registry = Arc::new(PluginRegistry::new());
+    let id = QName::new("uni", "ttl_sweep");
     let persistence = Arc::new(RecordingPersistence::default());
     let shutdown = ShutdownHandle::new(Duration::from_secs(5));
 
     let host = SchedulerHost::spawn(
-        Arc::clone(&registry) as Arc<PluginRegistry>,
+        providing(&id),
         Arc::clone(&persistence) as Arc<dyn SchedulerPersistence>,
         &shutdown,
         Duration::from_millis(50),
     );
-
-    let id = QName::new("uni", "ttl_sweep");
 
     // 1) Register via the host SchedulerControl path → persists the row.
     SchedulerControl::add_scheduled_job(
@@ -160,15 +193,15 @@ async fn host_cancel_does_not_persist_cancellation() {
 /// the caller can try again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_that_cannot_be_stored_is_not_made() {
+    let id = QName::new("uni", "nightly");
     let persistence = Arc::new(RecordingPersistence::default());
     let shutdown = ShutdownHandle::new(Duration::from_secs(5));
     let host = SchedulerHost::spawn(
-        Arc::new(PluginRegistry::new()),
+        providing(&id),
         Arc::clone(&persistence) as Arc<dyn SchedulerPersistence>,
         &shutdown,
         Duration::from_millis(50),
     );
-    let id = QName::new("uni", "nightly");
     let hourly = Schedule::Periodic(Duration::from_secs(3600));
     let known = || SchedulerControl::list(&*host).len();
 

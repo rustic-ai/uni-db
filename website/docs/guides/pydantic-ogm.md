@@ -172,10 +172,25 @@ people = session.query(Person).filter(Person.age >= 18).all()
 ### Update
 
 ```python
-# Modify and commit - changes are auto-detected
+# Modify and commit - assigned fields are auto-detected
 alice.age = 31
 alice.bio = "Software engineer"
 session.commit()
+
+# A list or dict changed in place is not noticed: assign it
+alice.tags.append("admin")
+alice.tags = alice.tags
+session.commit()
+```
+
+Up to 7.0.1 a hook that failed after a commit, or an entity added in two places, could
+store a node twice. To find such nodes, group them by a property that should be unique:
+
+```cypher
+MATCH (n:Person)
+WITH n.email AS key, collect(id(n)) AS ids
+WHERE size(ids) > 1
+RETURN key, ids
 ```
 
 ### Delete

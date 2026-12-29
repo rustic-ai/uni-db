@@ -6,8 +6,6 @@
 //! This module provides `IndexRebuildManager` which handles background index
 //! rebuilding with status tracking, retry logic, and persistence for restart recovery.
 
-#[cfg(feature = "lance-backend")]
-use crate::storage::index_manager::IndexManager;
 use crate::storage::index_manager::{IndexKinds, IndexRebuildStatus, IndexRebuildTask};
 use crate::storage::manager::StorageManager;
 use anyhow::{Result, anyhow};
@@ -168,6 +166,18 @@ pub struct IndexRebuildManager {
     state_path: ObjectPath,
 }
 
+/// The list of queued rebuilds: primary's, or `fork`'s own.
+///
+/// They were one file, so each manager put its own list in place of the
+/// others', and primary's took over a fork's rebuilds. Dropping a fork deletes
+/// everything below its catalog folder, this list too.
+fn queue_path(fork: Option<&uni_common::core::fork::ForkId>) -> ObjectPath {
+    match fork {
+        None => ObjectPath::from("index_rebuild_state.json"),
+        Some(id) => ObjectPath::from(format!("catalog/forks/{id}/index_rebuild_state.json")),
+    }
+}
+
 impl IndexRebuildManager {
     /// Create a new IndexRebuildManager.
     pub async fn new(
@@ -176,7 +186,8 @@ impl IndexRebuildManager {
         config: IndexRebuildConfig,
     ) -> Result<Self> {
         let store = storage.store();
-        let state_path = ObjectPath::from("index_rebuild_state.json");
+        let fork = storage.fork_scope().map(|scope| scope.fork_id());
+        let state_path = queue_path(fork.as_ref());
 
         let manager = Self {
             storage,
@@ -194,14 +205,27 @@ impl IndexRebuildManager {
     }
 
     /// Load persisted state from storage.
+    ///
+    /// Leaves out the tasks of labels this view does not declare: they have no
+    /// index to rebuild. Releases up to 7.0.1 kept the tasks of every fork in
+    /// primary's list, those of labels only the fork had among them.
     async fn load_state(&self) -> Result<()> {
         match self.store.get(&self.state_path).await {
             Ok(result) => {
                 let bytes = result.bytes().await?;
-                let state: IndexRebuildState = serde_json::from_slice(&bytes)?;
+                let state: IndexRebuildState =
+                    crate::store_utils::parse_stored(&self.state_path, &bytes)?;
 
+                let schema = self.schema_manager.schema();
                 let mut tasks = self.tasks.write();
                 for task in state.tasks {
+                    if schema.label_id_by_name(&task.label).is_none() {
+                        info!(
+                            label = %task.label,
+                            "left out a queued index rebuild: the label is not declared here"
+                        );
+                        continue;
+                    }
                     // Only restore non-completed tasks
                     if task.status != IndexRebuildStatus::Completed {
                         // Reset in-progress tasks to pending for retry
@@ -713,9 +737,7 @@ impl IndexRebuildManager {
         fail::fail_point!("index_rebuild::execute", |_| Err(anyhow!(
             "injected index rebuild failure"
         )));
-        let idx_mgr = IndexManager::new(self.storage.base_path(), self.schema_manager.clone())
-            .with_backend(self.storage.head_backend_arc())
-            .with_read_cut(std::sync::Arc::clone(self.storage.read_cut()));
+        let idx_mgr = self.storage.rebuild_index_manager();
         let failed = idx_mgr.rebuild_indexes_for_label_kinds(label, kinds).await;
         // Every reader reads the rebuilt indexes before the catalog records
         // them built. Published also when one of them failed: the others are

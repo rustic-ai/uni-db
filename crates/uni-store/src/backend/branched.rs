@@ -904,10 +904,6 @@ impl StorageBackend for BranchedBackend {
             .await
     }
 
-    async fn recover_staging(&self, table_name: &str) -> Result<()> {
-        self.inner.recover_staging(table_name).await
-    }
-
     // ── Cache passthrough ────────────────────────────────────────────
 
     fn invalidate_cache(&self, table_name: &str) {

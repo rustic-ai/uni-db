@@ -1154,11 +1154,9 @@ pub const WRITER_FEATURE_ENDPOINT_ENFORCEMENT: &str = "endpoint_enforcement";
 /// Writer feature: every vertex the bulk writer stores is registered in its
 /// label's UID index, as a flush registers the rows it writes.
 ///
-/// A latest snapshot manifest without it may cover vertices an older binary
-/// bulk-loaded without registering them, which fork promote would take for
-/// absent and insert again. A writable primary open then registers every
-/// stored vertex the index lacks and publishes a manifest that carries the
-/// feature (`StorageManager::register_missing_uids`).
+/// It says so of the last writer only. Every manifest this binary saves has it,
+/// also one saved before the vertices an older binary loaded are registered;
+/// whether they are is [`StoreMark::STORED_UIDS_REGISTERED`].
 pub const WRITER_FEATURE_BULK_UID_INDEX: &str = "bulk_uid_index";
 
 /// Writer feature: a `NOT NULL` declared over existing rows is recorded
@@ -1178,19 +1176,109 @@ pub const WRITER_FEATURE_NOT_NULL_DECLARATIONS_RECORDED: &str = "not_null_declar
 /// Older binaries hashed both, so the UID index may hold such a vertex under a
 /// UID nothing computes any more. The same holds after a property of a label
 /// was renamed or dropped, which changes the content of its rows where they
-/// are: the manifest of that change leaves the feature out. Unlike the other features this one describes
-/// the stored rows, not the last writer: a manifest made from one without it
-/// does not gain it (`SnapshotManager::save_snapshot`). While the latest
-/// manifest lacks it, a UID the index does not hold is looked up by content
-/// (`StorageManager::uid_index_is_complete`).
+/// are: the manifest of that change leaves the feature out. It is a
+/// [`StoreMark`]. While the latest manifest lacks it, a UID the index does not
+/// hold is looked up by content (`StorageManager::uid_index_is_complete`).
 pub const WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS: &str = "content_uids_without_nulls";
 
-/// The writer features this binary records on what it writes.
+/// A writer feature that describes the rows a store holds, not the binary that
+/// wrote last.
+///
+/// An ordinary writer feature is stamped on every manifest. A mark must not be:
+/// a store that an older binary wrote does not hold what it says until a repair
+/// has run over its rows, and an open may save manifests before that. So a
+/// manifest made from one without a mark does not gain it
+/// (`SnapshotManager::save_snapshot`). Only a new store has every mark from the
+/// start, and only the finished repair adds one to another
+/// (`SnapshotManager::publish_marked`). An older binary drops the marks it does
+/// not know from the manifests it saves, so its rows are looked at again.
+///
+/// What records that a repair is done is a mark, never an ordinary feature.
+///
+/// # Examples
+///
+/// ```
+/// use uni_common::core::schema::{StoreMark, current_writer_features};
+///
+/// let mut features = current_writer_features();
+/// assert!(StoreMark::LEFT_LABELS_RETIRED.is_in(&features));
+/// StoreMark::retain_those_in(&mut features, &[]);
+/// assert!(!StoreMark::LEFT_LABELS_RETIRED.is_in(&features));
+/// assert!(features.iter().any(|f| f == "endpoint_enforcement"));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StoreMark(&'static str);
+
+impl StoreMark {
+    /// See [`WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS`]. No repair adds it.
+    pub const CONTENT_UIDS_WITHOUT_NULLS: Self = Self(WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS);
+
+    /// Every stored vertex of a declared label is registered in the label's UID
+    /// index under its stored UID (`StorageManager::register_missing_uids`).
+    pub const STORED_UIDS_REGISTERED: Self = Self("stored_uids_registered");
+
+    /// No label table holds a live row of a vertex that has left the label or
+    /// was deleted, unless the repair could not tell
+    /// (`StorageManager::retire_left_labels`).
+    pub const LEFT_LABELS_RETIRED: Self = Self("left_labels_retired");
+
+    /// The postings of the inverted and sparse indexes hold primary's rows, and
+    /// no fork has written them since (`StorageManager::rebuild_shared_postings`).
+    pub const POSTINGS_REBUILT: Self = Self("postings_rebuilt");
+
+    /// Every mark.
+    pub const ALL: [Self; 4] = [
+        Self::CONTENT_UIDS_WITHOUT_NULLS,
+        Self::STORED_UIDS_REGISTERED,
+        Self::LEFT_LABELS_RETIRED,
+        Self::POSTINGS_REBUILT,
+    ];
+
+    /// The name of the mark among the writer features.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        self.0
+    }
+
+    /// Whether `features`, those of a manifest, hold the mark.
+    #[must_use]
+    pub fn is_in(self, features: &[String]) -> bool {
+        features.iter().any(|f| f == self.0)
+    }
+
+    /// Adds the mark to `features` if it is not among them.
+    pub fn add_to(self, features: &mut Vec<String>) {
+        if !self.is_in(features) {
+            features.push(self.0.to_owned());
+        }
+    }
+
+    /// Takes the mark out of `features`.
+    pub fn remove_from(self, features: &mut Vec<String>) {
+        features.retain(|f| f != self.0);
+    }
+
+    /// Takes every mark out of `features` that `source` does not hold.
+    pub fn retain_those_in(features: &mut Vec<String>, source: &[String]) {
+        for mark in Self::ALL {
+            if !mark.is_in(source) {
+                mark.remove_from(features);
+            }
+        }
+    }
+}
+
+/// The writer features this binary records on what it writes: the ordinary
+/// ones, and every [`StoreMark`], which a manifest keeps only if the one it was
+/// made from had it.
 pub const WRITER_FEATURES: &[&str] = &[
     WRITER_FEATURE_ENDPOINT_ENFORCEMENT,
     WRITER_FEATURE_BULK_UID_INDEX,
     WRITER_FEATURE_NOT_NULL_DECLARATIONS_RECORDED,
     WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS,
+    StoreMark::STORED_UIDS_REGISTERED.name(),
+    StoreMark::LEFT_LABELS_RETIRED.name(),
+    StoreMark::POSTINGS_REBUILT.name(),
 ];
 
 /// The writer features this binary records, as owned strings.
@@ -1209,7 +1297,8 @@ pub fn writer_enforces_endpoints(features: &[String]) -> bool {
 }
 
 /// `true` when `features` (read from a snapshot manifest) says its writer
-/// registered every bulk-loaded vertex in its label's UID index.
+/// registers every vertex it bulk-loads in its label's UID index. Not whether
+/// every stored vertex is: that is [`StoreMark::STORED_UIDS_REGISTERED`].
 #[must_use]
 pub fn writer_registers_bulk_uids(features: &[String]) -> bool {
     features.iter().any(|f| f == WRITER_FEATURE_BULK_UID_INDEX)
@@ -1220,9 +1309,7 @@ pub fn writer_registers_bulk_uids(features: &[String]) -> bool {
 /// engine's columns.
 #[must_use]
 pub fn content_uids_leave_out_nulls(features: &[String]) -> bool {
-    features
-        .iter()
-        .any(|f| f == WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS)
+    StoreMark::CONTENT_UIDS_WITHOUT_NULLS.is_in(features)
 }
 
 impl EndpointConformance {
@@ -2482,8 +2569,7 @@ impl SchemaManager {
                     version: result.meta.version.clone(),
                 });
                 let bytes = result.bytes().await?;
-                let content = String::from_utf8(bytes.to_vec())?;
-                let mut schema: Schema = serde_json::from_str(&content)?;
+                let mut schema: Schema = crate::core::stored::parse_stored(path, &bytes)?;
                 // Self-heal catalogs that grew super-linearly under the
                 // pre-fix `add_index` (issue rustic-ai/uni-db#63). Collapse
                 // duplicate index entries by name, keeping the *last*
@@ -4834,15 +4920,13 @@ pub fn validate_property_name(name: &str) -> Result<()> {
 ///   `__set_struct__` and `__with_passthrough__`.
 ///
 /// A user property of any of these names would be read with the engine's
-/// meaning instead of its own: hidden, shadowed by the system value, or (a
-/// `_type` key, or `_src` with `_dst`) taken as the tell of an edge.
+/// meaning instead of its own: hidden, or shadowed by the system value.
 ///
 /// The other storage column names (`ext_id`, `eid`, `src_vid`, `dst_vid`,
 /// `op`, `type`, `labels`, `props_json`) are deliberately absent: a write of
 /// any of them round-trips through every storage state, so rejecting them
 /// would break working data. So is `_id`: a common key in imported JSON, and
-/// never what identifies an entity map on its own (an entity is recognised by
-/// a structural tell), so it is an ordinary user property.
+/// never what identifies an entity map, so it is an ordinary user property.
 pub const RESERVED_PROPERTY_NAMES: &[&str] = &[
     "overflow_json",
     "_vid",

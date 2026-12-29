@@ -1419,7 +1419,8 @@ fn eval_datetime_fromepoch(args: &[Value]) -> Result<Value> {
         .and_then(|v| v.as_i64())
         .ok_or_else(|| anyhow!("datetime.fromepoch requires seconds argument"))?;
     let nanos = match args.get(1) {
-        None | Some(Value::Null) => 0,
+        None => 0,
+        Some(Value::Null) => return Ok(Value::Null),
         Some(nanos) => nanos
             .as_i64()
             .ok_or_else(|| anyhow!("datetime.fromepoch: nanoseconds must be an integer"))?,
@@ -1447,12 +1448,27 @@ fn eval_truncate(type_name: &str, args: &[Value]) -> Result<Value> {
         ));
     }
 
+    // Of a missing unit or value it is null. Only without the argument is it
+    // the current time that is truncated.
+    if args.iter().take(2).any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+
     let unit = args
         .first()
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("truncate requires unit as first argument"))?;
 
-    let temporal = args.get(1);
+    // The current time as `localtime()` and the others give it: truncated in
+    // UTC, `localtime.truncate('hour')` was hours away from `localtime()`.
+    let current;
+    let temporal = match args.get(1) {
+        Some(value) => value,
+        None => {
+            current = now_value(&type_name.to_uppercase(), now())?;
+            &current
+        }
+    };
     let adjust_map = truncate_adjustment(type_name, args.get(2))?;
 
     match type_name {
@@ -1464,30 +1480,12 @@ fn eval_truncate(type_name: &str, args: &[Value]) -> Result<Value> {
     }
 }
 
-/// The parts of the value to truncate; the current time if none is given.
-fn truncated_parts(
-    temporal: Option<&Value>,
-    read: fn(&Value) -> Result<TemporalParts>,
-) -> Result<TemporalParts> {
-    match temporal {
-        None | Some(Value::Null) => {
-            let now = now();
-            Ok(TemporalParts {
-                date: Some(now.date_naive()),
-                time: Some(now.time()),
-                zone: Some(TimezoneInfo::utc()),
-            })
-        }
-        Some(value) => read(value),
-    }
-}
-
 fn truncate_date(
     unit: &str,
-    temporal: Option<&Value>,
+    temporal: &Value,
     adjust_map: Option<&HashMap<String, Value>>,
 ) -> Result<Value> {
-    let date = date_of(&truncated_parts(temporal, parts_of)?)?;
+    let date = date_of(&parts_of(temporal)?)?;
     let truncated = truncate_date_to_unit(date, unit)?;
     Ok(date_value(match adjust_map {
         Some(map) => adjusted_date(truncated, map)?,
@@ -1535,11 +1533,11 @@ fn adjusted_date(date: NaiveDate, map: &HashMap<String, Value>) -> Result<NaiveD
 
 fn truncate_time(
     unit: &str,
-    temporal: Option<&Value>,
+    temporal: &Value,
     adjust_map: Option<&HashMap<String, Value>>,
     with_timezone: bool,
 ) -> Result<Value> {
-    let parts = truncated_parts(temporal, time_parts_of)?;
+    let parts = time_parts_of(temporal)?;
     let truncated = truncate_time_to_unit(time_of(&parts), unit)?;
     let (time, zone) = match adjust_map {
         Some(map) => (
@@ -1581,11 +1579,11 @@ fn truncate_time_to_unit(time: NaiveTime, unit: &str) -> Result<NaiveTime> {
 
 fn truncate_datetime(
     unit: &str,
-    temporal: Option<&Value>,
+    temporal: &Value,
     adjust_map: Option<&HashMap<String, Value>>,
     type_name: &str,
 ) -> Result<Value> {
-    let parts = truncated_parts(temporal, parts_of)?;
+    let parts = parts_of(temporal)?;
     let mut zone = parts.zone;
     let (mut date, mut time) = truncate_datetime_to_unit(date_of(&parts)?, time_of(&parts), unit)?;
     if let Some(map) = adjust_map {
@@ -1982,8 +1980,7 @@ mod tests {
         .collect();
 
         let offset_of = |v: &Value| -> i32 {
-            let out =
-                truncate_time("hour", Some(v), Some(&tz), true).expect("truncate should succeed");
+            let out = truncate_time("hour", v, Some(&tz), true).expect("truncate should succeed");
             match out {
                 Value::Temporal(TemporalValue::Time { offset_seconds, .. }) => offset_seconds,
                 Value::Temporal(TemporalValue::DateTime { offset_seconds, .. }) => offset_seconds,

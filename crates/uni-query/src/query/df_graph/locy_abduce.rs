@@ -28,7 +28,7 @@ use uni_locy::{CompiledProgram, FactRow, LocyConfig, LocyError, LocyStats};
 use super::locy_delta::RowStore;
 
 use super::locy_ast_builder::value_to_expr;
-use super::locy_eval::eval_condition;
+use super::locy_eval::{Bindings, eval_bound_condition};
 use super::locy_explain::explain_rule;
 use super::locy_sequence::SequencePrograms;
 use super::locy_traits::{LocyExecutionContext, StrataBaseline};
@@ -124,11 +124,19 @@ pub async fn evaluate_abduce_with(
             &extract_addition_candidates(rule),
             query.where_expr.as_ref(),
             ctx,
-            config.max_abduce_candidates,
+            // One more than are tried shows that there are more.
+            config.max_abduce_candidates.saturating_add(1),
         )
         .await?
     };
-    candidates.truncate(config.max_abduce_candidates);
+    if candidates.len() > config.max_abduce_candidates {
+        candidates.truncate(config.max_abduce_candidates);
+        ctx.notice(format!(
+            "ABDUCE {rule_name} tried the first {} possible changes and there are more; raise \
+             max_abduce_candidates to try them",
+            config.max_abduce_candidates
+        ));
+    }
 
     // Phase 3: Validate each candidate via ASSUME
     //
@@ -174,7 +182,15 @@ pub async fn evaluate_abduce_with(
                 .unwrap_or(std::cmp::Ordering::Equal),
         )
     });
-    validated.truncate(config.max_abduce_results);
+    if validated.len() > config.max_abduce_results {
+        ctx.notice(format!(
+            "ABDUCE {rule_name} returns {} of the {} changes it tried; raise max_abduce_results \
+             to see all",
+            config.max_abduce_results,
+            validated.len()
+        ));
+        validated.truncate(config.max_abduce_results);
+    }
 
     Ok(AbductionResult {
         modifications: validated,
@@ -615,6 +631,8 @@ async fn enumerate_endpoints(
             node(&tgt, &hop.target_labels)
         )
     };
+    // The most a `LIMIT` can say.
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let cypher = format!(
         "MATCH {pattern} RETURN id({s}) AS __abd_s, id({t}) AS __abd_t \
          ORDER BY __abd_s, __abd_t LIMIT {limit}",
@@ -752,7 +770,10 @@ async fn validate_modification(
     let matching: Vec<FactRow> = if let Some(where_expr) = where_expr {
         facts
             .into_iter()
-            .map(|row| Ok(eval_condition(where_expr, &row, "ABDUCE WHERE")?.then_some(row)))
+            .map(|row| {
+                let bindings = Bindings::with_params(&row, ctx.params());
+                Ok(eval_bound_condition(where_expr, &bindings, "ABDUCE WHERE")?.then_some(row))
+            })
             .filter_map(Result::transpose)
             .collect::<Result<_, LocyError>>()?
     } else {

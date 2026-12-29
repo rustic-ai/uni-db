@@ -65,3 +65,21 @@ async fn at_least_36_algorithms_registered() {
         "M5c.1 must register all 36 built-in algorithms; got {count}"
     );
 }
+
+/// Two names that differ only in case are one name to a reader, and hid a
+/// second implementation with other results.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_two_algorithms_differ_only_in_case() {
+    let uni = Uni::in_memory().build().await.expect("Uni::in_memory");
+    let mut by_lower: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for (name, _) in uni.plugin_registry().iter_algorithms() {
+        let name = name.to_string();
+        by_lower.entry(name.to_lowercase()).or_default().push(name);
+    }
+    let mut twice: Vec<Vec<String>> = by_lower.into_values().filter(|n| n.len() > 1).collect();
+    for names in &mut twice {
+        names.sort();
+    }
+    // The one pair there is. Both give the same ranks, see `pregel_algos`.
+    assert_eq!(twice, [["uni.algo.pageRank", "uni.algo.pagerank"]]);
+}

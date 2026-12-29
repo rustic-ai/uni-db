@@ -3,7 +3,10 @@
 
 use crate::query::df_expr::{TranslationContext, VariableKind, cypher_expr_to_df};
 use crate::query::df_graph::GraphExecutionContext;
-use crate::query::df_graph::common::{execute_subplan_with_outer_vars, extract_row_params};
+use crate::query::df_graph::common::{
+    check_child_count, columns_read_by_name, execute_subplan_with_outer_vars, extract_row_params,
+    loop_element_type, loop_lists,
+};
 use crate::query::df_graph::comprehension::ListComprehensionExecExpr;
 use crate::query::df_graph::exists_decorrelate::{self, BatchGrouping, BodyShape, SourceCache};
 use crate::query::df_graph::pattern_comprehension::{
@@ -24,7 +27,7 @@ use arrow_array::builder::BooleanBuilder;
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use datafusion::execution::context::SessionState;
-use datafusion::physical_expr::expressions::binary;
+use datafusion::physical_expr::expressions::{Literal, binary};
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_planner::PhysicalPlanner;
 use datafusion::prelude::SessionContext;
@@ -44,15 +47,6 @@ fn is_cypher_value_type(dt: Option<&DataType>) -> bool {
     dt.is_some_and(|t| matches!(t, DataType::LargeBinary | DataType::FixedSizeBinary(24)))
 }
 
-/// Resolve the element type for a list expression.
-///
-/// Extracts the element type from List/LargeList/Null/LargeBinary data types.
-/// Falls back to the provided fallback type for LargeBinary, and returns an
-/// error with the provided context for unsupported types.
-///
-/// # Errors
-///
-/// Returns an error if the data type is not a recognized list type.
 /// The schema a `reduce` body sees: the input, with the accumulator and loop
 /// variable added (shadowing outer columns of the same names).
 fn reduce_inner_schema(
@@ -72,23 +66,6 @@ fn reduce_inner_schema(
         }
     }
     Schema::new(fields)
-}
-
-fn resolve_list_element_type(
-    list_data_type: &DataType,
-    large_binary_fallback: DataType,
-    context: &str,
-) -> Result<DataType> {
-    match list_data_type {
-        DataType::List(field) | DataType::LargeList(field) => Ok(field.data_type().clone()),
-        DataType::Null => Ok(DataType::Null),
-        DataType::LargeBinary => Ok(large_binary_fallback),
-        _ => Err(anyhow!(
-            "{} input must be a list, got {:?}",
-            context,
-            list_data_type
-        )),
-    }
 }
 
 /// Physical expression wrapper that converts LargeList<T> to LargeBinary (CypherValue).
@@ -730,11 +707,11 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
                             log::debug!(
                                 "Pattern exists vectorization failed, falling back to subquery: {e}"
                             );
-                            self.compile_exists(query)
+                            self.compile_exists(query, input_schema)
                         }
                     }
                 } else {
-                    self.compile_exists(query)
+                    self.compile_exists(query, input_schema)
                 }
             }
 
@@ -742,10 +719,10 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             // rather than the aggregate machinery because they are scalar
             // subqueries, evaluated once per outer row.
             Expr::CountSubquery(query) => {
-                self.compile_scalar_subquery(query, SubqueryResult::Count)
+                self.compile_scalar_subquery(query, SubqueryResult::Count, input_schema)
             }
             Expr::CollectSubquery(query) => {
-                self.compile_scalar_subquery(query, SubqueryResult::Collect)
+                self.compile_scalar_subquery(query, SubqueryResult::Collect, input_schema)
             }
 
             // FunctionCall wrapping a custom expression (e.g. size(comprehension))
@@ -1055,8 +1032,6 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         map_expr: &Expr,
         input_schema: &Schema,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        use uni_cypher::ast::{Clause, MatchClause, Query, ReturnClause, ReturnItem, Statement};
-
         let err = |dep: &str| anyhow!("Pattern comprehension fallback requires {}", dep);
 
         // `startNode(r)` resolves its endpoint by scanning the node arguments in
@@ -1074,27 +1049,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         let where_clause = where_clause.as_ref();
         let map_expr = &rewrite_endpoint_calls(map_expr.clone(), input_schema);
 
-        let query = Query::Single(Statement {
-            clauses: vec![
-                Clause::Match(MatchClause {
-                    optional: false,
-                    pattern: pattern.clone(),
-                    where_clause: where_clause.cloned(),
-                    for_update: false,
-                }),
-                Clause::Return(ReturnClause {
-                    distinct: false,
-                    items: vec![ReturnItem::Expr {
-                        expr: map_expr.clone(),
-                        alias: Some("__pc_item".to_string()),
-                        source_text: None,
-                    }],
-                    order_by: None,
-                    skip: None,
-                    limit: None,
-                }),
-            ],
-        });
+        let query = comprehension_query(pattern.clone(), where_clause, map_expr);
 
         // Uncorrelated iff nothing the body reads comes from outside the
         // pattern: neither its expressions, those inside the pattern
@@ -1135,6 +1090,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             uni_schema: self.uni_schema.clone().ok_or_else(|| err("UniSchema"))?,
             params: self.params.clone(),
             outer_entity_vars: self.outer_entity_vars.clone(),
+            outer_refs: columns_read_by_name(input_schema, |_| true),
         }))
     }
 
@@ -1176,8 +1132,12 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
     }
 
     /// Compile an `EXISTS { … }` subquery expression.
-    fn compile_exists(&self, query: &Query) -> Result<Arc<dyn PhysicalExpr>> {
-        self.compile_scalar_subquery(query, SubqueryResult::Exists)
+    fn compile_exists(
+        &self,
+        query: &Query,
+        input_schema: &Schema,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        self.compile_scalar_subquery(query, SubqueryResult::Exists, input_schema)
     }
 
     /// Compile `EXISTS { … }` / `COUNT { … }` / `COLLECT { … }`.
@@ -1193,6 +1153,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         &self,
         query: &Query,
         mode: SubqueryResult,
+        input_schema: &Schema,
     ) -> Result<Arc<dyn PhysicalExpr>> {
         let form = match mode {
             SubqueryResult::Exists => "EXISTS",
@@ -1228,6 +1189,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             uni_schema,
             self.params.clone(),
             self.outer_entity_vars.clone(),
+            columns_read_by_name(input_schema, |_| true),
         )))
     }
 
@@ -1369,12 +1331,21 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             })
             .collect();
 
+        // A row's vertex is looked up by the id, its index by the labels.
+        let outer_refs = columns_read_by_name(input_schema, |column| {
+            sources
+                .iter()
+                .filter_map(|source| column.strip_prefix(source.variable.as_deref()?))
+                .any(|field| matches!(field, "._vid" | "._labels"))
+        });
+
         Ok(Arc::new(SimilarToExecExpr::new(
             source_children,
             query_children,
             options_child,
             graph_ctx,
             sources,
+            outer_refs,
         )))
     }
 
@@ -1621,6 +1592,20 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             {
                 Self::has_labels_call(var, std::iter::once(label.clone()))
             }
+            // Of anything but a variable there is no column of labels. Resolved
+            // below, `n.i` would be the variable `n.i` and look like one.
+            Expr::FunctionCall { name, args, .. }
+                if name.eq_ignore_ascii_case("hasLabel")
+                    && let [value, label] = args.as_slice()
+                    && !matches!(value, Expr::Variable(_)) =>
+            {
+                Expr::FunctionCall {
+                    name: "_cypher_has_labels".to_string(),
+                    args: vec![*go(value), *go(label)],
+                    distinct: false,
+                    window_spec: None,
+                }
+            }
             Expr::FunctionCall {
                 name,
                 args,
@@ -1776,6 +1761,31 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         crate::query::df_expr::resolve_placeholders(expr, self.state.scalar_functions())
     }
 
+    /// Compiles the list that `of` goes through; the type is that of its
+    /// elements, as [`loop_lists`] hands them over.
+    ///
+    /// # Errors
+    ///
+    /// If `list` does not compile, or is a constant that is no list. What a
+    /// column holds is known only when it runs.
+    fn compile_loop_list(
+        &self,
+        list: &Expr,
+        of: &str,
+        input_schema: &Schema,
+    ) -> Result<(Arc<dyn PhysicalExpr>, DataType)> {
+        let list = raw_bytes_marker::encoded_if_raw(list, input_schema);
+        let list = self.compile(&list, input_schema)?;
+        let list_type = list.data_type(input_schema)?;
+        if let Some(constant) = list.downcast_ref::<Literal>()
+            && !list_type.is_nested()
+            && list_type != DataType::LargeBinary
+        {
+            loop_lists(&constant.value().to_array()?, of)?;
+        }
+        Ok((list, loop_element_type(&list_type)))
+    }
+
     fn compile_list_comprehension(
         &self,
         variable: &str,
@@ -1784,15 +1794,8 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         map_expr: &Expr,
         input_schema: &Schema,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        let input_list_phy = self.compile(list, input_schema)?;
-
-        // Resolve input list type
-        let list_data_type = input_list_phy.data_type(input_schema)?;
-        let inner_data_type = resolve_list_element_type(
-            &list_data_type,
-            DataType::LargeBinary,
-            "List comprehension",
-        )?;
+        let (input_list_phy, inner_data_type) =
+            self.compile_loop_list(list, "a list comprehension", input_schema)?;
 
         // Create inner schema with loop variable (shadow outer variable if same name)
         let mut fields = input_schema.fields().to_vec();
@@ -1912,10 +1915,9 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         reduce_expr: &Expr,
         input_schema: &Schema,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        let list_phy = self.compile(list, input_schema)?;
+        let (list_phy, element_type) = self.compile_loop_list(list, "reduce()", input_schema)?;
         let initial_phy = self.compile(initial, input_schema)?;
         let init_type = initial_phy.data_type(input_schema)?;
-        let list_data_type = list_phy.data_type(input_schema)?;
 
         // Typed only when both the elements' type is known and the body keeps
         // the accumulator's type. Otherwise the accumulator, the elements of an
@@ -1923,8 +1925,6 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         // a type per row. Decoding an untyped list *as the accumulator's type*
         // truncated floats to integers — `reduce(s = 0, v IN [1.5, 2.5] | s + v)`
         // returned 3 — and an untyped `null` start could not hold anything.
-        let element_type =
-            resolve_list_element_type(&list_data_type, DataType::LargeBinary, "Reduce")?;
         let typed = element_type != DataType::LargeBinary && init_type != DataType::Null;
         if typed
             && let Ok(reduce) = self.compile_reduce_body(
@@ -2009,12 +2009,8 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         predicate: &Expr,
         input_schema: &Schema,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        let input_list_phy = self.compile(list, input_schema)?;
-
-        // Resolve element type from list type
-        let list_data_type = input_list_phy.data_type(input_schema)?;
-        let inner_data_type =
-            resolve_list_element_type(&list_data_type, DataType::LargeBinary, "Quantifier")?;
+        let (input_list_phy, inner_data_type) =
+            self.compile_loop_list(list, "a quantifier", input_schema)?;
 
         // Create inner schema with loop variable
         // If a field with the same name exists in the outer schema, replace it (shadow it)
@@ -2096,6 +2092,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
                 right: Box::new(r),
             });
         let where_clause = where_owned.as_ref();
+        let pattern_naming_path = || pattern_naming_path(pattern, path_variable.as_deref());
 
         let (anchor_col, steps) = match analyze_pattern(pattern, input_schema, uni_schema) {
             Ok(_)
@@ -2110,14 +2107,8 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
                 // vectorized operator would ignore. The correlated subquery
                 // honours the whole pattern.
                 log::debug!("Pattern comprehension not vectorizable ({reason}); using a subquery");
-                let mut pattern = pattern.clone();
-                if let Some(first) = pattern.paths.first_mut()
-                    && path_variable.is_some()
-                {
-                    first.variable = path_variable.clone();
-                }
                 return self.compile_pattern_comprehension_as_subquery(
-                    &pattern,
+                    &pattern_naming_path(),
                     where_clause,
                     map_expr,
                     input_schema,
@@ -2129,7 +2120,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
                     "Pattern comprehension vectorization failed, falling back to subquery: {e}"
                 );
                 return self.compile_pattern_comprehension_as_subquery(
-                    pattern,
+                    &pattern_naming_path(),
                     where_clause,
                     map_expr,
                     input_schema,
@@ -3311,6 +3302,9 @@ struct ExistsExecExpr {
     body_shape: Option<BodyShape>,
     /// Per-source answers, kept across the batches this expression evaluates.
     source_cache: parking_lot::Mutex<SourceCache>,
+    /// Every column of the outer row, for `children()`: the body may read any
+    /// (see `common::columns_read_by_name`).
+    outer_refs: Vec<Arc<dyn PhysicalExpr>>,
 }
 
 impl std::fmt::Debug for ExistsExecExpr {
@@ -3333,6 +3327,7 @@ impl ExistsExecExpr {
         uni_schema: Arc<UniSchema>,
         params: uni_common::Params,
         outer_entity_vars: HashSet<String>,
+        outer_refs: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Self {
         Self {
             body_shape: BodyShape::analyze(&query),
@@ -3345,6 +3340,7 @@ impl ExistsExecExpr {
             params,
             outer_entity_vars,
             source_cache: parking_lot::Mutex::default(),
+            outer_refs,
         }
     }
 }
@@ -3685,19 +3681,25 @@ impl PhysicalExpr for ExistsExecExpr {
     }
 
     fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
-        vec![]
+        self.outer_refs.iter().collect()
     }
 
     fn with_new_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> datafusion::error::Result<Arc<dyn PhysicalExpr>> {
-        if !children.is_empty() {
-            return Err(datafusion::error::DataFusionError::Plan(
-                "ExistsExecExpr has no children".to_string(),
-            ));
-        }
-        Ok(self)
+        check_child_count("ExistsExecExpr", self.outer_refs.len(), children.len())?;
+        Ok(Arc::new(Self::new(
+            self.query.clone(),
+            self.mode,
+            self.graph_ctx.clone(),
+            self.session_ctx.clone(),
+            self.storage.clone(),
+            self.uni_schema.clone(),
+            self.params.clone(),
+            self.outer_entity_vars.clone(),
+            children,
+        )))
     }
 
     fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -3744,6 +3746,9 @@ struct PatternComprehensionSubqueryExpr {
     uni_schema: Arc<UniSchema>,
     params: uni_common::Params,
     outer_entity_vars: HashSet<String>,
+    /// Every column of the outer row, for `children()`: the body may read any
+    /// (see `common::columns_read_by_name`).
+    outer_refs: Vec<Arc<dyn PhysicalExpr>>,
 }
 
 impl std::fmt::Debug for PatternComprehensionSubqueryExpr {
@@ -3771,6 +3776,53 @@ impl Hash for PatternComprehensionSubqueryExpr {
     fn hash<H: Hasher>(&self, state: &mut H) {
         format!("{:?}", self.query).hash(state);
     }
+}
+
+/// `pattern` with its path bound to `path_variable`: a subquery binds the path
+/// of a comprehension as a variable of its pattern.
+pub(crate) fn pattern_naming_path(
+    pattern: &uni_cypher::ast::Pattern,
+    path_variable: Option<&str>,
+) -> uni_cypher::ast::Pattern {
+    let mut pattern = pattern.clone();
+    if let Some(first) = pattern.paths.first_mut()
+        && let Some(name) = path_variable
+    {
+        first.variable = Some(name.to_string());
+    }
+    pattern
+}
+
+/// The subquery with the elements of a pattern comprehension as its one column:
+/// `MATCH pattern WHERE where_clause RETURN map_expr`.
+pub(crate) fn comprehension_query(
+    pattern: uni_cypher::ast::Pattern,
+    where_clause: Option<&Expr>,
+    map_expr: &Expr,
+) -> Query {
+    use uni_cypher::ast::{MatchClause, ReturnClause, ReturnItem, Statement};
+
+    Query::Single(Statement {
+        clauses: vec![
+            Clause::Match(MatchClause {
+                optional: false,
+                pattern,
+                where_clause: where_clause.cloned(),
+                for_update: false,
+            }),
+            Clause::Return(ReturnClause {
+                distinct: false,
+                items: vec![ReturnItem::Expr {
+                    expr: map_expr.clone(),
+                    alias: Some("__pc_item".to_string()),
+                    source_text: None,
+                }],
+                order_by: None,
+                skip: None,
+                limit: None,
+            }),
+        ],
+    })
 }
 
 /// The variables a pattern names and the expressions its elements hold.
@@ -4026,19 +4078,29 @@ impl PhysicalExpr for PatternComprehensionSubqueryExpr {
     }
 
     fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
-        vec![]
+        self.outer_refs.iter().collect()
     }
 
     fn with_new_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> datafusion::error::Result<Arc<dyn PhysicalExpr>> {
-        if !children.is_empty() {
-            return Err(datafusion::error::DataFusionError::Plan(
-                "PatternComprehensionSubqueryExpr has no children".to_string(),
-            ));
-        }
-        Ok(self)
+        check_child_count(
+            "PatternComprehensionSubqueryExpr",
+            self.outer_refs.len(),
+            children.len(),
+        )?;
+        Ok(Arc::new(Self {
+            query: self.query.clone(),
+            uncorrelated: self.uncorrelated,
+            graph_ctx: self.graph_ctx.clone(),
+            session_ctx: self.session_ctx.clone(),
+            storage: self.storage.clone(),
+            uni_schema: self.uni_schema.clone(),
+            params: self.params.clone(),
+            outer_entity_vars: self.outer_entity_vars.clone(),
+            outer_refs: children,
+        }))
     }
 
     fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

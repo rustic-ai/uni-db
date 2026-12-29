@@ -621,11 +621,11 @@ fn apply_labels(
 
 /// A vertex's newest row version and, unless that row is a tombstone, its
 /// labels.
-type NewestLabels = (u64, Option<Vec<String>>);
+pub(super) type NewestLabels = (u64, Option<Vec<String>>);
 
 /// Each vid's newest row in `batches` of the main vertex table (`_vid`,
 /// `labels`, `_version`, `_deleted`). A tombstone wins a version tie.
-fn newest_vertex_labels(
+pub(super) fn newest_vertex_labels(
     batches: &[arrow_array::RecordBatch],
 ) -> Result<HashMap<Vid, NewestLabels>> {
     let mut newest: HashMap<Vid, NewestLabels> = HashMap::new();
@@ -979,7 +979,7 @@ fn clamp_refine_to(refine_factor: u32, fetch_k: usize, cap: usize) -> u32 {
 }
 
 /// Vids per `_vid IN (...)` probe of a label table during a label backfill.
-const LABEL_BACKFILL_VID_CHUNK: usize = 10_000;
+pub(super) const LABEL_BACKFILL_VID_CHUNK: usize = 10_000;
 
 /// Directory of the markers [`StorageManager::mark_label_backfill_pending`]
 /// writes.
@@ -1065,16 +1065,8 @@ impl StorageManager {
         schema_manager: Arc<SchemaManager>,
         config: UniConfig,
     ) -> Result<Self> {
-        Self::new_with_backend_retrying(
-            base_uri,
-            store,
-            backend,
-            schema_manager,
-            config,
-            false,
-            true,
-        )
-        .await
+        Self::new_with_backend_retrying(base_uri, store, backend, schema_manager, config, false)
+            .await
     }
 
     /// [`Self::new_with_backend`]; `client_retries` says `store` is an
@@ -1087,7 +1079,6 @@ impl StorageManager {
         schema_manager: Arc<SchemaManager>,
         config: UniConfig,
         client_retries: bool,
-        recover: bool,
     ) -> Result<Self> {
         let resilient_store: Arc<dyn ObjectStore> = Arc::new(if client_retries {
             ResilientObjectStore::without_retries(store, config.object_store.clone())
@@ -1096,12 +1087,6 @@ impl StorageManager {
         });
 
         let snapshot_manager = Arc::new(SnapshotManager::new(resilient_store.clone()));
-
-        // Perform crash recovery for all known table patterns
-        // Writes: a read-only handle leaves it to the writer.
-        if recover {
-            Self::recover_all_staging_tables(backend.as_ref(), &schema_manager).await?;
-        }
 
         // Every table and index URI is `base_uri` joined with a relative
         // name, so a trailing `/` would put `//` in all of them.
@@ -1163,6 +1148,9 @@ impl StorageManager {
         sm.snapshot_manager
             .set_write_fence(Arc::clone(&sm.write_fence));
         sm.snapshot_manager.set_read_cut(Arc::clone(&sm.read_cut));
+        if let Some(root) = sm.local_fs_root() {
+            sm.snapshot_manager.set_local_root(root);
+        }
 
         // How far earlier processes' semantic compaction merged history, so a
         // session pinned below it is refused rather than served merged rows.
@@ -1246,19 +1234,6 @@ impl StorageManager {
         schema_manager: Arc<SchemaManager>,
         config: UniConfig,
     ) -> Result<Self> {
-        Self::new_with_location_opts(location, layout, schema_manager, config, false).await
-    }
-
-    /// [`Self::new_with_location`]; a `read_only` manager writes nothing at
-    /// construction (crash recovery of staging tables is the writer's).
-    #[cfg(feature = "lance-backend")]
-    pub async fn new_with_location_opts(
-        location: &crate::location::StoreLocation,
-        layout: crate::location::StoreLayout,
-        schema_manager: Arc<SchemaManager>,
-        config: UniConfig,
-        read_only: bool,
-    ) -> Result<Self> {
         let base_uri = location.table_uri(layout);
         let store = location.table_store(layout)?;
         // A remote store's client retries with the configured settings
@@ -1271,7 +1246,6 @@ impl StorageManager {
             config,
             location.lance_storage_options(),
             location.is_remote(),
-            !read_only,
         )
         .await?;
         sm.fs_root = location.table_fs_root(layout);
@@ -1281,6 +1255,27 @@ impl StorageManager {
             local: None,
         });
         Ok(sm)
+    }
+
+    /// [`Self::new_with_location`], which writes nothing at construction,
+    /// whatever `read_only` says.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new_with_location`].
+    #[cfg(feature = "lance-backend")]
+    #[deprecated(
+        since = "7.0.2",
+        note = "opening a store writes no table; use `new_with_location`"
+    )]
+    pub async fn new_with_location_opts(
+        location: &crate::location::StoreLocation,
+        layout: crate::location::StoreLayout,
+        schema_manager: Arc<SchemaManager>,
+        config: UniConfig,
+        _read_only: bool,
+    ) -> Result<Self> {
+        Self::new_with_location(location, layout, schema_manager, config).await
     }
 
     /// Which state of the store is served; see
@@ -1444,7 +1439,6 @@ impl StorageManager {
             config,
             lancedb_storage_options,
             false,
-            true,
         )
         .await
     }
@@ -1457,7 +1451,6 @@ impl StorageManager {
         config: UniConfig,
         lancedb_storage_options: Option<HashMap<String, String>>,
         client_retries: bool,
-        recover: bool,
     ) -> Result<Self> {
         let cache_sizes = crate::backend::lance_directory::LanceCacheSizes {
             index_bytes: config.lance_index_cache_bytes,
@@ -1482,51 +1475,8 @@ impl StorageManager {
             schema_manager,
             config,
             client_retries,
-            recover,
         )
         .await
-    }
-
-    /// Recover all staging tables for known table patterns.
-    ///
-    /// This runs on startup to handle crash recovery. It checks for staging tables
-    /// for all vertex labels, adjacency tables, delta tables, and main tables.
-    async fn recover_all_staging_tables(
-        backend: &dyn StorageBackend,
-        schema_manager: &SchemaManager,
-    ) -> Result<()> {
-        let schema = schema_manager.schema();
-
-        // Recover main vertex and edge tables
-        backend
-            .recover_staging(table_names::main_vertex_table_name())
-            .await?;
-        backend
-            .recover_staging(table_names::main_edge_table_name())
-            .await?;
-
-        // Recover per-label vertex tables
-        for label in schema.labels.keys() {
-            let name = table_names::vertex_table_name(label);
-            backend.recover_staging(&name).await?;
-        }
-
-        // Recover adjacency and delta tables for each edge type and direction
-        for edge_type in schema.edge_types.keys() {
-            for direction in &["fwd", "bwd"] {
-                // Recover delta tables
-                let delta_name = table_names::delta_table_name(edge_type, direction);
-                backend.recover_staging(&delta_name).await?;
-
-                // Recover adjacency tables for each label
-                for _label in schema.labels.keys() {
-                    let adj_name = table_names::adjacency_table_name(edge_type, direction);
-                    backend.recover_staging(&adj_name).await?;
-                }
-            }
-        }
-
-        Ok(())
     }
 
     /// Filesystem root backing this manager's table store, when it is a local
@@ -2285,6 +2235,9 @@ impl StorageManager {
             scope.fork_id(),
         ));
         snapshot_manager.set_write_fence(Arc::clone(&self.write_fence));
+        if let Some(root) = self.local_fs_root() {
+            snapshot_manager.set_local_root(root);
+        }
         let datasets = scope.fork_info();
         let fork = Self {
             requires_adjacency_revalidation: self.requires_adjacency_revalidation,
@@ -2546,9 +2499,19 @@ impl StorageManager {
     ///
     /// Propagates scan, decode and write failures.
     pub async fn backfill_declared_label(&self, label: &str) -> Result<usize> {
+        let Some(copied) = self.copy_declared_label(label).await? else {
+            return Ok(0);
+        };
+        self.publish_cut().await?;
+        Ok(copied)
+    }
+
+    /// [`Self::backfill_declared_label`] without the publish: what it wrote is
+    /// loose. `None` if there was nothing to write.
+    pub(super) async fn copy_declared_label(&self, label: &str) -> Result<Option<usize>> {
         let schema = self.schema_manager.schema();
         if schema.resolve_label(label).is_none() {
-            return Ok(0);
+            return Ok(None);
         }
         let backend = self.head_backend();
 
@@ -2563,7 +2526,7 @@ impl StorageManager {
         )
         .await?;
         if latest.is_empty() {
-            return Ok(0);
+            return Ok(None);
         }
 
         // The label table's latest (version, deleted) per candidate vertex.
@@ -2675,7 +2638,7 @@ impl StorageManager {
             }
         }
         if vertices.is_empty() {
-            return Ok(0);
+            return Ok(None);
         }
 
         let ds = self.vertex_dataset(label)?;
@@ -2722,10 +2685,9 @@ impl StorageManager {
             label,
             copied,
             retired = vertices.len() - copied,
-            "backfilled a newly declared label from the main vertex table"
+            "backfilled a declared label from the main vertex table"
         );
-        self.publish_cut().await?;
-        Ok(copied)
+        Ok(Some(copied))
     }
 
     /// The properties `label`, not declared yet, gets with its declaration
@@ -2786,6 +2748,21 @@ impl StorageManager {
             )
             .await?;
         Ok(())
+    }
+
+    /// Whether the marker of [`Self::mark_label_backfill_pending`] is there.
+    ///
+    /// # Errors
+    ///
+    /// Whether it is there could not be read.
+    #[cfg(feature = "lance-backend")]
+    pub(super) async fn is_label_backfill_pending(&self, label: &str) -> Result<bool> {
+        use object_store::ObjectStoreExt;
+        match self.store.head(&label_backfill_marker_path(label)).await {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Retire the marker [`Self::mark_label_backfill_pending`] wrote, and one
@@ -4053,7 +4030,7 @@ impl StorageManager {
         let Some(root) = self.local_fs_root() else {
             return Ok(());
         };
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = tokio::time::Instant::now() + uni_common::deadline::bounded_wait(timeout);
         loop {
             if CompactionDirLock::try_acquire(&root)?.is_some() {
                 return Ok(());
@@ -4097,7 +4074,8 @@ impl StorageManager {
             // right after database open. Delaying by the check_interval gives
             // initial queries time to complete before compaction modifies tables
             // (optimize(All) can GC index files that concurrent queries depend on).
-            let start = tokio::time::Instant::now() + self.config.compaction.check_interval;
+            let start = tokio::time::Instant::now()
+                + uni_common::deadline::bounded_wait(self.config.compaction.check_interval);
             let mut interval =
                 tokio::time::interval_at(start, self.config.compaction.check_interval);
             // A pass can outlast many ticks; replaying them as a burst would
@@ -4597,6 +4575,14 @@ impl StorageManager {
     #[must_use]
     pub fn wal_truncation_held(&self) -> bool {
         self.wal_holds.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+
+    /// The labels of the vertices in the table of all vertices.
+    #[cfg(feature = "lance-backend")]
+    pub(super) fn vid_labels_index(
+        &self,
+    ) -> &parking_lot::RwLock<crate::storage::vid_labels::VidLabelsIndex> {
+        &self.vid_labels_index
     }
 
     /// The store's read cut.
@@ -5207,6 +5193,24 @@ impl StorageManager {
             .with_read_cut(Arc::clone(&self.read_cut))
             .with_fork_registry(self.fork_registry().cloned())
             .with_forked(self.fork_scope().is_some())
+    }
+
+    /// The [`Self::index_manager`] for a rebuild of a label's indexes, which on
+    /// a fork may rewrite the label's table: a bulk load there leaves the
+    /// derived columns of its rows to the rebuild after it.
+    ///
+    /// Every index manager comes from one of these two. One put together by
+    /// hand did not know that it served a fork, and wrote primary's postings.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn rebuild_index_manager(&self) -> IndexManager {
+        let manager = self.index_manager().with_table_rewrites();
+        if self.fork_scope().is_some() {
+            // A column a fork fills is no reason to widen the other forks.
+            manager.with_fork_registry(None)
+        } else {
+            manager
+        }
     }
 
     // ========================================================================
@@ -6312,13 +6316,15 @@ impl StorageManager {
     /// The bulk writer used not to register its rows, and fork promote finds a
     /// primary vertex by its content UID through this index, so a vertex
     /// loaded before that fix was promoted again as a duplicate. The latest
-    /// snapshot manifest says whether the pass is needed: one whose writer
-    /// lacks [`uni_common::core::schema::WRITER_FEATURE_BULK_UID_INDEX`] may
-    /// cover rows such a binary loaded. Each label table's newest live row per
-    /// vertex is read at the head ([`Self::head_backend`]), its stored `_uid`
-    /// compared with what the index holds, and every missing pair appended at
+    /// snapshot manifest says whether the pass is needed: one without
+    /// [`uni_common::core::schema::StoreMark::STORED_UIDS_REGISTERED`] may
+    /// cover rows such a binary loaded. (7.0.1 and before went by the writer
+    /// feature `bulk_uid_index`, which any manifest saved before the pass
+    /// added, so the pass may never have run on their stores.) Each label
+    /// table's newest live row per vertex is read at the head
+    /// ([`Self::head_backend`]), its stored `_uid` compared with what the index holds, and every missing pair appended at
     /// the row's own version. The appends go through the index's read cut and
-    /// are published with a manifest that carries the feature, so the next
+    /// are published with a manifest that carries the mark, so the next
     /// open skips the pass; a store whose latest manifest an older binary
     /// writes again is checked again. Idempotent: a pair the index holds is
     /// never written twice.
@@ -6336,10 +6342,8 @@ impl StorageManager {
         if self.fork_scope.is_some() || self.pinned_snapshot.is_some() {
             return Ok(0);
         }
-        let Some(latest) = self.snapshot_manager.load_latest_snapshot().await? else {
-            return Ok(0);
-        };
-        if uni_common::core::schema::writer_registers_bulk_uids(&latest.writer_features) {
+        let mark = uni_common::core::schema::StoreMark::STORED_UIDS_REGISTERED;
+        if !self.lacks_mark(mark).await? {
             return Ok(0);
         }
         let labels: Vec<String> = self
@@ -6353,18 +6357,8 @@ impl StorageManager {
         for label in labels {
             written += self.register_missing_uids_of(&label).await?;
         }
-        self.publish_cut().await?;
         // Nothing to append still needs a manifest that records the pass.
-        let still_unmarked = self
-            .snapshot_manager
-            .load_latest_snapshot()
-            .await?
-            .is_some_and(|m| {
-                !uni_common::core::schema::writer_registers_bulk_uids(&m.writer_features)
-            });
-        if still_unmarked {
-            self.snapshot_manager.publish_successor().await?;
-        }
+        self.publish_repaired(mark).await?;
         if written > 0 {
             tracing::info!(
                 mappings = written,
@@ -6907,7 +6901,8 @@ impl StorageManager {
     /// index asks for it (#120).
     ///
     /// Returns the query unchanged when the modifier is off, when the index is
-    /// absent, or when the corpus size cannot be read cheaply — an unknown `N`
+    /// absent, on a fork (which has no postings of its own to count in), or
+    /// when the corpus size cannot be read cheaply — an unknown `N`
     /// makes `idf` meaningless, and silently scoring by a guessed one would be
     /// worse than not scaling at all.
     ///
@@ -6939,7 +6934,8 @@ impl StorageManager {
             .schema()
             .declared_sparse_index(label, property)
             .is_some_and(|cfg| cfg.idf_modifier);
-        if !enabled || query.is_empty() {
+        // The document frequencies are those of primary's rows.
+        if !enabled || query.is_empty() || self.fork_scope.is_some() {
             return Ok(query.to_vec());
         }
 
@@ -6993,7 +6989,7 @@ impl StorageManager {
     /// index holds postings only and cannot evaluate a predicate, so the filter
     /// is resolved against the label's table to a set of vids first and the
     /// index ranks only those, rather than cutting an unfiltered top `k` down
-    /// afterwards (#344). On a fork with a branch for the table every passing
+    /// afterwards (#344). On a fork every passing
     /// vid is returned and `k` is not applied. Resolving the filter reads the
     /// table twice (the filtered scan and the latest-version lookup), at a cost
     /// that grows with the rows passing it. Unflushed rows are the caller's to
@@ -7018,11 +7014,9 @@ impl StorageManager {
                 reject_schemaless_filter(label, property, filter)?;
             }
             let name = table_names::vertex_table_name(label);
-            let branched = self
-                .fork_scope
-                .as_ref()
-                .is_some_and(|s| s.branch_for(&name).is_some());
-            if branched {
+            // Any fork, whether it has a branch of the table or not: the
+            // postings are primary's.
+            if self.fork_scope.is_some() {
                 // Approach A (v1): the sparse index is a separate hand-rolled
                 // Lance dataset, not a vertices-table index, so it cannot ride
                 // Lance's `base_paths` branch fusion the way the dense/FTS

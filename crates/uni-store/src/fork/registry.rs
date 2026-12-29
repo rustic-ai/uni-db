@@ -235,6 +235,13 @@ impl ForkRegistryHandle {
         *self.inner.max_forks.lock().await = cap;
     }
 
+    /// Whether the store has a registry file, that is, whether it ever had a
+    /// fork: the file comes with the first one and stays after the last.
+    pub async fn is_stored(&self) -> bool {
+        // `None`: a store without a compare-and-swap, once this handle wrote.
+        !matches!(*self.inner.stored.lock().await, Some(None))
+    }
+
     /// Snapshot of the current registry (cheap clone of the file struct).
     pub async fn snapshot(&self) -> ForkRegistryFile {
         self.inner.cache.lock().await.clone()

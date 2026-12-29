@@ -169,45 +169,10 @@ impl PhysicalExpr for QuantifierExecExpr {
         // above; the predicate reads the input by its compiled layout.
         let batch = &super::common::realign_by_name(batch, &self.input_schema)?;
 
-        // --- Step 2: CypherValue decode (LargeBinary → LargeList<LargeBinary>) ---
-        // Keep elements as CypherValue (LargeBinary) to match the compile-time schema.
-        // The compiled predicate handles LargeBinary via CypherValue comparison/arithmetic UDFs.
-        let list_array = if let DataType::LargeBinary = list_array.data_type() {
-            crate::query::df_graph::common::cv_array_to_large_list(list_array.as_ref())?
-        } else {
-            list_array
-        };
-
-        // --- Step 3: Normalize List → LargeList ---
-        let list_array = if let DataType::List(field) = list_array.data_type() {
-            let target_type = DataType::LargeList(field.clone());
-            cast(&list_array, &target_type)
-                .map_err(|e| crate::typed_error::df_error_with(format!("Cast failed: {e}"), e))?
-        } else {
-            list_array
-        };
-
-        // Handle Null type: all rows produce null result
-        if let DataType::Null = list_array.data_type() {
-            let mut builder = BooleanBuilder::with_capacity(num_rows);
-            for _ in 0..num_rows {
-                builder.append_null();
-            }
-            return Ok(ColumnarValue::Array(Arc::new(builder.finish())));
-        }
-
-        let large_list = list_array
-            .as_any()
-            .downcast_ref::<datafusion::arrow::array::LargeListArray>()
-            .ok_or_else(|| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "Expected LargeListArray, got {:?}",
-                    list_array.data_type()
-                ))
-            })?;
-        // Offsets of a sliced list index into its parent's buffer; the inner
-        // batch pairs values with offset-derived indices, so compact first.
-        let large_list = &crate::query::df_graph::common::compact_large_list(large_list);
+        // --- Steps 2 and 3: The lists ---
+        // Elements of an untyped list stay CypherValue cells, as the predicate
+        // was compiled for; it compares and computes them through the UDFs.
+        let large_list = &super::common::loop_lists(&list_array, "a quantifier")?;
 
         let values = large_list.values();
         let offsets = large_list.offsets();

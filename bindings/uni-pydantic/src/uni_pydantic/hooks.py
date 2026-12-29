@@ -206,29 +206,36 @@ def get_hooks(
     model: type[UniNode] | type[UniEdge],
     hook_type: str,
 ) -> list[Callable[..., Any]]:
-    """Get all methods marked with a specific hook type."""
-    hooks = []
-    for name in dir(model):
-        if name.startswith("_"):
-            continue
-        # Use vars() to get the raw descriptor from each class in MRO
-        raw = None
-        for klass in model.__mro__:
-            if name in vars(klass):
-                raw = vars(klass)[name]
-                break
-        if raw is None:
-            continue
+    """Get all methods marked with a specific hook type, in order of name.
 
-        # The marker sits on the function when the hook decorator is applied
-        # first (``@classmethod`` outermost) and on the classmethod /
-        # staticmethod object when it is applied last; accept either order.
-        unwrapped = raw
-        if isinstance(raw, (classmethod, staticmethod)):
-            unwrapped = raw.__func__
-        if getattr(unwrapped, hook_type, False) or getattr(raw, hook_type, False):
-            hooks.append(raw)
-    return hooks
+    Only the decorator's mark counts, never the name. A subclass that overrides
+    a hook without the decorator has none.
+    """
+    members: dict[str, Any] = {}
+    for klass in reversed(model.__mro__):
+        members.update(vars(klass))
+    return [raw for _, raw in sorted(members.items()) if _is_marked(raw, hook_type)]
+
+
+def _is_marked(raw: Any, hook_type: str) -> bool:
+    """Whether a hook decorator marked the class member ``raw``.
+
+    The mark sits on the function when the hook decorator is applied first
+    (``@classmethod`` outermost) and on the classmethod / staticmethod object
+    when it is applied last. It is looked up without ``getattr``, which would
+    run the ``__getattr__`` of any object a class holds.
+    """
+    candidates = [raw]
+    if isinstance(raw, (classmethod, staticmethod)):
+        candidates.append(raw.__func__)
+    for candidate in candidates:
+        try:
+            marks = object.__getattribute__(candidate, "__dict__")
+        except AttributeError:
+            continue
+        if marks.get(hook_type):
+            return True
+    return False
 
 
 def run_hooks(

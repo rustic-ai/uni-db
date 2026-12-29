@@ -633,19 +633,90 @@ impl Visitor for Mentions {
 /// ```
 #[must_use]
 pub fn may_read(expr: &Expr, names: &[&str]) -> bool {
-    if names.is_empty() {
-        return false;
+    !reads_of(expr, names.iter().copied()).is_empty()
+}
+
+/// The names of `scope` that `expr` may read, at any depth. Never too few.
+///
+/// They come in the order of `scope`. A name that `expr` binds itself is not
+/// read. A subquery or a pattern comprehension does not tell which of its names
+/// it takes from outside, so each one it mentions counts as read.
+///
+/// Whoever moves, drops or folds by the variables of an expression asks this:
+/// [`Expr::free_variables`] does not list what a subquery reads.
+///
+/// # Examples
+///
+/// ```
+/// use uni_cypher::{parse_expression, visit::reads_of};
+///
+/// let expr = parse_expression("b.k = 5 OR size([(a)-[:R]->(q) | q.k]) = 1").unwrap();
+/// assert_eq!(expr.free_variables().names, ["b"]);
+/// assert_eq!(reads_of(&expr, ["a", "b", "c"]), ["a", "b"]);
+/// ```
+#[must_use]
+pub fn reads_of<'s>(expr: &Expr, scope: impl IntoIterator<Item = &'s str>) -> Vec<&'s str> {
+    let mut scope = scope.into_iter().peekable();
+    if scope.peek().is_none() {
+        return Vec::new();
     }
     let free = expr.free_variables();
-    if free.names.iter().any(|name| names.contains(&name.as_str())) {
-        return true;
-    }
-    if free.complete {
-        return false;
-    }
-    let mut mentions = Mentions::default();
-    mentions.visit_expr(expr);
-    names.iter().any(|name| mentions.contains(name))
+    let hidden = (!free.complete).then(|| {
+        let mut mentions = Mentions::default();
+        mentions.visit_expr(expr);
+        mentions
+    });
+    scope
+        .filter(|name| {
+            free.names.iter().any(|read| read == name)
+                || hidden.as_ref().is_some_and(|inside| inside.contains(name))
+        })
+        .collect()
+}
+
+/// A variable that `expr` surely reads and `bound` does not hold.
+///
+/// This is the question of a check that refuses an undefined name. A name that
+/// only a subquery or a pattern comprehension mentions is left out: it may be
+/// one that the body binds itself. Whoever must not miss a read asks
+/// [`reads_of`].
+///
+/// # Examples
+///
+/// ```
+/// use uni_cypher::{parse_expression, visit::unbound_name};
+///
+/// let expr = parse_expression("a.k + b.k + COUNT { (a)-->(c) }").unwrap();
+/// assert_eq!(unbound_name(&expr, |name| name == "a").as_deref(), Some("b"));
+/// assert_eq!(unbound_name(&expr, |name| name != "c"), None);
+/// ```
+#[must_use]
+pub fn unbound_name(expr: &Expr, bound: impl Fn(&str) -> bool) -> Option<String> {
+    expr.free_variables()
+        .names
+        .into_iter()
+        .find(|name| !bound(name))
+}
+
+/// Whether `expr` surely reads no variable but those `allowed` holds.
+///
+/// `false` for an expression with a subquery or a pattern comprehension, whose
+/// reads cannot all be listed.
+///
+/// # Examples
+///
+/// ```
+/// use uni_cypher::{parse_expression, visit::reads_only};
+///
+/// let expr = |text| parse_expression(text).unwrap();
+/// assert!(reads_only(&expr("a.k + $p"), |name| name == "a"));
+/// assert!(!reads_only(&expr("a.k + b.k"), |name| name == "a"));
+/// assert!(!reads_only(&expr("COUNT { (a)-->() }"), |name| name == "a"));
+/// ```
+#[must_use]
+pub fn reads_only(expr: &Expr, allowed: impl Fn(&str) -> bool) -> bool {
+    let free = expr.free_variables();
+    free.complete && free.names.iter().all(|name| allowed(name))
 }
 
 /// Finds a write clause at any depth.
@@ -825,6 +896,42 @@ mod tests {
         };
         assert!(!stmt.clauses[0].is_write());
         assert!(stmt.clauses[1].is_write());
+    }
+
+    /// What an expression reads is found wherever it stands, and a name the
+    /// expression binds itself is not read.
+    #[test]
+    fn reads_of_finds_a_name_at_any_depth() {
+        const SCOPE: [&str; 4] = ["a", "b", "p", "z"];
+        for (expr, want) in [
+            ("1 + $a", &[][..]),
+            ("b.k + a.k", &["a", "b"]),
+            ("[a IN b | a.k]", &["b"]),
+            ("reduce(a = 0, p IN b | a + p + z)", &["b", "z"]),
+            ("b {.k, a}", &["a", "b"]),
+            ("COUNT { (a)-[:R]->() }", &["a"]),
+            ("COUNT { MATCH (q) WHERE q.k = a.k }", &["a"]),
+            ("EXISTS { (a)-[:R {w: b.k}]->() }", &["a", "b"]),
+            ("COLLECT { MATCH (a) RETURN b.k }", &["a", "b"]),
+            ("size([(a)-[:R]->(q) | q.k])", &["a"]),
+            ("[p = (a)-->() | length(p)]", &["a", "p"]),
+            ("b.k = 5 OR size([(a)-[:R]->(q) | 1]) = 1", &["a", "b"]),
+            ("[x IN b WHERE EXISTS { (a)-->({k: x}) } | x]", &["a", "b"]),
+            (
+                "CASE WHEN EXISTS { (a)-->() } THEN 1 ELSE z END",
+                &["a", "z"],
+            ),
+            // A `*` reads all there is.
+            ("COLLECT { MATCH (q) WITH * RETURN 1 }", &SCOPE),
+        ] {
+            let parsed = crate::parse_expression(expr).expect("parse");
+            assert_eq!(reads_of(&parsed, SCOPE), want, "{expr}");
+            for name in SCOPE {
+                assert_eq!(may_read(&parsed, &[name]), want.contains(&name), "{expr}");
+            }
+        }
+        let parsed = crate::parse_expression("COUNT { (a)-->() }").expect("parse");
+        assert!(reads_of(&parsed, []).is_empty());
     }
 
     /// The walk enters subquery bodies and pattern comprehensions, which

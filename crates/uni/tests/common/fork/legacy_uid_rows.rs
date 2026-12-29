@@ -134,7 +134,7 @@ async fn legacy_store(path: &Path) -> Result<Uni> {
         db.shutdown().await?;
     }
     assert!(is_marked(path)?, "a store of this version alone is marked");
-    strip_to_pre_fix(path, FEATURE)?;
+    strip_to_pre_fix(path, &[FEATURE])?;
 
     let db = open(path).await?;
     let storage = db.storage();

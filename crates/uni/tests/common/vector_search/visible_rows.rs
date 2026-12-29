@@ -20,7 +20,7 @@
 
 // Rust guideline compliant
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
 use uni_common::Properties;
@@ -667,6 +667,39 @@ async fn visible_rows_beside_a_thousand_changed_documents() -> Result<()> {
         assert_eq!(got, want, "{state}");
         db.flush().await?;
     }
+    Ok(())
+}
+
+/// A search for more than a thousand rows finds that many, of every kind.
+#[tokio::test]
+async fn visible_rows_beyond_a_thousand() -> Result<()> {
+    const ROWS: i64 = 1_500;
+    let model: Model = (1..=ROWS)
+        .map(|key| (key, Row::new(key, 30, 90.0)))
+        .collect();
+    let db = open(&model).await?;
+    let session = db.session();
+    let mut wrong = Vec::new();
+    for kind in KINDS {
+        for k in [1_000, 1_001, 1_200, ROWS as usize] {
+            let got = found(&session, kind, k, "null").await?;
+            let right = match kind {
+                Kind::Flat | Kind::Approximate | Kind::MultiVector => {
+                    got == expected(&model, kind, k)
+                }
+                // Every text and every weight is as good as the others, so
+                // that any `k` different rows are the best ones.
+                Kind::Text | Kind::Sparse | Kind::Hybrid => {
+                    let keys: BTreeSet<i64> = got.iter().copied().collect();
+                    got.len() == k && keys.len() == k
+                }
+            };
+            if !right {
+                wrong.push(format!("{kind:?}, k = {k}: {} rows", got.len()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
 

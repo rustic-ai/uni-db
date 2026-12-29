@@ -17,6 +17,7 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use std::collections::HashMap;
 use std::sync::Arc;
+use uni_common::core::schema::{StoreMark, WRITER_FEATURES};
 use uni_common::core::snapshot::SnapshotManifest;
 use uni_store::SnapshotManager;
 
@@ -58,6 +59,54 @@ async fn test_save_and_load_snapshot() -> Result<()> {
     assert_eq!(loaded.wal_high_water_mark, 50);
 
     Ok(())
+}
+
+/// The marks among `features`.
+fn marks(features: &[String]) -> Vec<StoreMark> {
+    StoreMark::ALL
+        .into_iter()
+        .filter(|mark| mark.is_in(features))
+        .collect()
+}
+
+/// A save stamps the ordinary features and no mark: a manifest saved before a
+/// repair must not say that the repair has run. Only the repair's own publish
+/// adds one, its own.
+#[tokio::test]
+async fn a_manifest_gains_a_mark_only_from_the_finished_repair() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(dir.path())?);
+    let manager = SnapshotManager::new(store);
+    manager
+        .save_snapshot(&create_test_manifest("from-before"))
+        .await?;
+    manager.set_latest_snapshot("from-before").await?;
+    manager.publish_successor().await?;
+    let latest = manager.load_latest_snapshot().await?.expect("a manifest");
+    assert_eq!(marks(&latest.writer_features), Vec::<StoreMark>::new());
+    assert_eq!(
+        latest.writer_features.len(),
+        WRITER_FEATURES.len() - StoreMark::ALL.len(),
+        "the ordinary features are stamped"
+    );
+
+    let mut want = Vec::new();
+    for mark in StoreMark::ALL {
+        manager.publish_marked(&[mark]).await?;
+        // A save in between, by something else, keeps them.
+        manager.publish_successor().await?;
+        want.push(mark);
+        let latest = manager.load_latest_snapshot().await?.expect("a manifest");
+        assert_eq!(marks(&latest.writer_features), want);
+    }
+    Ok(())
+}
+
+/// A new store has nothing to mend.
+#[test]
+fn the_first_manifest_of_a_store_has_every_mark() {
+    let first = SnapshotManifest::new("first".to_string(), 1);
+    assert_eq!(marks(&first.writer_features), StoreMark::ALL);
 }
 
 #[tokio::test]

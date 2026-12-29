@@ -1,0 +1,23 @@
+# Integer constants of uni-algo and uni-query that are named like a bound
+# (check_source_patterns.py, rule answer-bound):
+#
+#   file | constant | effect | reason
+#
+# The effect of reaching it: `error`, `warning` when the answer is cut and the
+# statement says so, or `plan only` when it never changes an answer.
+
+crates/uni-query/src/query/df_graph/exists_decorrelate.rs | MAX_CACHED_IDENTITIES | plan only | past it, answers are computed again instead of kept
+crates/uni-query/src/query/df_graph/locy_lineage.rs | ANALYSIS_SUPPORT_CAP | warning | the fact counts as shared: a warning, or an exact recomputation
+crates/uni-query/src/query/df_graph/locy_program.rs | ITERATION_LIMIT | plan only | bounds nothing: the code of the reason that `incomplete` gives
+crates/uni-query/src/query/df_graph/nfa.rs | DEFAULT_MAX_HOPS | plan only | used by tests alone; the planner supplies the one of traverse.rs
+crates/uni-query/src/query/df_graph/nfa.rs | MAX_NFA_HOPS | warning | `warn_hop_limit`; an error when the fewest hops asked for exceed it
+crates/uni-query/src/query/df_graph/property_lookup_join.rs | MAX_LOOKUP_KEYS | plan only | past it, the table is scanned
+crates/uni-query/src/query/df_graph/property_lookup_join.rs | MAX_KEYS_PER_CHUNK | plan only | more keys take more probes
+crates/uni-query/src/query/df_graph/recursive_cte.rs | MAX_ITERATIONS | error | "exceeded its iteration limit"
+crates/uni-query/src/query/df_graph/scan.rs | RANGE_WIDTH_MAX | plan only | a wider range takes more scan calls
+crates/uni-query/src/query/df_graph/traverse.rs | DEFAULT_MAX_HOPS | warning | `warn_default_hop_bound`
+crates/uni-query/src/query/df_graph/traverse.rs | MAX_PRED_POOL_SIZE | warning | `warn_search_truncated`
+crates/uni-query/src/query/df_graph/traverse.rs | TRAVERSE_PUSHDOWN_MAX_SOURCES | plan only | past it, every edge of the type is scanned
+crates/uni-query/src/query/df_graph/vid_lookup_join.rs | MAX_VIDS_PER_CHUNK | plan only | more vids take more probes
+crates/uni-query/src/query/df_planner.rs | MAX_UNWIND_IN_PUSHDOWN_VALUES | plan only | past it, the join alone filters
+crates/uni-query/src/query/executor/procedure_host.rs | MAX_TRIGGER_DEPTH | plan only | bounds no answer: a trigger that fires itself stops there, which the log tells

@@ -413,6 +413,156 @@ async fn corrupt_wal_tail_does_not_block_reopen() -> Result<()> {
     Ok(())
 }
 
+/// No flush but the ones a test asks for, so a commit stays in the log.
+fn unflushed() -> uni_db::UniConfig {
+    uni_db::UniConfig {
+        auto_flush_interval: None,
+        auto_flush_threshold: usize::MAX,
+        disable_fork_sweeper: true,
+        ..Default::default()
+    }
+}
+
+async fn commit_n(session: &uni_db::Session, n: i64) -> Result<()> {
+    let tx = session.tx().await?;
+    tx.execute(&format!("MATCH (c:C {{id: 'x'}}) SET c.n = {n}"))
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn n_of(session: &uni_db::Session) -> Result<i64> {
+    let r = session
+        .query("MATCH (c:C {id: 'x'}) RETURN c.n AS n")
+        .await?;
+    Ok(r.rows()[0].get::<i64>("n")?)
+}
+
+/// The commit after a torn tail puts a segment behind the damaged one. That is
+/// a crash's leftover all the same: the next open must not refuse the log, and
+/// must have the commit, which was acknowledged.
+#[tokio::test]
+async fn a_commit_after_a_torn_wal_tail_survives_the_next_reopen() -> Result<()> {
+    for flushed in [true, false] {
+        for read_only_between in [false, true] {
+            let of = format!("flushed: {flushed}, read-only open: {read_only_between}");
+            let h = DiskHarness::new()?;
+            let db = h.open_with(unflushed()).await?;
+            init_schema_and_seed(&db).await?;
+            if flushed {
+                db.flush().await?;
+            }
+            commit_n(&db.session(), 5).await?;
+            drop(db);
+            h.tear_wal_tail()?;
+
+            // Twice: the file that is set aside the second time may have the
+            // number of the first.
+            for n in [7, 8] {
+                if read_only_between {
+                    let db = Uni::open(h.uri()).read_only().build().await?;
+                    assert_eq!(read_n(&db).await?, 0, "{of}: read-only, torn before {n}");
+                    drop(db);
+                }
+                let db = h.open_with(unflushed()).await?;
+                assert_eq!(read_n(&db).await?, 0, "{of}: torn before {n}");
+                commit_n(&db.session(), n).await?;
+                drop(db);
+                if read_only_between {
+                    let db = Uni::open(h.uri()).read_only().build().await?;
+                    assert_eq!(read_n(&db).await?, n, "{of}: read-only, after {n}");
+                    drop(db);
+                }
+                let db = h.open_with(unflushed()).await?;
+                assert_eq!(read_n(&db).await?, n, "{of}: after {n}");
+                drop(db);
+                h.tear_wal_tail()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The same in the log of a fork, whose primary is not affected.
+#[tokio::test]
+async fn a_commit_after_a_torn_fork_wal_tail_survives_the_next_reopen() -> Result<()> {
+    let h = DiskHarness::new()?;
+    let db = h.open_with(unflushed()).await?;
+    init_schema_and_seed(&db).await?;
+    db.flush().await?;
+    let fork = db.session().fork("f").await?;
+    commit_n(&fork, 5).await?;
+    drop(fork);
+    drop(db);
+    h.tear_fork_wal_tail()?;
+
+    let db = h.open_with(unflushed()).await?;
+    let fork = db.session().fork("f").await?;
+    assert_eq!(n_of(&fork).await?, 0, "the torn commit");
+    commit_n(&fork, 7).await?;
+    drop(fork);
+    drop(db);
+
+    let db = h.open_with(unflushed()).await?;
+    assert_eq!(read_n(&db).await?, 0, "primary");
+    let fork = db.session().fork("f").await?;
+    assert_eq!(n_of(&fork).await?, 7, "the commit after it");
+    Ok(())
+}
+
+/// An open that stops between copying the torn tail and removing it has not
+/// opened the store, and the next one does it again.
+#[cfg(feature = "failpoints")]
+#[tokio::test]
+async fn an_open_stopped_while_setting_a_torn_tail_aside_is_repeated() -> Result<()> {
+    let h = DiskHarness::new()?;
+    let db = h.open_with(unflushed()).await?;
+    init_schema_and_seed(&db).await?;
+    commit_n(&db.session(), 5).await?;
+    drop(db);
+    h.tear_wal_tail()?;
+
+    fail::cfg("wal::torn-tail-copied", "return").unwrap();
+    let error = h.open_with(unflushed()).await.err();
+    fail::remove("wal::torn-tail-copied");
+    let text = format!("{:?}", error.expect("the open was stopped"));
+    assert!(text.contains("could not be set aside"), "{text}");
+
+    for n in [0, 7] {
+        let db = h.open_with(unflushed()).await?;
+        assert_eq!(read_n(&db).await?, n);
+        commit_n(&db.session(), 7).await?;
+    }
+    Ok(())
+}
+
+/// The control: damage in the middle of a log is still refused, because the
+/// commits behind it were acknowledged after it was.
+#[tokio::test]
+async fn a_damaged_segment_before_an_intact_one_still_blocks_reopen() -> Result<()> {
+    let h = DiskHarness::new()?;
+    let db = h.open_with(unflushed()).await?;
+    init_schema_and_seed(&db).await?;
+    commit_n(&db.session(), 5).await?;
+    drop(db);
+    let mut segments = std::fs::read_dir(std::path::Path::new(&h.uri()).join("wal"))?
+        .map(|entry| Ok(entry?.path()))
+        .collect::<Result<Vec<_>>>()?;
+    segments.retain(|p| p.extension().is_some_and(|x| x == "wal"));
+    segments.sort();
+    assert!(segments.len() >= 2, "premise: {segments:?}");
+    std::fs::write(&segments[0], b"damaged")?;
+
+    let error = h
+        .open_with(unflushed())
+        .await
+        .err()
+        .expect("a damaged segment before an intact one");
+    let text = format!("{error:?}");
+    assert!(text.contains("corrupt WAL segment"), "{text}");
+    Ok(())
+}
+
 // ── The same seams under a real process abort ────────────────────────────────
 //
 // The tests above panic mid-commit and then drop the `Uni`, which still runs

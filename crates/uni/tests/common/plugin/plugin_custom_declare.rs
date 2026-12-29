@@ -272,3 +272,147 @@ async fn declare_documented_forms() -> Result<()> {
     assert!(r.rows()[0].get::<String>("row_json")?.contains("\"due\""));
     Ok(())
 }
+
+/// What is left of a declared name after `dropDeclared`: nothing. The name can
+/// then be declared again, with another meaning.
+///
+/// A name has as many dots as the user likes, and upper-case letters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_name_is_gone_whatever_its_dots() -> Result<()> {
+    /// A declaration of `name` whose answer grows with `factor`, and a call.
+    fn statements(kind: &str, name: &str, factor: i64) -> (String, String) {
+        match kind {
+            "function" => (
+                format!(
+                    "CALL uni.plugin.declareFunction('{name}', '$x * {factor}', 'int', '[\"x\"]')"
+                ),
+                format!("RETURN {name}(7) AS v"),
+            ),
+            "aggregate" => (
+                format!(
+                    "CALL uni.plugin.declareAggregate('{name}', '0', '$state + $x * {factor}', \
+                     '$state', 'int', '[\"x\"]')"
+                ),
+                format!("UNWIND [3, 4] AS i RETURN {name}(i) AS v"),
+            ),
+            "procedure" => (
+                format!(
+                    "CALL uni.plugin.declareProcedure('{name}', 'RETURN {} AS a', 'READ', \
+                     '[\"a\"]')",
+                    7 * factor
+                ),
+                // In the spelling every declaration answers to; the declared one
+                // is `a_declared_procedure_answers_to_its_name`.
+                format!(
+                    "CALL {}() YIELD row_json RETURN row_json AS v",
+                    name.to_lowercase()
+                ),
+            ),
+            other => unreachable!("{other}"),
+        }
+    }
+    /// The one value the call answers, as text.
+    async fn answer(db: &Uni, call: &str) -> uni_db::Result<String> {
+        let rows = db.session().query(call).await?;
+        assert_eq!(rows.len(), 1, "{call}");
+        Ok(format!("{:?}", rows.rows()[0].value("v")))
+    }
+
+    let mut wrong = Vec::new();
+    for kind in ["function", "aggregate", "procedure"] {
+        for local in ["dbl", "Dbl", "geo.dbl", "geo.Dbl", "eu.geo.dbl"] {
+            // A name of its own per kind: a leftover of one is not met by the next.
+            let name = format!("acme{kind}.{local}");
+            let db = Uni::in_memory().build().await?;
+            let (declare, call) = statements(kind, &name, 2);
+            db.session().run(declare).await?;
+            let first = answer(&db, &call).await?;
+            assert!(first.contains("14"), "{kind} {name}: {first}");
+
+            let drop = format!("CALL uni.plugin.dropDeclared('{name}')");
+            db.session().run(drop).await?;
+            if let Ok(left) = answer(&db, &call).await {
+                wrong.push(format!("{kind} {name} still answers {left}"));
+            }
+
+            let (declare, call) = statements(kind, &name, 3);
+            match db.session().run(declare).await {
+                Ok(_) => {
+                    let second = answer(&db, &call).await?;
+                    if !second.contains("21") {
+                        wrong.push(format!("{kind} {name}, declared again: {second}"));
+                    }
+                }
+                Err(err) => wrong.push(format!("{kind} {name}, declared again: {err}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A procedure is called by the name it was declared with, upper-case letters
+/// included, as a function is. The lower-case spelling, the only one that used
+/// to be found, keeps working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declared_procedure_answers_to_its_name() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    let mut wrong = Vec::new();
+    for name in ["acme.Rate", "acme.geo.Rate", "acme.GEO.rateOf"] {
+        let declare = format!(
+            "CALL uni.plugin.declareProcedure('{name}', 'RETURN 14 AS a', 'READ', '[\"a\"]')"
+        );
+        db.session().run(declare).await?;
+        for call in [name.to_owned(), name.to_lowercase()] {
+            let query = format!("CALL {call}() YIELD row_json RETURN row_json AS v");
+            match db.session().query(&query).await {
+                Ok(rows) if rows.len() == 1 => {
+                    let row = rows.rows()[0].get::<String>("v")?;
+                    assert!(row.contains("14"), "{call}: {row}");
+                }
+                other => wrong.push(format!("{name} called as {call}: {other:?}")),
+            }
+        }
+        db.session()
+            .run(format!("CALL uni.plugin.dropDeclared('{name}')"))
+            .await?;
+        for call in [name.to_owned(), name.to_lowercase()] {
+            let query = format!("CALL {call}() YIELD row_json RETURN row_json AS v");
+            if let Ok(left) = db.session().query(&query).await {
+                wrong.push(format!("{call} answers after the drop: {left:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A declaration that an earlier process stored is dropped as well as a new
+/// one, and stays gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_dotted_declaration_can_be_dropped_after_a_reopen() -> Result<()> {
+    const NAME: &str = "acme.geo.Dbl";
+    const CALL: &str = "RETURN acme.geo.Dbl(7) AS v";
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().to_str().expect("utf-8 path");
+
+    let db = Uni::open(path).build().await?;
+    let declare = format!("CALL uni.plugin.declareFunction('{NAME}', '$x * 2', 'int', '[\"x\"]')");
+    db.session().run(declare).await?;
+    db.shutdown().await?;
+
+    let db = Uni::open(path).build().await?;
+    let rows = db.session().query(CALL).await?;
+    assert_eq!(rows.rows()[0].get::<i64>("v")?, 14, "it was stored");
+    let drop = format!("CALL uni.plugin.dropDeclared('{NAME}')");
+    db.session().run(drop).await?;
+    let left = db.session().query(CALL).await;
+    assert!(left.is_err(), "still answers {left:?}");
+    db.shutdown().await?;
+
+    let db = Uni::open(path).build().await?;
+    let left = db.session().query(CALL).await;
+    assert!(left.is_err(), "back after a reopen: {left:?}");
+    db.shutdown().await?;
+    Ok(())
+}

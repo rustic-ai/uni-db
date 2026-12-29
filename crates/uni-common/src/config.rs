@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
+use crate::deadline::LONGEST_WAIT;
+
 #[derive(Clone, Debug)]
 pub struct CompactionConfig {
     /// Enable background compaction (default: true)
@@ -25,6 +27,8 @@ pub struct CompactionConfig {
     pub max_l1_age: Duration,
 
     /// Background check interval for the size and age triggers (default: 10s).
+    ///
+    /// Opening a database refuses zero and more than a century.
     pub check_interval: Duration,
 
     /// Deprecated, and only `1` is accepted: compaction runs as a single
@@ -94,6 +98,8 @@ pub struct IndexRebuildConfig {
     pub retry_delay: Duration,
 
     /// How often to check for pending index rebuild tasks (default: 5s).
+    ///
+    /// Opening a database refuses zero and more than a century.
     pub worker_check_interval: Duration,
 
     /// Row growth ratio to trigger rebuild (default: 0.5 = 50%). Set 0.0 to disable.
@@ -779,7 +785,8 @@ pub struct UniConfig {
 
     /// Auto-flush interval for L0 buffer (default: 5 seconds).
     /// Flush triggers if time elapsed AND mutation count >= auto_flush_min_mutations.
-    /// Set to None to disable time-based flush.
+    /// Set to `None` to disable time-based flush; opening a database refuses
+    /// zero and more than a century.
     pub auto_flush_interval: Option<Duration>,
 
     /// Minimum mutations required before the time-based flush triggers
@@ -1049,7 +1056,8 @@ pub struct UniConfig {
     pub fork_default_ttl: Option<Duration>,
 
     /// Phase 4a: how often the background TTL sweeper polls the
-    /// registry for expired forks. Default: 60 seconds.
+    /// registry for expired forks. Default: 60 seconds. Opening a database
+    /// refuses zero and more than a century; see [`Self::disable_fork_sweeper`].
     pub fork_sweeper_interval: Duration,
 
     /// Phase 4a: skip spawning the TTL sweeper. Tests should set this
@@ -1067,7 +1075,8 @@ pub struct UniConfig {
 
     /// Phase 5a-impl Step 7: how often the background fork index
     /// builder polls active forks for build candidates. Default
-    /// 30 seconds.
+    /// 30 seconds. Opening a database refuses zero and more than a century;
+    /// see [`Self::disable_fork_index_builder`].
     pub fork_index_builder_interval: Duration,
 
     /// Phase 5a-impl Step 7: skip spawning the background fork index
@@ -1224,18 +1233,14 @@ impl Default for UniConfig {
 }
 
 impl UniConfig {
-    /// Logs a warning for each deprecated option this configuration sets.
-    ///
-    /// Each option warns at most once per process, however many databases are
-    /// opened with it: the option is a no-op, so repeating the warning on every
-    /// open adds noise without adding information. Called when a database is
-    /// opened.
     /// The first setting this configuration holds that cannot be honoured, as
     /// `(field, message)`; `None` when every setting can be.
     ///
     /// `Uni` build refuses the configuration with `UniError::InvalidArgument`
-    /// when this is `Some`: a `compaction.worker_threads` other than 1, or a
-    /// limit of `plugin_limits` or `plugin_runtime_limits` set to zero.
+    /// when this is `Some`: a `compaction.worker_threads` other than 1, a
+    /// limit of `plugin_limits` or `plugin_runtime_limits` set to zero, or the
+    /// interval of a background task set to zero or to more than
+    /// [`LONGEST_WAIT`]. The interval of a task that is turned off is not read.
     pub fn unsupported_option(&self) -> Option<(&'static str, String)> {
         #[expect(deprecated, reason = "reads the deprecated field only to refuse it")]
         let worker_threads = self.compaction.worker_threads;
@@ -1257,6 +1262,9 @@ impl UniConfig {
                 ),
             ));
         }
+        if let Some(refused) = self.impossible_interval() {
+            return Some(refused);
+        }
         (worker_threads != 1).then(|| {
             (
                 "compaction.worker_threads",
@@ -1269,6 +1277,57 @@ impl UniConfig {
         })
     }
 
+    /// The first background task whose interval no timer can keep.
+    ///
+    /// A timer panics on zero and on an instant its clock cannot hold. It did
+    /// so inside the spawned task: the open succeeded, and the database went on
+    /// without that task.
+    fn impossible_interval(&self) -> Option<(&'static str, String)> {
+        let compaction = &self.compaction;
+        let intervals = [
+            (
+                "auto_flush_interval",
+                self.auto_flush_interval,
+                "set it to `None` to turn the time-based flush off",
+            ),
+            (
+                "compaction.check_interval",
+                compaction.enabled.then_some(compaction.check_interval),
+                "set `compaction.enabled` to false to turn compaction off",
+            ),
+            (
+                "index_rebuild.worker_check_interval",
+                Some(self.index_rebuild.worker_check_interval),
+                "the worker runs only while an index is to be rebuilt",
+            ),
+            (
+                "fork_sweeper_interval",
+                (!self.disable_fork_sweeper).then_some(self.fork_sweeper_interval),
+                "set `disable_fork_sweeper` to true to turn the sweeper off",
+            ),
+            (
+                "fork_index_builder_interval",
+                (!self.disable_fork_index_builder).then_some(self.fork_index_builder_interval),
+                "set `disable_fork_index_builder` to true to turn the builder off",
+            ),
+        ];
+        intervals.into_iter().find_map(|(field, interval, off)| {
+            let interval = interval?;
+            (interval.is_zero() || interval > LONGEST_WAIT).then(|| {
+                let message = format!(
+                    "{field} = {interval:?} must be more than zero and at most a century; {off}"
+                );
+                (field, message)
+            })
+        })
+    }
+
+    /// Logs a warning for each deprecated option this configuration sets.
+    ///
+    /// Each option warns at most once per process, however many databases are
+    /// opened with it: the option is a no-op, so repeating the warning on every
+    /// open adds noise without adding information. Called when a database is
+    /// opened.
     pub fn warn_deprecated_options(&self) {
         static PARTIAL_LANCE_WRITES: std::sync::Once = std::sync::Once::new();
         #[expect(deprecated, reason = "reads the deprecated flag only to warn about it")]
@@ -1766,6 +1825,52 @@ mod plugin_limit_tests {
         let (field, message) = config.unsupported_option().expect("refused");
         assert_eq!(field, "plugin_runtime_limits");
         assert!(message.contains("extism.max_output_bytes"), "{message}");
+    }
+
+    /// The interval of a task that is turned off is not read, so it is not
+    /// refused; that of any other is, by the name of its option.
+    #[test]
+    fn an_interval_no_timer_can_keep_is_refused_while_its_task_is_on() {
+        type Set = fn(&mut UniConfig, Duration);
+        type Off = fn(&mut UniConfig);
+        let options: [(&str, Set, Off); 4] = [
+            (
+                "auto_flush_interval",
+                |c, d| c.auto_flush_interval = Some(d),
+                |c| c.auto_flush_interval = None,
+            ),
+            (
+                "compaction.check_interval",
+                |c, d| c.compaction.check_interval = d,
+                |c| c.compaction.enabled = false,
+            ),
+            (
+                "fork_sweeper_interval",
+                |c, d| c.fork_sweeper_interval = d,
+                |c| c.disable_fork_sweeper = true,
+            ),
+            (
+                "fork_index_builder_interval",
+                |c, d| c.fork_index_builder_interval = d,
+                |c| c.disable_fork_index_builder = true,
+            ),
+        ];
+        for (name, set, off) in options {
+            for bad in [Duration::ZERO, LONGEST_WAIT + Duration::from_nanos(1)] {
+                let mut config = UniConfig::default();
+                set(&mut config, bad);
+                let (field, message) = config.unsupported_option().expect(name);
+                assert_eq!(field, name);
+                assert!(message.contains(name), "{message}");
+                off(&mut config);
+                assert_eq!(config.unsupported_option(), None, "{name} is off");
+            }
+            for good in [Duration::from_nanos(1), LONGEST_WAIT] {
+                let mut config = UniConfig::default();
+                set(&mut config, good);
+                assert_eq!(config.unsupported_option(), None, "{name} = {good:?}");
+            }
+        }
     }
 
     #[test]

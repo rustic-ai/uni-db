@@ -5,42 +5,34 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import asyncio
+from collections.abc import Awaitable, Sequence
 from typing import (
     TYPE_CHECKING,
     Any,
     TypeVar,
     cast,
 )
-from weakref import WeakValueDictionary
 
-from pydantic import ValidationError as PydanticValidationError
-
-from ._identifiers import validate_identifier
+from ._core import (
+    _Gone,
+    _SessionCore,
+    _TransactionCore,
+    _Work,
+    raise_first,
+    run_after,
+)
 from .async_query import AsyncQueryBuilder
 from .base import UniEdge, UniNode, _resolve_type_hints
 from .exceptions import (
-    BulkLoadError,
     NotPersisted,
     SessionError,
     TransactionError,
 )
 from .fields import RelationshipDescriptor
-from .hooks import (
-    _AFTER_CREATE,
-    _AFTER_DELETE,
-    _AFTER_LOAD,
-    _AFTER_UPDATE,
-    _BEFORE_CREATE,
-    _BEFORE_DELETE,
-    _BEFORE_LOAD,
-    _BEFORE_UPDATE,
-    run_class_hooks,
-    run_hooks,
-)
+from .hooks import _AFTER_CREATE
 from .query import (
     _row_to_node_dict,
-    _unhydratable,
     _validate_property,
     check_relationship_names,
     eager_relationship_names,
@@ -49,7 +41,7 @@ from .query import (
 )
 from .schema import SchemaGenerator
 from .session import _NODE_RETURN, UniSession, _cache_related, _cypher_node_target
-from .types import db_to_python_value, python_to_db_value
+from .types import python_to_db_value
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -60,18 +52,41 @@ NodeT = TypeVar("NodeT", bound=UniNode)
 EdgeT = TypeVar("EdgeT", bound=UniEdge)
 
 
-class AsyncUniTransaction:
+class _Uninterrupted:
+    """Awaits operations to their end though the task is cancelled meanwhile.
+
+    A cancelled commit may be stored or not, and nobody could tell. So the
+    cancellation is kept in ``cancelled``, for the caller to raise once it has
+    recorded the outcome.
+    """
+
+    def __init__(self) -> None:
+        self.cancelled: asyncio.CancelledError | None = None
+
+    async def run(self, operation: Awaitable[Any]) -> None:
+        """Await ``operation``; raises what it raises."""
+        running = asyncio.ensure_future(operation)
+        while not running.done():
+            try:
+                await asyncio.wait({running})
+            except asyncio.CancelledError as error:
+                self.cancelled = error
+        running.result()
+
+    def raise_cancelled(self, cause: BaseException | None = None) -> None:
+        """Raise the cancellation, if there was one, from what else went wrong."""
+        if self.cancelled is not None:
+            raise self.cancelled from cause
+
+
+class AsyncUniTransaction(_TransactionCore):
     """Async transaction context for atomic operations."""
 
+    _session: AsyncUniSession
+    _tx: uni_db.AsyncTransaction | None
+
     def __init__(self, session: AsyncUniSession) -> None:
-        self._session = session
-        self._tx: uni_db.AsyncTransaction | None = None
-        self._pending_nodes: list[UniNode] = []
-        self._pending_edges: list[tuple[UniNode, str, UniNode, UniEdge | None]] = []
-        # Nodes this transaction's commit created, detached again on rollback.
-        self._created_nodes: list[UniNode] = []
-        self._committed = False
-        self._rolled_back = False
+        super().__init__(session)
 
     async def __aenter__(self) -> AsyncUniTransaction:
         self._tx = await self._session._db_session.tx()
@@ -89,63 +104,39 @@ class AsyncUniTransaction:
         if not self._committed and not self._rolled_back:
             await self.commit()
 
-    def add(self, entity: UniNode) -> None:
-        """Add a node to be created in this transaction (sync — just collects)."""
-        self._pending_nodes.append(entity)
-
-    def create_edge(
-        self,
-        source: UniNode,
-        edge_type: str,
-        target: UniNode,
-        properties: UniEdge | None = None,
-    ) -> None:
-        """Create an edge between two nodes in this transaction (sync — just collects)."""
-        validate_identifier(edge_type, "edge type")
-        for node in (source, target):
-            if not node.is_persisted and not self._is_pending(node):
-                raise NotPersisted(node)
-        self._pending_edges.append((source, edge_type, target, properties))
-
-    def _is_pending(self, node: UniNode) -> bool:
-        """Whether ``node`` was ``add``-ed to this transaction.
-
-        Commit creates pending nodes before edges, so an edge may name one.
-        """
-        return any(pending is node for pending in self._pending_nodes)
-
     async def commit(self) -> None:
-        """Commit the transaction."""
-        if self._committed:
-            raise TransactionError("Transaction already committed")
-        if self._rolled_back:
-            raise TransactionError("Transaction already rolled back")
-        if self._tx is None:
-            raise TransactionError("Transaction not started")
+        """Commit the transaction.
 
+        As ``UniTransaction.commit``. If the task is cancelled while the
+        database commits, the outcome is awaited and recorded before
+        ``CancelledError`` is raised.
+        """
+        self._start_commit()
+        tx = cast("uni_db.AsyncTransaction", self._tx)
+        landing = _Uninterrupted()
+        nodes, edges = 0, 0
         try:
-            for node in self._pending_nodes:
-                was_persisted = node.is_persisted
-                await self._session._create_node_in_tx(node, self._tx)
-                if not was_persisted and node.is_persisted:
-                    self._created_nodes.append(node)
-            for source, edge_type, target, props in self._pending_edges:
-                await self._session._create_edge_in_tx(
-                    source, edge_type, target, props, self._tx
-                )
-            await self._tx.commit()
-            self._committed = True
-        except Exception as e:
-            await self.rollback()
+            while nodes < len(self._pending_nodes) or edges < len(self._pending_edges):
+                if nodes < len(self._pending_nodes):
+                    node = self._pending_nodes[nodes]
+                    await self._session._create_node_in_tx(node, tx)
+                    self._created(node)
+                    nodes += 1
+                else:
+                    edge = self._pending_edges[edges]
+                    await self._session._create_edge_in_tx(*edge, tx)
+                    edges += 1
+            self._sealed = True
+            await landing.run(tx.commit())
+        except BaseException as e:
+            await landing.run(self._abandon())
+            landing.raise_cancelled(e)
+            if not isinstance(e, Exception):
+                raise
             raise TransactionError(f"Commit failed: {e}") from e
 
         # As `UniTransaction.commit`: `after_create` hooks run once committed.
-        created = self._created_nodes
-        self._created_nodes = []
-        for node in created:
-            run_hooks(node, _AFTER_CREATE)
-        for node in self._pending_nodes:
-            node._mark_clean()
+        raise_first(run_after(self._settle(), _AFTER_CREATE), landing.cancelled)
 
     async def rollback(self) -> None:
         """Rollback the transaction.
@@ -154,30 +145,21 @@ class AsyncUniTransaction:
         explicit ``commit()`` inside the ``with`` block leaves the committed
         nodes as they are.
         """
-        if self._rolled_back or self._committed:
-            return
+        if self._starts_rollback():
+            ending = _Uninterrupted()
+            await ending.run(self._abandon())
+            ending.raise_cancelled()
+
+    async def _abandon(self) -> None:
+        """As ``UniTransaction._abandon``."""
         try:
-            if self._tx is not None:
+            if self._tx is not None and not await self._tx.is_completed():
                 await self._tx.rollback()
         finally:
-            self._rolled_back = True
-            self._detach_created_nodes()
-            self._pending_nodes.clear()
-            self._pending_edges.clear()
-
-    def _detach_created_nodes(self) -> None:
-        """Drop the ids and identity-map entries of nodes the rollback undid."""
-        identity_map = self._session._identity_map
-        for node in self._created_nodes:
-            if node._vid is not None:
-                key = (node.__class__.__label__, node._vid)
-                if identity_map.get(key) is node:
-                    del identity_map[key]
-            node._detach_session()
-        self._created_nodes.clear()
+            self._undo()
 
 
-class AsyncUniSession:
+class AsyncUniSession(_SessionCore):
     """
     Async session for interacting with the graph database.
 
@@ -200,11 +182,7 @@ class AsyncUniSession:
         self._db = db
         self._db_session = db.session()
         self._schema_gen = SchemaGenerator()
-        self._identity_map: WeakValueDictionary[tuple[str, int], UniNode] = (
-            WeakValueDictionary()
-        )
-        self._pending_new: list[UniNode] = []
-        self._pending_delete: list[UniNode] = []
+        self._init_core()
 
     async def __aenter__(self) -> AsyncUniSession:
         return self
@@ -216,11 +194,6 @@ class AsyncUniSession:
         exc_tb: TracebackType | None,
     ) -> None:
         self.close()
-
-    def close(self) -> None:
-        """Close the session and clear pending state."""
-        self._pending_new.clear()
-        self._pending_delete.clear()
 
     @property
     def db(self) -> uni_db.AsyncUni:
@@ -246,24 +219,6 @@ class AsyncUniSession:
     def query(self, model: type[NodeT]) -> AsyncQueryBuilder[NodeT]:
         """Create an async query builder for the given model."""
         return AsyncQueryBuilder(self, model)
-
-    def add(self, entity: UniNode) -> None:
-        """Add a new entity to be persisted (sync — just collects)."""
-        if entity.is_persisted:
-            raise SessionError(f"Entity {entity!r} is already persisted")
-        entity._session = self
-        self._pending_new.append(entity)
-
-    def add_all(self, entities: Sequence[UniNode]) -> None:
-        """Add multiple entities (sync — just collects)."""
-        for entity in entities:
-            self.add(entity)
-
-    def delete(self, entity: UniNode) -> None:
-        """Mark an entity for deletion (sync — just collects)."""
-        if not entity.is_persisted:
-            raise NotPersisted(entity)
-        self._pending_delete.append(entity)
 
     async def get(
         self,
@@ -315,7 +270,7 @@ class AsyncUniSession:
         return instance
 
     async def refresh(self, entity: UniNode) -> None:
-        """Refresh an entity's properties from the database."""
+        """As ``UniSession.refresh``."""
         if not entity.is_persisted:
             raise NotPersisted(entity)
 
@@ -323,22 +278,8 @@ class AsyncUniSession:
         cypher = f"MATCH (n:{label}) WHERE id(n) = $vid RETURN {_NODE_RETURN}"
         results = await self._db_session.query(cypher, {"vid": entity._vid})
 
-        if not results:
-            raise SessionError(f"Entity with vid={entity._vid} no longer exists")
-
-        props = _row_to_node_dict(results[0].to_dict())
-        if props is None:
-            raise SessionError(f"Entity with vid={entity._vid} no longer exists")
-        hints = _resolve_type_hints(type(entity))
-
-        for field_name in entity.get_property_fields():
-            if field_name in props:
-                value = props[field_name]
-                if field_name in hints:
-                    value = db_to_python_value(value, hints[field_name])
-                setattr(entity, field_name, value)
-
-        entity._mark_clean()
+        row = _row_to_node_dict(results[0].to_dict()) if results else None
+        self._reload(entity, row)
 
     async def commit(self) -> None:
         """Commit all pending changes as one database transaction.
@@ -348,63 +289,56 @@ class AsyncUniSession:
         once the transaction has committed, and on failure the transaction is
         rolled back, the error propagates unchanged and the pending changes are
         kept for another ``commit()``.
+
+        If the task is cancelled while the database commits, the outcome is
+        awaited and recorded, and the ``after_*`` hooks run, before
+        ``CancelledError`` is raised; an error a hook raised is its
+        ``__cause__``. Cancelled earlier, the commit is rolled back.
         """
-        to_create = list(self._pending_new)
-        to_update = [
-            entity
-            for entity in self._identity_map.values()
-            if entity.is_dirty and entity.is_persisted
-        ]
-        to_delete = list(self._pending_delete)
-
-        for entity in to_create:
-            run_hooks(entity, _BEFORE_CREATE)
-        for entity in to_update:
-            run_hooks(entity, _BEFORE_UPDATE)
-        for entity in to_delete:
-            run_hooks(entity, _BEFORE_DELETE)
-
-        created: list[tuple[UniNode, int | None]] = []
-        tx = await self._db_session.tx()
+        work = self._take_work()
+        if not work:
+            await self._db.flush()
+            return
         try:
-            for entity in to_create:
-                created.append((entity, await self._insert_node(entity, tx)))
-            for entity in to_update:
-                await self._write_update(entity, tx)
-            for entity in to_delete:
-                await self._write_delete(entity, tx)
-            await tx.commit()
+            tx = await self._db_session.tx()
         except BaseException:
-            if not await tx.is_completed():
-                await tx.rollback()
+            self._undo(work)
             raise
+        landing = _Uninterrupted()
+        try:
+            vids = [await self._insert_node(entity, tx) for entity in work.new]
+            for entity in work.changed:
+                await self._write_update(entity, tx)
+            for entity in work.deleted:
+                await self._write_delete(entity, tx)
+            await landing.run(tx.commit())
+        except BaseException as e:
+            self._undo(work)
+            await landing.run(self._roll_back(tx))
+            landing.raise_cancelled(e)
+            raise
+        self._settle(work, vids)
+        errors = self._run_after(work)
+        try:
+            await landing.run(self._db.flush())
+        except Exception as error:
+            errors.append(error)
+        raise_first(errors, landing.cancelled)
 
-        for entity, vid in created:
-            if vid is not None:
-                entity._attach_session(self, vid)
-                self._identity_map[(entity.__class__.__label__, vid)] = entity
-            run_hooks(entity, _AFTER_CREATE)
-            entity._mark_clean()
-        for entity in to_update:
-            run_hooks(entity, _AFTER_UPDATE)
-            entity._mark_clean()
-        for entity in to_delete:
-            self._forget_deleted(entity)
-            run_hooks(entity, _AFTER_DELETE)
-
-        self._pending_new.clear()
-        self._pending_delete.clear()
-        await self._db.flush()
+    @staticmethod
+    async def _roll_back(tx: uni_db.AsyncTransaction) -> None:
+        """Roll ``tx`` back, unless a failed commit has ended it."""
+        if not await tx.is_completed():
+            await tx.rollback()
 
     async def rollback(self) -> None:
-        """Discard all pending changes."""
-        for entity in self._pending_new:
-            entity._session = None
-        self._pending_new.clear()
-        self._pending_delete.clear()
-        for entity in list(self._identity_map.values()):
-            if entity.is_dirty:
+        """Discard all pending changes; as ``UniSession.rollback``."""
+        self._drop_pending()
+        for entity in list(self._changed.values()):
+            try:
                 await self.refresh(entity)
+            except _Gone:
+                self._forget(entity)
 
     async def transaction(self) -> AsyncUniTransaction:
         """Create an async transaction.
@@ -542,46 +476,41 @@ class AsyncUniSession:
         if not entities:
             return []
 
-        by_label: dict[str, list[UniNode]] = {}
-        for entity in entities:
-            label = entity.__class__.__label__
-            if label not in by_label:
-                by_label[label] = []
-            by_label[label].append(entity)
-
-        import uni_db
-
-        assigned: list[tuple[str, list[UniNode], list[int]]] = []
+        by_label = self._start_load(entities)
+        stored = _Work()
+        vids: list[int] = []
+        landing = _Uninterrupted()
+        landed = False
+        errors: list[Exception] = []
         try:
-            tx = await self._db_session.tx()
-            async with await tx.bulk_writer().build() as bw:
-                for label, group in by_label.items():
-                    for entity in group:
-                        run_hooks(entity, _BEFORE_CREATE)
-                    prop_dicts = [e.to_properties() for e in group]
-                    vids = await bw.insert_vertices(label, prop_dicts)
-                    assigned.append((label, group, vids))
-                await bw.commit()
-            await tx.commit()
-        except (
-            uni_db.UniBulkCommitIncompleteError,
-            uni_db.UniBulkCommitOutcomeUnknownError,
-        ):
-            # Committed, or possibly committed: never a retry-inviting
-            # BulkLoadError.
-            raise
-        except Exception as e:
-            raise BulkLoadError(f"Bulk insert failed: {e}") from e
+            async with await self._db_session.tx() as tx:
+                async with await tx.bulk_writer().build() as bw:
+                    for label, group in by_label.items():
+                        rows = self._load_rows(group)
+                        vids += await bw.insert_vertices(label, rows)
+                        stored.new += group
+                    await landing.run(bw.commit())
+                    landed = True
+                await landing.run(tx.commit())
+        except BaseException as e:
+            if not landed:
+                failure = self._undo_load(entities, e)
+                landing.raise_cancelled(failure)
+                if failure is e:
+                    raise
+                raise failure from e
+            if isinstance(e, asyncio.CancelledError):
+                landing.cancelled = e
+            elif isinstance(e, Exception):
+                errors.append(e)
+            else:
+                self._settle(stored, vids)
+                raise
 
-        all_vids: list[int] = []
-        for label, group, vids in assigned:
-            for entity, vid in zip(group, vids):
-                entity._attach_session(self, vid)
-                self._identity_map[(label, vid)] = entity
-                run_hooks(entity, _AFTER_CREATE)
-                entity._mark_clean()
-            all_vids.extend(vids)
-        return all_vids
+        self._settle(stored, vids)
+        errors += self._run_after(stored)
+        raise_first(errors, landing.cancelled)
+        return vids
 
     async def explain(self, cypher: str) -> Any:
         """Get the query execution plan."""
@@ -604,24 +533,22 @@ class AsyncUniSession:
     # ---- Internal methods ----
 
     @staticmethod
-    async def _insert_node(entity: UniNode, tx: uni_db.AsyncTransaction) -> int | None:
+    async def _insert_node(entity: UniNode, tx: uni_db.AsyncTransaction) -> int:
         """Write ``entity`` as a new vertex in ``tx`` and return its vid."""
         label = entity.__class__.__label__
         pairs, params = UniSession._node_property_params(entity.to_properties())
         props_str = ", ".join(f"{k}: ${p}" for k, p in pairs)
         cypher = f"CREATE (n:{label} {{{props_str}}}) RETURN id(n) as vid"
         results = await tx.query(cypher, params)
-        return cast(int, results[0]["vid"]) if results else None
+        return cast(int, results[0]["vid"])
 
     async def _create_node_in_tx(
         self, entity: UniNode, tx: uni_db.AsyncTransaction
     ) -> None:
         """As ``UniSession._create_node_in_tx``."""
-        run_hooks(entity, _BEFORE_CREATE)
+        self._start_create(entity)
         vid = await self._insert_node(entity, tx)
-        if vid is not None:
-            entity._attach_session(self, vid)
-            self._identity_map[(entity.__class__.__label__, vid)] = entity
+        self._track(entity, vid)
 
     async def _create_edge_in_tx(
         self,
@@ -647,7 +574,7 @@ class AsyncUniSession:
         label = entity.__class__.__label__
         hints = _resolve_type_hints(type(entity))
         dirty_props = {}
-        for name in entity._dirty:
+        for name in entity._writing or ():
             value = getattr(entity, name)
             if name in hints:
                 value = python_to_db_value(value, hints[name])
@@ -656,8 +583,11 @@ class AsyncUniSession:
             return
         pairs, params = UniSession._node_property_params(dirty_props)
         set_clause = ", ".join(f"n.{k} = ${p}" for k, p in pairs)
-        cypher = f"MATCH (n:{label}) WHERE id(n) = $vid SET {set_clause}"
-        await tx.execute(cypher, {"vid": entity._vid, **params})
+        cypher = (
+            f"MATCH (n:{label}) WHERE id(n) = $vid SET {set_clause} RETURN id(n) AS vid"
+        )
+        if not await tx.query(cypher, {"vid": entity._vid, **params}):
+            raise _Gone(entity)
 
     @staticmethod
     async def _write_delete(entity: UniNode, tx: uni_db.AsyncTransaction) -> None:
@@ -665,51 +595,6 @@ class AsyncUniSession:
         label = entity.__class__.__label__
         cypher = f"MATCH (n:{label}) WHERE id(n) = $vid DETACH DELETE n"
         await tx.execute(cypher, {"vid": entity._vid})
-
-    def _forget_deleted(self, entity: UniNode) -> None:
-        """Drop a committed deletion's identity-map entry and database ids."""
-        label = entity.__class__.__label__
-        vid = entity._vid
-        if vid is not None and (label, vid) in self._identity_map:
-            del self._identity_map[(label, vid)]
-        entity._vid = None
-        entity._uid = None
-        entity._session = None
-
-    def _result_to_model(
-        self,
-        data: dict[str, Any],
-        model: type[NodeT],
-    ) -> NodeT | None:
-        """Convert a query result row to a model instance (sync — pure dict processing)."""
-        if not data:
-            return None
-
-        data = dict(data)
-        data = run_class_hooks(model, _BEFORE_LOAD, data) or data
-
-        vid = data.pop("_id", None)
-        if vid is None:
-            vid = data.pop("_vid", None)
-        if vid is None:
-            vid = data.pop("vid", None)
-        if vid is not None and not isinstance(vid, int):
-            vid = int(vid)
-        data.pop("_label", None)
-
-        try:
-            instance = model.from_properties(data, vid=vid, session=self)
-        except PydanticValidationError as exc:
-            raise _unhydratable(model, vid, exc) from exc
-
-        if vid is not None:
-            existing = self._identity_map.get((model.__label__, vid))
-            if existing is not None:
-                return cast(NodeT, existing)
-            self._identity_map[(model.__label__, vid)] = instance
-
-        run_hooks(instance, _AFTER_LOAD)
-        return instance
 
     def _load_relationship(
         self,

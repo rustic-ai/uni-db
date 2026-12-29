@@ -217,7 +217,7 @@ pub async fn acquire_local(dir: &Path, grace: Duration) -> Result<LocalDirLock> 
     use std::io::{Read, Seek, Write};
     std::fs::create_dir_all(dir)?;
     let path = dir.join(LOCK_FILE);
-    let deadline = std::time::Instant::now() + grace;
+    let deadline = std::time::Instant::now() + uni_common::deadline::bounded_wait(grace);
     loop {
         let mut file = std::fs::OpenOptions::new()
             .read(true)
@@ -379,7 +379,7 @@ impl RemoteLease {
         let mut state = self.state.lock().await;
         for _ in 0..2 {
             let mut next = state.0.clone();
-            next.expires_at_ms = now_ms() + ttl_ms(&self.settings);
+            next.expires_at_ms = now_ms().saturating_add(ttl_ms(&self.settings));
             let opts: PutOptions = PutMode::Update(state.1.clone()).into();
             match self
                 .store
@@ -543,7 +543,8 @@ pub async fn acquire_remote(
     fence: Arc<WriteFence>,
 ) -> Result<Arc<RemoteLease>> {
     let path = ObjPath::from(LEASE_PATH);
-    let deadline = std::time::Instant::now() + settings.acquire_grace;
+    let deadline =
+        std::time::Instant::now() + uni_common::deadline::bounded_wait(settings.acquire_grace);
     let unsupported = |e: object_store::Error| -> anyhow::Error {
         LeaseUnsupported {
             store: store_name.to_string(),
@@ -561,7 +562,7 @@ pub async fn acquire_remote(
             host: host_name(),
             pid: std::process::id(),
             epoch: 1,
-            expires_at_ms: now_ms() + ttl_ms(&settings),
+            expires_at_ms: now_ms().saturating_add(ttl_ms(&settings)),
             released: false,
         };
         let current = read_lease(&store, &path).await?;

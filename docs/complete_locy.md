@@ -871,13 +871,35 @@ DERIVE (a)-[:RISK_LINK {score: risk, detected_at: datetime()}]->(b)
 DERIVE (a)-[:A]->(b), (b)-[:B]->(c)
 ```
 
+A property map is evaluated for each matched row and may read any variable of the rule body, its ALONG values and `$params`.
+
+**Clauses.** Each clause of a rule derives through its own head, so a rule of two DERIVE clauses writes what two rules of one clause each write. A YIELD clause of the same rule writes nothing.
+
+**Endpoints.** An endpoint without `NEW` names a node the body binds. Labels and properties written on it are ignored: `(a:Seen {at: 1})-[:X]->(b)` sets nothing on `a`. Set them with a Cypher command. An endpoint the body does not bind, or binds to something other than a node, is refused.
+
+**No groups, no ranking.** A DERIVE head declares no KEY, so the DERIVE command refuses a rule whose DERIVE clause has FOLD, REQUIRE, a post-FOLD WHERE or BEST BY, or whose clauses have different PRIORITY values. It writes nothing then. State them in a YIELD rule and derive from it:
+
+```
+CREATE RULE big AS
+    MATCH (a:Account)-[t:TRANSFER]->(b:Account)
+    FOLD total = SUM(t.amount)
+    REQUIRE total > 1000
+    YIELD KEY a, KEY b, total
+
+CREATE RULE link AS
+    MATCH (a:Account) WHERE a IS big TO b
+    DERIVE (a)-[:LARGE_FLOW]->(b)
+
+DERIVE link
+```
+
 ## 10.2 NEW Node Creation (Skolem Nodes)
 
 ```
 DERIVE (NEW category:Category {name: a.type})<-[:BELONGS_TO]-(a)
 ```
 
-`NEW` marks a node as newly created. A fresh node is created per unique combination of labels and properties.
+`NEW` marks a node as newly created. One node is created per matched row and per pattern: a variable marked `NEW` in two patterns of one head makes two nodes, with the same `_skolem_id`, and a pattern that names it without `NEW` is refused, since a `NEW` node is known only in the pattern that creates it.
 
 ### Wardedness Constraint
 
@@ -1151,7 +1173,7 @@ After a write, the facts are derived again when the next command that reads them
 
 Before this, every command read the facts derived before the first command ran: a `QUERY` after a `DERIVE` in the same program answered without the derived edges, while a Cypher read after it saw them, and a Cypher write ahead of the program's first `DERIVE` failed with "Mutation context not set".
 
-> **Expression limitation:** WHERE filters in commands use `eval_expr()` (a lightweight row-level evaluator), not DataFusion. Expression functions like `similar_to()` are limited to pure vector cosine — no auto-embed, FTS, or multi-source fusion. Rule WHERE clauses (Phase 1) have full DataFusion expression support.
+> **Expression limitation:** WHERE filters in commands use a lightweight row-level evaluator, not DataFusion. `$name` reads the program's parameter in all of them, never a column of the same name. Expression functions like `similar_to()` are limited to pure vector cosine — no auto-embed, FTS, or multi-source fusion. Rule WHERE clauses (Phase 1) have full DataFusion expression support.
 
 ## 13.2 QUERY (Goal-Directed Evaluation)
 
@@ -2444,7 +2466,7 @@ struct ExplainRule { rule_name: QualifiedName, where_expr: Option<Expr>, return_
 
 ## Appendix D: TCK Coverage Map
 
-**76 feature files, 583 scenarios** covering all Locy features.
+**76 feature files, 586 scenarios** covering all Locy features.
 
 ### Core Evaluation
 

@@ -45,28 +45,13 @@ use uni_cypher::ast::Expr;
 use uni_cypher::locy_ast::{
     DeriveClause, LocyExpr, RuleCondition, RuleDefinition, RuleOutput, resolve_yield_column_names,
 };
+use uni_cypher::visit::{reads_of, unbound_name};
 
 use super::errors::LocyCompileError;
 use super::modules::{self, ModuleContext};
 use super::warded::extract_pattern_variables;
 use crate::binding_plan::{ClauseBindingPlan, Exposure, VarSource};
 use crate::types::CompiledRule;
-
-/// The variables an expression reads from its enclosing scope.
-///
-/// Variables bound inside a comprehension, quantifier, `reduce`, pattern
-/// comprehension or subquery are local to it and are not returned.
-pub(crate) fn free_variables(expr: &Expr) -> Vec<String> {
-    fn walk(expr: &Expr, out: &mut Vec<String>) {
-        if let Expr::Variable(v) = expr {
-            out.push(v.clone());
-        }
-        expr.for_each_child_in_scope(&mut |child| walk(child, out));
-    }
-    let mut out = Vec::new();
-    walk(expr, &mut out);
-    out
-}
 
 /// Checks every rule's expressions; see the module documentation.
 ///
@@ -302,27 +287,28 @@ fn check_clause(
 
     for slot in &slots {
         for expr in &slot.exprs {
-            for variable in free_variables(expr) {
-                if slot.visible.contains(&variable) {
-                    continue;
-                }
-                if variable == "prev" && !pattern_vars.contains("prev") {
-                    return Err(LocyCompileError::PrevOutsideAlong {
-                        rule: rule.to_string(),
-                        slot: slot.name.to_string(),
-                    });
-                }
-                if closed {
-                    let mut available: Vec<String> = slot.visible.iter().cloned().collect();
-                    available.sort();
-                    return Err(LocyCompileError::UnboundVariable {
-                        rule: rule.to_string(),
-                        slot: slot.name.to_string(),
-                        variable,
-                        available,
-                    });
-                }
+            // An open scope may hold any name but `prev`.
+            let refused = |name: &str| {
+                !slot.visible.contains(name)
+                    && (closed || (name == "prev" && !pattern_vars.contains("prev")))
+            };
+            let Some(variable) = unbound_name(expr, |name| !refused(name)) else {
+                continue;
+            };
+            if variable == "prev" && !pattern_vars.contains("prev") {
+                return Err(LocyCompileError::PrevOutsideAlong {
+                    rule: rule.to_string(),
+                    slot: slot.name.to_string(),
+                });
             }
+            let mut available: Vec<String> = slot.visible.iter().cloned().collect();
+            available.sort();
+            return Err(LocyCompileError::UnboundVariable {
+                rule: rule.to_string(),
+                slot: slot.name.to_string(),
+                variable,
+                available,
+            });
         }
     }
     Ok(())
@@ -343,7 +329,5 @@ fn collect_cypher_parts<'a>(expr: &'a LocyExpr, out: &mut Vec<&'a Expr>) {
 }
 
 fn mentions_any(expr: &Expr, names: &HashSet<&str>) -> bool {
-    free_variables(expr)
-        .iter()
-        .any(|v| names.contains(v.as_str()))
+    !reads_of(expr, names.iter().copied()).is_empty()
 }

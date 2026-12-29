@@ -457,3 +457,143 @@ async fn scope_check_no_scope_failure_reaches_the_planner() -> Result<()> {
     );
     Ok(())
 }
+
+/// A DERIVE keeps the rows a subquery admits, which reads what the `IS`
+/// references bind: a node, a value, a relationship of the MATCH, a parameter.
+///
+/// DERIVE evaluates its rule row by row, where a subquery has no graph to
+/// read, so such a condition is asked of the graph.
+///
+/// The paths of two steps are a1-b1-a2, a1-b2-a3, a2-b2-a3 and b1-a2-b2. Of
+/// their ends, a2 has one relationship onward (w 5), b2 one (w 3), a3 none.
+#[tokio::test]
+async fn scope_check_derive_asks_the_graph_for_a_late_subquery() -> Result<()> {
+    const SETUP: &str = "CREATE (a1:N {n: 'a1'}), (a2:N {n: 'a2'}), (a3:N {n: 'a3'}), \
+         (b1:N {n: 'b1'}), (b2:N {n: 'b2'}), (a1)-[:R {w: 1}]->(b1), \
+         (b1)-[:R {w: 2}]->(a2), (a1)-[:R {w: 3}]->(b2), (b2)-[:R {w: 3}]->(a3), \
+         (a2)-[:R {w: 5}]->(b2)";
+    const RULES: &str = "CREATE RULE e AS MATCH (x)-[:R]->(y) YIELD KEY x, KEY y\n\
+         CREATE RULE s AS MATCH (x:N {n: 'a2'})-[r:R]->() YIELD KEY x, r.w AS w\n";
+    let cases: [(&str, &[&str]); 7] = [
+        ("NOT EXISTS { (y)-[:R]->() }", &["a1a3", "a2a3"]),
+        ("EXISTS { MATCH (y)-[:R]->(q) }", &["a1a2", "b1b2"]),
+        ("size([(y)-[:R]->(q) | q.n]) = 1", &["a1a2", "b1b2"]),
+        // From a1-b1-a2: 5 > 1 + 3. From b1-a2-b2: not 3 > 2 + 3.
+        (
+            "EXISTS { MATCH (y)-[q:R]->() WHERE q.w > r.w + 3 }",
+            &["a1a2"],
+        ),
+        ("EXISTS { MATCH (y)-[q:R]->() WHERE q.w = $p }", &["b1b2"]),
+        // Only a2 has a fact of `s`, with the value 5.
+        (
+            "y IS s TO v, EXISTS { MATCH (y)-[q:R]->() WHERE q.w = v }",
+            &["a1a2"],
+        ),
+        (
+            "y IS s TO v, EXISTS { MATCH (y)-[q:R]->() WHERE q.w < v }",
+            &[],
+        ),
+    ];
+    let db = Uni::in_memory().build().await?;
+    let session = db.session();
+    let tx = session.tx().await?;
+    tx.execute(SETUP).await?;
+    tx.commit().await?;
+
+    let mut failures = Vec::new();
+    for (filter, expected) in cases {
+        let program = format!(
+            "{RULES}CREATE RULE t AS MATCH (x)-[r:R]->(m) WHERE m IS e TO y, {filter} \
+             DERIVE (x)-[:X]->(y)\n\
+             DERIVE t"
+        );
+        let tx = session.tx().await?;
+        if let Err(e) = tx.locy_with(&program).param("p", 3i64).run().await {
+            failures.push(format!("{filter}: {e:#}"));
+            tx.rollback();
+            continue;
+        }
+        let written = tx
+            .query("MATCH (x)-[:X]->(y) RETURN x.n + y.n AS v ORDER BY v")
+            .await?;
+        let mut pairs = Vec::new();
+        for row in written.rows() {
+            pairs.push(row.get::<String>("v")?);
+        }
+        if pairs != expected {
+            failures.push(format!("{filter}: expected {expected:?}, got {pairs:?}"));
+        }
+        tx.rollback();
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+/// `a1 -> b1 -> a2 -> b2 -> a3` and `a1 -> b2`: two steps lead from `a1` to
+/// `a2` and `a3`, from `a2` to `a3` and from `b1` to `b2`; only `a3` has no way
+/// on.
+const TWO_STEPS: &str = "CREATE (a1:N {n: 'a1'}), (a2:N {n: 'a2'}), (a3:N {n: 'a3'}), \
+     (b1:N {n: 'b1'}), (b2:N {n: 'b2'}), (a1)-[:R]->(b1), (a1)-[:R]->(b2), \
+     (a2)-[:R]->(b2), (b2)-[:R]->(a3), (b1)-[:R]->(a2)";
+
+const STEP: &str = "CREATE RULE e AS MATCH (x)-[:R]->(y) YIELD KEY x, KEY y\n";
+
+/// A filter over a variable that `IS .. TO y` binds runs once it is bound,
+/// also where only a subquery or a comprehension names the variable.
+#[tokio::test]
+async fn scope_check_a_subquery_waits_for_the_variables_it_reads() -> Result<()> {
+    const ON: &[&str] = &["x=a1 y=a2", "x=b1 y=b2"];
+    const END: &[&str] = &["x=a1 y=a3", "x=a2 y=a3"];
+    let mut cases = Vec::new();
+    for (filter, rows) in [
+        ("y.n <> 'a3'", ON),
+        ("EXISTS { (y)-[:R]->() }", ON),
+        ("COUNT { (y)-[:R]->() } > 0", ON),
+        ("size([(y)-[:R]->(z) | z.n]) > 0", ON),
+        ("size(COLLECT { MATCH (y)-[:R]->(z) RETURN z.n }) > 0", ON),
+        ("NOT EXISTS { (y)-[:R]->() }", END),
+        ("COUNT { (y)-[:R]->() } = 0", END),
+    ] {
+        for body in [
+            format!("m IS e TO y, {filter}"),
+            format!("{filter}, m IS e TO y"),
+        ] {
+            cases.push((
+                filter,
+                TWO_STEPS,
+                format!(
+                    "{STEP}CREATE RULE t AS MATCH (x)-[:R]->(m) WHERE {body} YIELD KEY x, KEY y\n\
+                     QUERY t RETURN x.n AS x, y.n AS y"
+                ),
+                Expect::Rows(rows),
+            ));
+        }
+    }
+    check_all(cases).await
+}
+
+/// The relationships a `DERIVE` writes are those of the rule's facts.
+#[tokio::test]
+async fn scope_check_derive_writes_what_the_subquery_admits() -> Result<()> {
+    for filter in ["y.n <> 'a3'", "EXISTS { (y)-[:R]->() }"] {
+        let db = Uni::in_memory().build().await?;
+        db.session().run(TWO_STEPS).await?;
+        let program = format!(
+            "{STEP}CREATE RULE t AS MATCH (x)-[:R]->(m) WHERE m IS e TO y, {filter} \
+             DERIVE (x)-[:X]->(y)\n\
+             DERIVE t"
+        );
+        let tx = db.session().tx().await?;
+        tx.locy(&program).await?;
+        let written = tx
+            .query("MATCH (x)-[:X]->(y) RETURN x.n + y.n AS v ORDER BY v")
+            .await?;
+        let mut pairs = Vec::new();
+        for row in written.rows() {
+            pairs.push(row.get::<String>("v")?);
+        }
+        assert_eq!(pairs, ["a1a2", "b1b2"], "{filter}");
+        tx.rollback();
+    }
+    Ok(())
+}

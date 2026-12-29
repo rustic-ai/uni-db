@@ -318,10 +318,6 @@ impl StorageBackend for ReadCutBackend {
             .await
     }
 
-    async fn recover_staging(&self, table_name: &str) -> Result<()> {
-        self.inner.recover_staging(table_name).await
-    }
-
     fn invalidate_cache(&self, table_name: &str) {
         self.inner.invalidate_cache(table_name);
     }

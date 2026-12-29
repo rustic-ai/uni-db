@@ -1,12 +1,14 @@
 pub mod algo_registry_dispatch;
 pub mod algorithm_graph_ref_native;
 pub mod config_refusal;
+pub mod cut_answers;
 pub mod deep_graphs;
 pub mod graph_compute_epochs;
 pub mod graph_compute_l0_ladder;
 pub mod graph_compute_pagerank;
 pub mod host_query_scopes;
 pub mod named_projection;
+pub mod option_ranges;
 pub mod pregel_algos;
 pub mod projection_contract;
 pub mod reachability_provider;

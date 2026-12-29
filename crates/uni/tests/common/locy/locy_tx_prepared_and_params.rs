@@ -349,3 +349,44 @@ async fn session_params_reach_locy_programs() -> Result<()> {
     assert_eq!(query_values(&overridden), vec![Value::Int(2)]);
     Ok(())
 }
+
+/// `$w` is the parameter `w`, never the fact's column `w`.
+///
+/// openCypher keeps parameters and variables apart, so of the facts 5 and 7
+/// only 7 equals `$w` = 7, and a returned `$w` is 7.
+#[tokio::test]
+async fn a_parameter_is_never_a_column() -> Result<()> {
+    const PROGRAM: &str = "CREATE RULE y AS MATCH (a:A)-[e:E]->(:B) YIELD KEY a, e.w AS w\n\
+        QUERY y WHERE w = $w RETURN w AS v, $w AS p";
+    let db = Uni::in_memory().build().await?;
+    let seed = db.session().tx().await?;
+    seed.execute("CREATE (:A)-[:E {w: 5}]->(:B), (:A)-[:E {w: 7}]->(:B)")
+        .await?;
+    seed.commit().await?;
+
+    let session = db.session();
+    let tx = session.tx().await?;
+    let results = [
+        (
+            "session",
+            session.locy_with(PROGRAM).param("w", 7).run().await?,
+        ),
+        ("tx", tx.locy_with(PROGRAM).param("w", 7).run().await?),
+        (
+            "prepared",
+            session
+                .prepare_locy(PROGRAM)
+                .await?
+                .execute(&[("w", Value::Int(7))])
+                .await?,
+        ),
+    ];
+    tx.rollback();
+    for (what, result) in &results {
+        let rows = result.rows().expect("the QUERY's rows");
+        assert_eq!(rows.len(), 1, "{what}: {rows:?}");
+        assert_eq!(rows[0].get("v"), Some(&Value::Int(7)), "{what}");
+        assert_eq!(rows[0].get("p"), Some(&Value::Int(7)), "{what}");
+    }
+    Ok(())
+}

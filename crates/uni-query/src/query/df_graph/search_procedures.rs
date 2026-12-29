@@ -478,8 +478,6 @@ fn shadow_count(
 /// only a *candidate generator*; the exact MaxSim re-rank picks the true top-k,
 /// so we pull a few times `k` to preserve recall.
 pub(crate) const MULTIVECTOR_OVER_FETCH: usize = 4;
-/// Hard cap on the number of candidates re-scored in-process, bounding CPU.
-const MULTIVECTOR_MAX_CANDIDATES: usize = 1000;
 
 /// First-stage native multi-vector (ColBERT / MaxSim) retrieval **with L0
 /// visibility**.
@@ -527,9 +525,7 @@ pub(crate) async fn multivector_rerank(
     //    tombstoned or filtered out, or re-scored lower against its new
     //    tokens. Fetching that many more keeps `retrieval_k` unaffected flushed
     //    candidates; a fixed over-fetch returned too few rows, or none, when
-    //    the best matches had unflushed changes. The cap on candidates below
-    //    must not bound this number: with that many unflushed changes to the
-    //    best matches, every hit would be one of them.
+    //    the best matches had unflushed changes.
     let fetch_k = retrieval_k.saturating_add(shadow_count(&l0_live, &tombstoned, &excluded));
 
     // 2. Candidate generation over flushed/indexed data.
@@ -583,8 +579,7 @@ pub(crate) async fn multivector_rerank(
     };
 
     // 3. Union(Lance, L0) minus tombstoned and filtered-out, deduped. The hits
-    //    that are live in L0 are left to the second loop, so that they take no
-    //    place under the cap.
+    //    that are live in L0 are left to the second loop.
     let mut seen: std::collections::HashSet<Vid> = std::collections::HashSet::new();
     let mut candidates: Vec<Vid> = Vec::new();
     let buffered: std::collections::HashSet<Vid> = l0_live.iter().copied().collect();
@@ -597,26 +592,9 @@ pub(crate) async fn multivector_rerank(
             candidates.push(*vid);
         }
     }
-    // The cap bounds the flushed candidates only, and before the L0 rows are
-    // added. Lance returns its hits best first, so truncating them sheds the
-    // weakest; the L0 rows are unranked until the re-score below, and capping
-    // the union dropped an arbitrary share of them — the best matches
-    // included — once a label had about a thousand unflushed rows. The dense
-    // and sparse paths score every unflushed row too.
-    //
-    // On a fork the candidate set is the full branch scan (incl. inherited
-    // rows) unordered, so truncating would silently drop recall — score them
-    // all (brute-force).
-    if storage.fork_scope().is_none() && candidates.len() > MULTIVECTOR_MAX_CANDIDATES {
-        // Reached when the caller's own `retrieval_k` exceeds the cap, or when
-        // many of the unflushed rows hid no hit. Count what was dropped so that
-        // is visible in production rather than only in review (#233).
-        metrics::counter!("uni_multivector_candidates_truncated_total")
-            .increment((candidates.len() - MULTIVECTOR_MAX_CANDIDATES) as u64);
-        for vid in candidates.drain(MULTIVECTOR_MAX_CANDIDATES..) {
-            seen.remove(&vid);
-        }
-    }
+    // Every hit is scored, however many the caller asked for: `retrieval_k` is
+    // the caller's `k` times its `over_fetch`, and a fixed cap here returned
+    // fewer than `k` rows.
     for vid in l0_live {
         if !tombstoned.contains(&vid) && !excluded.contains(&vid) && seen.insert(vid) {
             candidates.push(vid);

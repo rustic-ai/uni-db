@@ -393,6 +393,7 @@ pub fn make_progress_callback(
     let wrapper = PyProgressWrapper { py_obj: cb };
     move |progress: ::uni_db::api::bulk::BulkProgress| {
         Python::attach(|py| {
+            let _callback = uni_plugin_pyo3::callback::enter();
             let py_progress = crate::types::BulkProgress {
                 phase: format!("{:?}", progress.phase),
                 rows_processed: progress.rows_processed,
@@ -1043,6 +1044,7 @@ pub fn locy_result_to_py(py: Python, result: uni_db::locy::LocyResult) -> PyResu
     dict.set_item("derived", derived_dict)?;
     // Every warning, the left-out rules' derivation's included (it ran above).
     let warnings = result.warnings().to_vec();
+    dict.set_item("notices", result.notices())?;
 
     // stats
     let stats = crate::types::LocyStats {
@@ -1224,6 +1226,7 @@ pub fn locy_result_to_py_class(
     // Capture before the by-value field moves below — `timed_out()`
     // borrows `&result`, which would conflict afterwards.
     let timed_out = result.timed_out();
+    let notices = pyo3::types::PyList::new(py, result.notices())?;
     // The rules the evaluation derived now; the ones it left out (under the
     // default goal-directed mode) are derived on the first `derived` access.
     let lazy = result.lazy_derived().cloned();
@@ -1284,6 +1287,7 @@ pub fn locy_result_to_py_class(
         stats: stats.into_py_any(py)?,
         command_results: cmd_list.into(),
         warnings: warn_list.into(),
+        notices: notices.into(),
         compile_warnings: compile_warn_list,
         approximate_groups: approx_dict.into(),
         derived_fact_set,

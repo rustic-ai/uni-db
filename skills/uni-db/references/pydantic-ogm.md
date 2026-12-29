@@ -1,6 +1,6 @@
 # uni-pydantic OGM Reference
 
-**Package:** `uni-pydantic` v7.0.1 — Pydantic v2 Object-Graph Mapping for Uni.
+**Package:** `uni-pydantic` v7.0.2 — Pydantic v2 Object-Graph Mapping for Uni.
 
 ---
 
@@ -257,7 +257,7 @@ class UniSession:
     def load_schema(self, path: str) -> None
 ```
 
-**Key behaviors:** `add()` stages only; `commit()` persists creates + auto-detected updates + deletes in ONE transaction (all or nothing; `before_*` hooks run first, `after_*` hooks only after it commits; on failure the error is re-raised and the pending changes are kept for a retry). `get(Model, vid=..., email=...)` looks up by VID, UID, or keyword property. `bulk_add()` uses `tx.bulk_writer()` for throughput (auto-embedding runs, so an `embedding` index config needs a Xervo runtime or a supplied vector). `cypher(query, result_type=Person)` hydrates raw Cypher results.
+**Key behaviors:** `add()` stages only; `commit()` persists creates + auto-detected updates + deletes in ONE transaction (all or nothing; `before_*` hooks run first, `after_*` hooks only after it commits; on failure the error is re-raised and the pending changes are kept for a retry; an error of an `after_*` hook is raised after all of them ran, with the data stored). `get(Model, vid=..., email=...)` looks up by VID, UID, or keyword property. `bulk_add()` uses `tx.bulk_writer()` for throughput (auto-embedding runs, so an `embedding` index config needs a Xervo runtime or a supplied vector). `cypher(query, result_type=Person)` hydrates raw Cypher results.
 
 ### AsyncUniSession
 

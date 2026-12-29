@@ -32,8 +32,8 @@
 use crate::query::df_graph::GraphExecutionContext;
 use crate::query::df_graph::bitmap::{EidFilter, VidFilter};
 use crate::query::df_graph::common::{
-    EdgeAppendCtx, EntityPropertyCache, append_edge_to_struct_with, append_node_to_struct_with,
-    append_traversed_edge, arrow_err, build_edge_list_field, build_node_list_field,
+    EdgeAppendCtx, EntityPropertyCache, append_bound_path, append_node_to_struct_with,
+    append_traversed_edge, arrow_err, as_paths, build_edge_list_field, build_node_list_field,
     build_path_struct_field, column_as_vid_array, compute_plan_properties, exec_err,
     is_flat_column, labels_data_type, new_edge_list_builder, new_node_list_builder,
     owner_of_engine_column,
@@ -89,92 +89,6 @@ fn path_entities(expansions: &[ExpansionRecord]) -> (Vec<Vid>, Vec<Eid>) {
     (vids, eids)
 }
 
-/// Prepend nodes and edges from an existing path struct column into builders.
-///
-/// Used when a VLP extends a path that was partially built by a prior `BindFixedPath`.
-/// Reads the nodes and relationships from the existing path at `row_idx` and appends
-/// them to the provided builders. The caller should then skip the first VLP node
-/// (which is the junction point already present in the existing path).
-/// Deliberately does not use `append_traversed_edge`: the endpoints here are
-/// already stored in the source path's Arrow columns, so re-deriving them
-/// through the adjacency probe would be strictly more work for the same answer.
-fn prepend_existing_path(
-    existing_path: &arrow_array::StructArray,
-    row_idx: usize,
-    nodes_builder: &mut arrow_array::builder::ListBuilder<arrow_array::builder::StructBuilder>,
-    rels_builder: &mut arrow_array::builder::ListBuilder<arrow_array::builder::StructBuilder>,
-    query_ctx: &uni_store::runtime::context::QueryContext,
-    prop_cache: Option<&EntityPropertyCache>,
-) {
-    // Read existing nodes
-    let nodes_list = existing_path
-        .column(0)
-        .as_any()
-        .downcast_ref::<arrow_array::ListArray>()
-        .unwrap();
-    let node_values = nodes_list.value(row_idx);
-    let node_struct = node_values
-        .as_any()
-        .downcast_ref::<arrow_array::StructArray>()
-        .unwrap();
-    let vid_col = node_struct
-        .column(0)
-        .as_any()
-        .downcast_ref::<UInt64Array>()
-        .unwrap();
-    for i in 0..vid_col.len() {
-        append_node_to_struct_with(
-            nodes_builder.values(),
-            Vid::from(vid_col.value(i)),
-            query_ctx,
-            prop_cache,
-        );
-    }
-
-    // Read existing edges
-    let rels_list = existing_path
-        .column(1)
-        .as_any()
-        .downcast_ref::<arrow_array::ListArray>()
-        .unwrap();
-    let edge_values = rels_list.value(row_idx);
-    let edge_struct = edge_values
-        .as_any()
-        .downcast_ref::<arrow_array::StructArray>()
-        .unwrap();
-    let eid_col = edge_struct
-        .column(0)
-        .as_any()
-        .downcast_ref::<UInt64Array>()
-        .unwrap();
-    let type_col = edge_struct
-        .column(1)
-        .as_any()
-        .downcast_ref::<arrow_array::StringArray>()
-        .unwrap();
-    let src_col = edge_struct
-        .column(2)
-        .as_any()
-        .downcast_ref::<UInt64Array>()
-        .unwrap();
-    let dst_col = edge_struct
-        .column(3)
-        .as_any()
-        .downcast_ref::<UInt64Array>()
-        .unwrap();
-    for i in 0..eid_col.len() {
-        append_edge_to_struct_with(
-            rels_builder.values(),
-            Eid::from(eid_col.value(i)),
-            type_col.value(i),
-            src_col.value(i),
-            dst_col.value(i),
-            query_ctx,
-            prop_cache,
-        );
-    }
-}
-
 /// Resolve edge property Arrow type, falling back to `LargeBinary` (CypherValue) for
 /// schemaless properties. Unlike vertex properties, schemaless edge properties must
 /// preserve original JSON value types (int, float, etc.) since edge types commonly
@@ -221,9 +135,10 @@ type VarLengthExpansion = (usize, Vid, usize, Vec<Vid>, Vec<Eid>);
 /// Build the `path` StructArray (`nodes` + `relationships` lists) for a
 /// variable-length traversal batch.
 ///
-/// `existing_path` is the incoming path column when a prior `BindFixedPath`
-/// already bound the variable; its prefix is prepended and the VLP's first node
-/// (the junction point) is skipped.
+/// `existing_path` is the path column of the expanded rows when an earlier step
+/// of the pattern bound the variable: each path goes on from it, and its last
+/// node is the first this step walked. A row without a path has none to go on
+/// from, so its path stays null.
 ///
 /// `fixed_type_name` supplies the relationship type name for every edge; pass
 /// `None` to resolve each edge's type individually through the L0 visibility
@@ -249,35 +164,28 @@ fn build_vlp_path_column(
     let mut path_validity = Vec::with_capacity(expansions.len());
 
     for (row_out_idx, (_, _, _, node_path, edge_path)) in expansions.iter().enumerate() {
-        if node_path.is_empty() && edge_path.is_empty() {
+        let unmatched = node_path.is_empty() && edge_path.is_empty();
+        if unmatched || existing_path.is_some_and(|path| path.is_null(row_out_idx)) {
             nodes_builder.append(false);
             rels_builder.append(false);
             path_validity.push(false);
             continue;
         }
 
-        // Prepend existing path prefix if extending
-        let skip_first_vlp_node = if let Some(existing) = existing_path {
-            if !existing.is_null(row_out_idx) {
-                prepend_existing_path(
-                    existing,
-                    row_out_idx,
-                    &mut nodes_builder,
-                    &mut rels_builder,
-                    &query_ctx,
-                    prop_cache,
-                );
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        // Append VLP nodes (skip first if extending — it's the junction point)
-        let start_idx = if skip_first_vlp_node { 1 } else { 0 };
-        for vid in &node_path[start_idx..] {
+        let mut walked = node_path.as_slice();
+        if let Some(existing) = existing_path
+            && let Some((junction, rest)) = node_path.split_first()
+        {
+            append_bound_path(
+                existing,
+                row_out_idx,
+                *junction,
+                &mut nodes_builder,
+                &mut rels_builder,
+            )?;
+            walked = rest;
+        }
+        for vid in walked {
             append_node_to_struct_with(nodes_builder.values(), *vid, &query_ctx, prop_cache);
         }
         nodes_builder.append(true);
@@ -5156,6 +5064,12 @@ struct GraphVariableLengthTraverseExecData {
 /// is rare enough that threading a flag through the plan is not worth it.
 pub const DEFAULT_MAX_HOPS: usize = 100;
 
+/// The repetitions the planner supplies for a quantified path pattern without
+/// an upper bound: as many as fit in [`DEFAULT_MAX_HOPS`], and at least one.
+pub(crate) fn default_repetitions(hops_per_repetition: usize) -> usize {
+    (DEFAULT_MAX_HOPS / hops_per_repetition).max(1)
+}
+
 /// Safety cap for predecessor pool size.
 const MAX_PRED_POOL_SIZE: usize = 2_000_000;
 
@@ -5307,7 +5221,9 @@ impl GraphVariableLengthTraverseExecData {
     /// `MATCH p=(a)-[:R*]->(b)` with 100 paths, a longest length of 100, and an
     /// empty warnings list.
     fn warn_unstated_hop_bound(&self, frontier: usize) {
-        if self.max_hops == DEFAULT_MAX_HOPS {
+        // Three steps repeat 33 times by default, which is 99 hops.
+        let steps = self.nfa.hops_per_repetition();
+        if self.max_hops == default_repetitions(steps) * steps {
             warn_default_hop_bound(&self.graph_ctx, frontier);
         } else if self.nfa.is_at_hop_limit() {
             warn_hop_limit(&self.graph_ctx, self.max_hops, frontier);
@@ -6569,18 +6485,14 @@ impl GraphVariableLengthTraverseStream {
 
         // Add path variable column if bound.
         // For named paths, we output a Path struct with nodes and relationships arrays.
-        // If a path column already exists in input (from a prior BindFixedPath), extend it
-        // rather than building from scratch.
+        // A path column in the input, from an earlier step, is gone on from.
         if let Some(path_var_name) = &self.exec.path_variable {
             let existing_path_col_idx = input
                 .schema()
                 .column_with_name(path_var_name)
                 .map(|(idx, _)| idx);
-            // Clone the Arc so we can read existing path without borrowing `columns`
             let existing_path_arc = existing_path_col_idx.map(|idx| columns[idx].clone());
-            let existing_path = existing_path_arc
-                .as_ref()
-                .and_then(|arc| arc.as_any().downcast_ref::<arrow_array::StructArray>());
+            let existing_path = existing_path_arc.as_deref().map(as_paths).transpose()?;
 
             let path_struct = build_vlp_path_column(
                 expansions,
@@ -7829,17 +7741,14 @@ impl GraphVariableLengthTraverseMainStream {
         }
 
         // Add path variable column if bound.
-        // If a path column already exists in input (from a prior BindFixedPath), extend it
-        // rather than building from scratch.
+        // A path column in the input, from an earlier step, is gone on from.
         if let Some(path_var_name) = &self.path_variable {
             let existing_path_col_idx = batch
                 .schema()
                 .column_with_name(path_var_name)
                 .map(|(idx, _)| idx);
             let existing_path_arc = existing_path_col_idx.map(|idx| columns[idx].clone());
-            let existing_path = existing_path_arc
-                .as_ref()
-                .and_then(|arc| arc.as_any().downcast_ref::<arrow_array::StructArray>());
+            let existing_path = existing_path_arc.as_deref().map(as_paths).transpose()?;
 
             let type_names_str = self.type_names.join("|");
             let path_struct = build_vlp_path_column(

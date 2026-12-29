@@ -2198,7 +2198,13 @@ fn parse_range_bound(pair: &Pair<Rule>) -> Result<u32, ParseError> {
             val
         )));
     }
-    Ok(val as u32)
+    // Cut to its low 32 bits, `*4294967296..` matched from length 0 on.
+    u32::try_from(val).map_err(|_| {
+        ParseError::new(format!(
+            "SyntaxError: InvalidRelationshipPattern - Range bound '{val}' is larger than {}",
+            u32::MAX
+        ))
+    })
 }
 
 fn build_range(pair: Pair<Rule>) -> Result<Range, ParseError> {

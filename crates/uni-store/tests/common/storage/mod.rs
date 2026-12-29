@@ -7,6 +7,7 @@ pub mod json_index_test;
 pub mod lance_backtick_column_probe;
 pub mod lance_merge_insert_probe;
 pub mod lance_version_policy;
+pub mod left_label_rows;
 pub mod overflow_json_tests;
 pub mod row_rules;
 pub mod snapshot_manager_test;

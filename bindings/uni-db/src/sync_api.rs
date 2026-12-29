@@ -6,12 +6,15 @@
 use crate::builders::SchemaBuilder;
 use crate::convert;
 use crate::core;
-use crate::shared::Shared;
+use crate::shared::{Shared, refuse_wait};
+use crate::streams::{CURSOR_BUSY, CursorState};
 use crate::types::*;
 use ::uni_db::Uni;
 use pyo3::prelude::*;
-use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::ops::Deref;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 // ============================================================================
 // QueryCursor (synchronous)
@@ -22,47 +25,32 @@ use std::sync::Arc;
 /// Implements Python's iterator protocol (`__iter__`/`__next__`) and context
 /// manager protocol (`__enter__`/`__exit__`).  Rows are yielded one at a time
 /// from the underlying batch stream.
+///
+/// Threads may share one cursor: their calls run one after the other, and each
+/// row is returned once. A Python callback (a plugin function, a hook) does not
+/// wait: its call raises `RuntimeError` while another one runs.
 #[pyclass]
 pub struct QueryCursor {
-    pub(crate) cursor: std::sync::Mutex<Option<core::QueryCursor>>,
-    pub(crate) buffer: std::sync::Mutex<VecDeque<core::Row>>,
+    state: Shared<CursorState>,
     #[pyo3(get)]
-    pub(crate) columns: Vec<String>,
+    columns: Vec<String>,
 }
 
 impl QueryCursor {
-    /// Pull the next single row, refilling from the batch stream as needed.
-    fn next_row(&self, py: Python<'_>) -> PyResult<Option<core::Row>> {
-        // Buffer fast-path in its own scope so the guard is dropped before any await.
-        {
-            let mut buf = self.buffer.lock().unwrap();
-            if let Some(row) = buf.pop_front() {
-                return Ok(Some(row));
-            }
+    pub(crate) fn new(cursor: core::QueryCursor) -> Self {
+        Self {
+            columns: cursor.columns().to_vec(),
+            state: Shared::new(CursorState::new(cursor)),
         }
-        // Take the cursor out by value so NO mutex is held across the
-        // GIL-releasing `block_on` — holding buffer+cursor guards across it was
-        // the ABBA deadlock (correctness-scan R13). Mirrors `fetch_all` below,
-        // but writes the cursor back afterwards (we stream it repeatedly).
-        let mut cursor = match self.cursor.lock().unwrap().take() {
-            Some(c) => c,
-            None => return Ok(None), // closed / exhausted
-        };
-        let batch =
-            py.detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(cursor.next_batch()));
-        // Put the cursor back for the next call, then stash any leftover rows —
-        // both under brief, non-overlapping re-locks (no lock spans the await).
-        *self.cursor.lock().unwrap() = Some(cursor);
-        match batch {
-            Some(Ok(rows)) => {
-                let mut iter = rows.into_iter();
-                let first = iter.next();
-                self.buffer.lock().unwrap().extend(iter);
-                Ok(first)
-            }
-            Some(Err(e)) => Err(crate::exceptions::uni_error_to_pyerr(e)),
-            None => Ok(None),
-        }
+    }
+
+    /// Takes up to `n` rows; fewer only when there are no more.
+    fn next_rows(&self, py: Python<'_>, n: usize) -> PyResult<Vec<core::Row>> {
+        self.state.with_or_refuse(py, CURSOR_BUSY, |state| {
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(state.next_rows(n))
+                .map_err(crate::exceptions::uni_error_to_pyerr)
+        })
     }
 }
 
@@ -70,55 +58,31 @@ impl QueryCursor {
 impl QueryCursor {
     /// Fetch a single row, or `None` if exhausted.
     fn fetch_one(&self, py: Python) -> PyResult<Option<Py<PyAny>>> {
-        match self.next_row(py)? {
-            Some(row) => Ok(Some(convert::row_to_py(py, &row)?)),
-            None => Ok(None),
-        }
+        self.next_rows(py, 1)?
+            .pop()
+            .map(|row| convert::row_to_py(py, &row))
+            .transpose()
     }
 
     /// Fetch up to `n` rows.
     #[pyo3(signature = (n))]
     fn fetch_many(&self, py: Python, n: usize) -> PyResult<Vec<Py<PyAny>>> {
-        // Not `with_capacity(n)`: `n` is the caller's, and usually an upper bound.
-        let mut result = Vec::new();
-        for _ in 0..n {
-            match self.next_row(py)? {
-                Some(row) => result.push(convert::row_to_py(py, &row)?),
-                None => break,
-            }
-        }
-        Ok(result)
+        convert::rows_to_py(py, self.next_rows(py, n)?)
     }
 
     /// Fetch all remaining rows.
     fn fetch_all(&self, py: Python) -> PyResult<Vec<Py<PyAny>>> {
-        // Drain buffer first, then collect remaining from cursor.
-        let mut rows: Vec<core::Row> = {
-            let mut buf = self.buffer.lock().unwrap();
-            buf.drain(..).collect()
-        };
-
-        let cursor_opt = {
-            let mut guard = self.cursor.lock().unwrap();
-            guard.take()
-        };
-        if let Some(cursor) = cursor_opt {
-            let remaining = py
-                .detach(|| {
-                    pyo3_async_runtimes::tokio::get_runtime().block_on(cursor.collect_remaining())
-                })
-                .map_err(crate::exceptions::uni_error_to_pyerr)?;
-            rows.extend(remaining);
-        }
-
-        convert::rows_to_py(py, rows)
+        convert::rows_to_py(py, self.next_rows(py, usize::MAX)?)
     }
 
     /// Close the cursor, releasing resources.
-    fn close(&self) -> PyResult<()> {
-        let _ = self.cursor.lock().unwrap().take();
-        self.buffer.lock().unwrap().clear();
-        Ok(())
+    ///
+    /// Waits for a call of another thread that is reading.
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        self.state.with_or_refuse(py, CURSOR_BUSY, |state| {
+            state.close();
+            Ok(())
+        })
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -136,11 +100,12 @@ impl QueryCursor {
     #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
     fn __exit__(
         &self,
+        py: Python<'_>,
         _exc_type: Option<Py<PyAny>>,
         _exc_val: Option<Py<PyAny>>,
         _exc_tb: Option<Py<PyAny>>,
     ) -> PyResult<bool> {
-        self.close()?;
+        self.close(py)?;
         Ok(false) // don't suppress exceptions
     }
 }
@@ -149,21 +114,111 @@ impl QueryCursor {
 // Transaction
 // ============================================================================
 
+/// What the end of a transaction would wait for.
+pub(crate) const STATEMENT_RUNNING: &str = "a statement of this transaction is still running";
+
+/// The engine's transaction until it ends, and what its end waits for.
+struct Live {
+    tx: Arc<::uni_db::Transaction>,
+    /// Cloned into every [`Statement`], so the last one to go closes `ended`.
+    running: Sender<()>,
+    ended: Receiver<()>,
+}
+
+/// The engine's transaction, on loan to one call.
+///
+/// The call keeps no borrow of the Python object while it runs, so another
+/// thread can cancel or leave the transaction meanwhile.
+pub(crate) struct Statement {
+    // Before `_running`: fields are dropped in this order, so whoever sees the
+    // channel closed finds the transaction unshared.
+    tx: Arc<::uni_db::Transaction>,
+    _running: Sender<()>,
+}
+
+impl Deref for Statement {
+    type Target = ::uni_db::Transaction;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tx
+    }
+}
+
 /// A database transaction for atomic operations.
 ///
 /// Wraps a Rust `Transaction` which provides ACID guarantees.
 /// Use as a context manager for automatic rollback on error.
-#[pyclass]
+///
+/// Threads may share one transaction. `commit()` and `rollback()` raise
+/// `RuntimeError` while another thread runs a statement in it; leaving the
+/// `with` block cancels that statement, waits for its end and rolls back. A
+/// Python callback (a plugin function, a hook) cannot wait for a statement, so
+/// leaving the block there raises `RuntimeError` too and changes nothing.
+// Frozen: no method can borrow the object mutably, so none is refused because
+// another one runs.
+#[pyclass(frozen)]
 pub struct Transaction {
-    pub(crate) inner: Option<::uni_db::Transaction>,
+    /// `None` once the transaction has ended or is being committed. Locked
+    /// only to look or to take, never while the interpreter lock is released.
+    live: Mutex<Option<Live>>,
+}
+
+/// The error of a call on a transaction that has ended.
+fn already_completed() -> PyErr {
+    crate::exceptions::UniTransactionAlreadyCompletedError::new_err("Transaction already completed")
 }
 
 impl Transaction {
-    fn check_active(&self) -> PyResult<&::uni_db::Transaction> {
-        self.inner.as_ref().ok_or_else(|| {
-            crate::exceptions::UniTransactionAlreadyCompletedError::new_err(
-                "Transaction already completed",
-            )
+    pub(crate) fn new(tx: ::uni_db::Transaction) -> Self {
+        let (running, ended) = channel();
+        Self {
+            live: Mutex::new(Some(Live {
+                tx: Arc::new(tx),
+                running,
+                ended,
+            })),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<Live>> {
+        // Nothing panics while it is held.
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Borrows the engine's transaction for one call.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UniTransactionAlreadyCompletedError` when the transaction has
+    /// ended, or another thread is committing it.
+    pub(crate) fn active(&self) -> PyResult<Statement> {
+        let live = self.lock();
+        let live = live.as_ref().ok_or_else(already_completed)?;
+        Ok(Statement {
+            tx: Arc::clone(&live.tx),
+            _running: live.running.clone(),
+        })
+    }
+
+    /// Takes the engine's transaction to commit it or roll it back.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::active`], and `RuntimeError` while a statement runs. That
+    /// is refused, not awaited, for every caller alike.
+    fn take_to_end(&self) -> PyResult<::uni_db::Transaction> {
+        let mut slot = self.lock();
+        let Live { tx, running, ended } = slot.take().ok_or_else(already_completed)?;
+        Arc::try_unwrap(tx).map_err(|tx| {
+            *slot = Some(Live { tx, running, ended });
+            match refuse_wait(STATEMENT_RUNNING) {
+                // In a callback, the advice to wait would be wrong.
+                Err(refused) => refused,
+                Ok(()) => pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "{STATEMENT_RUNNING}; wait for it, or stop it with cancel(), before you \
+                     commit or roll back"
+                )),
+            }
         })
     }
 }
@@ -180,7 +235,7 @@ impl Transaction {
         cypher: &str,
         params: Option<HashMap<String, Py<PyAny>>>,
     ) -> PyResult<crate::types::PyQueryResult> {
-        let tx = self.check_active()?;
+        let tx = self.active()?;
         let result = if let Some(p) = params {
             let mut builder = tx.query_with(cypher);
             for (k, v) in p {
@@ -204,7 +259,7 @@ impl Transaction {
         cypher: &str,
         params: Option<HashMap<String, Py<PyAny>>>,
     ) -> PyResult<PyExecuteResult> {
-        let tx = self.check_active()?;
+        let tx = self.active()?;
         let result = if let Some(p) = params {
             let mut builder = tx.execute_with(cypher);
             for (k, v) in p {
@@ -228,7 +283,7 @@ impl Transaction {
         program: &str,
         params: Option<HashMap<String, Py<PyAny>>>,
     ) -> PyResult<PyLocyResult> {
-        let tx = self.check_active()?;
+        let tx = self.active()?;
         // Release the GIL across `block_on`: the Locy executor may call
         // back into Python (e.g. a registered neural classifier). Holding
         // the GIL through tokio would deadlock the callback's reacquire.
@@ -252,11 +307,9 @@ impl Transaction {
     /// Freshness is required: a commit between DERIVE evaluation and apply
     /// raises a stale-derived-facts error. Use `apply_with(...)` +
     /// `allow_stale()` / `max_version_gap(n)` to opt out.
-    fn apply(&self, py: Python, derived: &mut PyDerivedFactSet) -> PyResult<PyApplyResult> {
-        let tx = self.check_active()?;
-        let dfs = derived.inner.take().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("DerivedFactSet already consumed")
-        })?;
+    fn apply(&self, py: Python, derived: &Bound<'_, PyDerivedFactSet>) -> PyResult<PyApplyResult> {
+        let tx = self.active()?;
+        let dfs = PyDerivedFactSet::take(derived)?;
         let result = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(tx.apply(dfs)))
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
@@ -265,7 +318,7 @@ impl Transaction {
 
     /// Access the transaction-scoped rule registry.
     fn rules(&self) -> PyResult<PyRuleRegistry> {
-        let tx = self.check_active()?;
+        let tx = self.active()?;
         Ok(PyRuleRegistry {
             registry: tx.rules().clone_registry_arc(),
             // Transaction-scoped rules are ephemeral.
@@ -276,14 +329,14 @@ impl Transaction {
 
     /// Cancel in-progress operations.
     fn cancel(&self) -> PyResult<()> {
-        let tx = self.check_active()?;
+        let tx = self.active()?;
         tx.cancel();
         Ok(())
     }
 
     /// Prepare a Cypher query for repeated execution within this transaction.
     fn prepare(&self, py: Python<'_>, cypher: &str) -> PyResult<PyPreparedQuery> {
-        let tx = self.check_active()?;
+        let tx = self.active()?;
         let prepared = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(tx.prepare(cypher)))
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
@@ -294,7 +347,7 @@ impl Transaction {
 
     /// Prepare a Locy program for repeated execution within this transaction.
     fn prepare_locy(&self, py: Python<'_>, program: &str) -> PyResult<PyPreparedLocy> {
-        let tx = self.check_active()?;
+        let tx = self.active()?;
         let prepared = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(tx.prepare_locy(program)))
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
@@ -347,11 +400,11 @@ impl Transaction {
     /// `max_version_gap(n)` to opt out.
     fn apply_with(
         slf: Py<Self>,
-        derived: &mut PyDerivedFactSet,
+        derived: &Bound<'_, PyDerivedFactSet>,
     ) -> PyResult<crate::builders::PyApplyBuilder> {
-        let dfs = derived.inner.take().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("DerivedFactSet already consumed")
-        })?;
+        // Checked first: a refused call leaves the facts usable.
+        slf.get().active()?;
+        let dfs = PyDerivedFactSet::take(derived)?;
         Ok(crate::builders::PyApplyBuilder {
             tx: slf,
             derived: Some(dfs),
@@ -361,12 +414,8 @@ impl Transaction {
     }
 
     /// Commit the transaction, returning a CommitResult.
-    fn commit(&mut self, py: Python<'_>) -> PyResult<PyCommitResult> {
-        let tx = self.inner.take().ok_or_else(|| {
-            crate::exceptions::UniTransactionAlreadyCompletedError::new_err(
-                "Transaction already completed",
-            )
-        })?;
+    fn commit(&self, py: Python<'_>) -> PyResult<PyCommitResult> {
+        let tx = self.take_to_end()?;
         let result = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(tx.commit()))
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
@@ -374,39 +423,37 @@ impl Transaction {
     }
 
     /// Rollback the transaction.
-    fn rollback(&mut self) -> PyResult<()> {
-        let tx = self.inner.take().ok_or_else(|| {
-            crate::exceptions::UniTransactionAlreadyCompletedError::new_err(
-                "Transaction already completed",
-            )
-        })?;
+    fn rollback(&self) -> PyResult<()> {
+        let tx = self.take_to_end()?;
         tx.rollback();
         Ok(())
     }
 
     /// Get the transaction ID.
     fn id(&self) -> PyResult<String> {
-        Ok(self.check_active()?.id().to_string())
+        Ok(self.active()?.id().to_string())
     }
 
     /// Database version when this transaction was started.
     fn started_at_version(&self) -> PyResult<u64> {
-        Ok(self.check_active()?.started_at_version())
+        Ok(self.active()?.started_at_version())
     }
 
     /// Check if the transaction has uncommitted changes.
     fn is_dirty(&self) -> PyResult<bool> {
-        Ok(self.check_active()?.is_dirty())
+        Ok(self.active()?.is_dirty())
     }
 
     /// Check if the transaction has been completed (committed or rolled back).
+    ///
+    /// Also `True` while another thread commits it.
     fn is_completed(&self) -> bool {
-        self.inner.is_none()
+        self.lock().is_none()
     }
 
     /// Get a cancellation token for this transaction.
     fn cancellation_token(&self) -> PyResult<crate::types::PyCancellationToken> {
-        let tx = self.check_active()?;
+        let tx = self.active()?;
         Ok(crate::types::PyCancellationToken {
             inner: tx.cancellation_token(),
         })
@@ -429,7 +476,7 @@ impl Transaction {
 
     /// Create a streaming appender for the given label.
     fn appender(&self, label: &str) -> PyResult<crate::builders::StreamingAppender> {
-        let tx = self.check_active()?;
+        let tx = self.active()?;
         let builder = tx.appender(label);
         let appender = builder
             .build()
@@ -457,17 +504,44 @@ impl Transaction {
     }
 
     /// Context manager exit — rolls back if not committed.
+    ///
+    /// Cancels a statement that another thread still runs, and waits for its
+    /// end. Inside a Python callback that wait might never end, so there it
+    /// raises `RuntimeError`, and the statement and the transaction go on.
     #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
     fn __exit__(
-        &mut self,
+        &self,
+        py: Python<'_>,
         _exc_type: Option<Py<PyAny>>,
         _exc_val: Option<Py<PyAny>>,
         _exc_tb: Option<Py<PyAny>>,
     ) -> PyResult<bool> {
-        // If the transaction is still active, roll it back.
-        // The Rust Drop impl will also auto-rollback, but explicit is clearer.
-        if let Some(tx) = self.inner.take() {
-            tx.rollback();
+        // Taken first, so no further statement starts. The lock is released
+        // at the end of the block, before the wait.
+        let live = {
+            let mut slot = self.lock();
+            if slot
+                .as_ref()
+                .is_some_and(|live| Arc::strong_count(&live.tx) > 1)
+            {
+                refuse_wait(STATEMENT_RUNNING)?;
+            }
+            slot.take()
+        };
+        if let Some(Live { tx, running, ended }) = live {
+            if Arc::strong_count(&tx) > 1 {
+                tx.cancel();
+                drop(running);
+                // Nothing is ever sent: this returns when the last statement
+                // has dropped its sender.
+                py.detach(move || {
+                    let _ = ended.recv();
+                });
+            }
+            // Always the last holder here; if not, the drop rolls back.
+            if let Some(tx) = Arc::into_inner(tx) {
+                tx.rollback();
+            }
         }
         Ok(false) // don't suppress exceptions
     }
@@ -545,8 +619,7 @@ impl TxBulkWriterBuilder {
     }
 
     fn build(&self, py: Python) -> PyResult<crate::builders::BulkWriter> {
-        let tx_ref = self.tx.borrow(py);
-        let tx = tx_ref.check_active()?;
+        let tx = self.tx.get().active()?;
         let mut builder = tx.bulk_writer();
         builder = builder
             .async_indexes(self.async_indexes)
@@ -623,9 +696,8 @@ impl TxAppenderBuilder {
         slf
     }
 
-    fn build(&self, py: Python) -> PyResult<crate::builders::StreamingAppender> {
-        let tx_ref = self.tx.borrow(py);
-        let tx = tx_ref.check_active()?;
+    fn build(&self) -> PyResult<crate::builders::StreamingAppender> {
+        let tx = self.tx.get().active()?;
         let mut builder = tx
             .appender(&self.label)
             .skip_before_triggers(self.skip_before_triggers);

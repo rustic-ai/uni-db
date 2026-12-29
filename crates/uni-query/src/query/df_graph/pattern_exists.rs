@@ -72,6 +72,9 @@ pub struct PatternExistsExecExpr {
     bound_target_columns: Vec<Option<String>>,
     /// Parameters from the outer query for resolving `$param` references.
     params: uni_common::Params,
+    /// The columns of the anchor and the bound targets, for `children()` (see
+    /// `common::columns_read_by_name`).
+    outer_refs: Vec<Arc<dyn PhysicalExpr>>,
 }
 
 impl Clone for PatternExistsExecExpr {
@@ -84,6 +87,7 @@ impl Clone for PatternExistsExecExpr {
             target_property_predicates: self.target_property_predicates.clone(),
             bound_target_columns: self.bound_target_columns.clone(),
             params: self.params.clone(),
+            outer_refs: self.outer_refs.clone(),
         }
     }
 }
@@ -99,6 +103,12 @@ impl PatternExistsExecExpr {
         bound_target_columns: Vec<Option<String>>,
         params: uni_common::Params,
     ) -> Self {
+        // `bound_node_vids` reads the id column or that of the whole node.
+        let outer_refs = super::common::columns_read_by_name(&input_schema, |column| {
+            std::iter::once(&anchor_column)
+                .chain(bound_target_columns.iter().flatten())
+                .any(|ids| column == ids || ids.strip_suffix("._vid") == Some(column))
+        });
         Self {
             graph_ctx,
             anchor_column,
@@ -107,6 +117,7 @@ impl PatternExistsExecExpr {
             target_property_predicates,
             bound_target_columns,
             params,
+            outer_refs,
         }
     }
 
@@ -246,7 +257,13 @@ impl PhysicalExpr for PatternExistsExecExpr {
             // so we check adjacency to a specific node rather than any neighbor.
             let bound_target_vids: Option<std::borrow::Cow<'_, UInt64Array>> =
                 if let Some(Some(col_name)) = self.bound_target_columns.get(step_idx) {
-                    bound_node_vids(batch, col_name)?
+                    // Without it any neighbor would do.
+                    let vids = bound_node_vids(batch, col_name)?.ok_or_else(|| {
+                        DataFusionError::Execution(format!(
+                            "PatternExists: target column '{col_name}' not found in the batch"
+                        ))
+                    })?;
+                    Some(vids)
                 } else {
                     None
                 };
@@ -455,14 +472,17 @@ impl PhysicalExpr for PatternExistsExecExpr {
     }
 
     fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
-        vec![]
+        self.outer_refs.iter().collect()
     }
 
     fn with_new_children(
         self: Arc<Self>,
-        _children: Vec<Arc<dyn PhysicalExpr>>,
+        children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> DFResult<Arc<dyn PhysicalExpr>> {
-        Ok(self)
+        super::common::check_child_count("PatternExists", self.outer_refs.len(), children.len())?;
+        let mut new = (*self).clone();
+        new.outer_refs = children;
+        Ok(Arc::new(new))
     }
 }
 

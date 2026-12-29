@@ -43,7 +43,8 @@ pub(crate) const CHECK_ROWS: usize = 256;
 /// Runs `f` as the guest call `guest`, attached to the interpreter.
 ///
 /// The clock of the call starts once the interpreter is available: waiting for
-/// another plugin to give it up is not this plugin's time.
+/// another plugin to give it up is not this plugin's time. The thread is marked
+/// as inside a [`callback`](crate::callback) meanwhile.
 ///
 /// # Errors
 ///
@@ -55,6 +56,7 @@ pub(crate) fn run_guest<T>(
 ) -> Result<T, FnError> {
     Python::attach(|py| {
         guest.restart_clock();
+        let _callback = crate::callback::enter();
         run_attached(py, guest, |guest| f(py, guest))
     })
 }

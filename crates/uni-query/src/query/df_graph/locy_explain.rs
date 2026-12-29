@@ -22,7 +22,10 @@ use super::locy_delta::{
     KeyTuple, RowStore, extract_cypher_conditions, extract_key, resolve_clause_with_is_refs,
 };
 
-use super::locy_eval::{eval_condition, normalize_graph_row, record_batches_to_locy_rows};
+use super::locy_eval::{
+    Bindings, eval_bound_condition, eval_bound_if_supported, normalize_graph_row,
+    record_batches_to_locy_rows,
+};
 use super::locy_traits::DerivedFactSource;
 
 /// A single term in a derivation proof: identifies one IS-ref dependency.
@@ -389,7 +392,10 @@ async fn explain_rule_mode_a(
             continue;
         }
         let keep = match &query.where_expr {
-            Some(where_expr) => eval_condition(where_expr, &entry.fact_row, "EXPLAIN RULE WHERE")?,
+            Some(where_expr) => {
+                let bindings = Bindings::with_params(&entry.fact_row, fact_source.params());
+                eval_bound_condition(where_expr, &bindings, "EXPLAIN RULE WHERE")?
+            }
             None => true,
         };
         if keep {
@@ -690,7 +696,13 @@ async fn explain_rule_mode_b(
     let filtered: Vec<FactRow> = if let Some(where_expr) = &query.where_expr {
         facts
             .into_iter()
-            .map(|row| Ok(eval_condition(where_expr, &row, "EXPLAIN RULE WHERE")?.then_some(row)))
+            .map(|row| {
+                let bindings = Bindings::with_params(&row, fact_source.params());
+                Ok(
+                    eval_bound_condition(where_expr, &bindings, "EXPLAIN RULE WHERE")?
+                        .then_some(row),
+                )
+            })
             .filter_map(Result::transpose)
             .collect::<Result<_, LocyError>>()?
     } else {
@@ -849,7 +861,7 @@ fn build_derivation_node<'a>(
                 if !same_key {
                     continue;
                 }
-                match yields_match(clause, &row, fact) {
+                match yields_match(clause, &row, fact_source.params(), fact)? {
                     Some(true) => {
                         verified = Some(row);
                         break;
@@ -992,17 +1004,23 @@ fn build_derivation_node<'a>(
 /// derivation of another fact. A FOLD output and a PROB value are not
 /// compared (a body row carries neither: a fold aggregates rows, and a PROB
 /// value has referenced probabilities multiplied in). A column whose
-/// expression the body row cannot evaluate (one calling a function the
-/// in-memory evaluator does not have) makes the answer `None`: it is unknown,
-/// not a match.
+/// expression the in-memory evaluator cannot do (one calling a function it does
+/// not have) makes the answer `None`: it is unknown, not a match.
+///
+/// # Errors
+///
+/// When an expression the evaluator can do fails: a missing parameter used to
+/// read as "unknown" too, so another clause could be named the cause.
 fn yields_match(
     clause: &uni_locy::types::CompiledClause,
     row: &FactRow,
+    params: &uni_common::Params,
     fact: &FactRow,
-) -> Option<bool> {
+) -> Result<Option<bool>, LocyError> {
     let uni_cypher::locy_ast::RuleOutput::Yield(yield_clause) = &clause.output else {
-        return Some(true);
+        return Ok(Some(true));
     };
+    let bindings = Bindings::with_params(row, params);
     let fold_outputs: HashSet<&str> = clause.fold.iter().map(|f| f.name.as_str()).collect();
     let mut all_compared = true;
     for item in &yield_clause.items {
@@ -1020,23 +1038,22 @@ fn yields_match(
         let Some(expected) = fact.get(name) else {
             continue;
         };
-        match super::locy_eval::eval_expr(&item.expr, row) {
-            Ok(value) => {
+        match eval_bound_if_supported(&item.expr, &bindings)? {
+            Some(value) => {
                 if !same_value(&value, expected) {
-                    return Some(false);
+                    return Ok(Some(false));
                 }
             }
-            Err(e) => {
+            None => {
                 tracing::debug!(
                     column = name,
-                    error = %e,
                     "EXPLAIN RULE: a yielded value could not be computed from the body row"
                 );
                 all_compared = false;
             }
         }
     }
-    all_compared.then_some(true)
+    Ok(all_compared.then_some(true))
 }
 
 /// Whether two values are one in a fact, where a null is null and a NaN is NaN.

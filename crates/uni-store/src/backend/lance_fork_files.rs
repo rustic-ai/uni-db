@@ -308,21 +308,50 @@ async fn place_of(folders: &mut Folders<'_>, table: &str, id: u32) -> Result<Pla
     })
 }
 
+/// Whether a table or a branch did not open because it is not there.
+fn is_gone(error: &anyhow::Error) -> bool {
+    crate::store_utils::is_dataset_not_found(error)
+        || error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<lance::Error>())
+            .any(|cause| matches!(cause.find_root(), lance::Error::RefNotFound { .. }))
+}
+
 /// Checks that every file `branch` of the table at `uri` reads is there.
 ///
 /// Looks at the newest version of the branch, by listing each folder it reads
-/// from once; no file is opened. `table` is the name to report.
+/// from once; no file is opened. `table` is the name to report. A branch that is
+/// gone, alone or with its table, counts as one missing file.
 ///
 /// # Errors
 ///
-/// - The dataset or branch cannot be opened.
+/// - The dataset or branch is there and cannot be opened.
 /// - A folder, the branches or the tags cannot be listed.
 pub async fn inspect_branch(uri: &str, table: &str, branch: &str) -> Result<ForkTableCheck> {
-    let main = open_dataset(uri).await?;
-    let on_branch = main
-        .checkout_branch(branch)
-        .await
-        .with_context(|| format!("checkout branch {branch} on {uri}"))?;
+    let opened = async {
+        let main = open_dataset(uri).await?;
+        let on_branch = main
+            .checkout_branch(branch)
+            .await
+            .with_context(|| format!("checkout branch {branch} on {uri}"))?;
+        anyhow::Ok((main, on_branch))
+    };
+    let (main, on_branch) = match opened.await {
+        Ok(opened) => opened,
+        Err(error) if is_gone(&error) => {
+            return Ok(ForkTableCheck {
+                table: table.to_string(),
+                state: ForkState::Damaged,
+                base: uri.trim_end_matches('/').to_string(),
+                pinned: false,
+                missing_data: 1,
+                missing_deletions: 0,
+                missing_indexes: Vec::new(),
+                example: Some(format!("{}/tree/{branch}", uri.trim_end_matches('/'))),
+            });
+        }
+        Err(error) => return Err(error),
+    };
     let indices = on_branch
         .load_indices()
         .await

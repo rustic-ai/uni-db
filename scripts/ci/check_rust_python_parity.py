@@ -200,6 +200,7 @@ BUILDER_NOT_BOUND = {
     "LocyResult.into_parts": "Rust unwrap; Python receives the converted fields",
     "LocyResult.with_derived": "Rust constructor used by the engine",
     "LocyResult.with_lazy_derived": "Rust constructor used by the engine",
+    "LocyResult.with_notices": "Rust constructor used by the engine",
     "LocyResult.derived_rules": "bound as the `derived` property and `derived_async()`",
     "LocyResult.derived_rule": "bound as `derived_facts(rule)`",
     "LocyResult.evaluated_rules": "not bound; Python exposes only the complete `derived` view",

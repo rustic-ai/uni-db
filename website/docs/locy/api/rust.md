@@ -94,6 +94,7 @@ Helpers:
 - `result.columns()`
 - `result.stats()`
 - `result.warnings()`
+- `result.notices()`: texts beside the warnings, such as a bound that cut an `ABDUCE`
 - `result.has_warning(...)`
 - `result.derived_rule(rule_name).await?`
 - `result.iterations()`

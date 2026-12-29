@@ -354,3 +354,9 @@ pub mod properties_named_like_identities;
 // The columns the engine derives (`_gen_..`, `__fde_..`) are written by it
 // alone, and follow the properties they are computed from.
 pub mod engine_columns_are_the_engines;
+
+// A write whose target cannot be written is refused, never skipped.
+pub mod write_targets_are_checked;
+
+// `n.m.x` is a key of the map `n.m`, never a property of `n`.
+pub mod nested_property_access;

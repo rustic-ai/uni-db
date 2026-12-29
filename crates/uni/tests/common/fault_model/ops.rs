@@ -40,6 +40,11 @@ pub const KEYS: u64 = 4;
 /// Fork slots: forks are named `f0`, `f1`.
 pub const FORKS: u64 = 2;
 
+/// A seed with this bit set also draws [`Op::Relabel`], in place of some
+/// [`Op::Set`]. Without it a seed gives the operations it gave before relabels
+/// existed, which the pinned seeds of `super::tests` were chosen for.
+pub const RELABELS: u64 = 1 << 63;
+
 /// Name of fork slot `i`.
 pub fn fork_name(i: u8) -> String {
     format!("f{i}")
@@ -114,6 +119,14 @@ pub enum Op {
         k: i64,
         v: i64,
     },
+    /// `MATCH (n:label {k}) REMOVE n:label SET n:to`, and `n.v = v` with a `v`.
+    Relabel {
+        side: Side,
+        label: String,
+        k: i64,
+        to: String,
+        v: Option<i64>,
+    },
     /// `uni.schema.createLabel`; `valid: false` adds an index with no
     /// property, which the procedure refuses.
     CreateLabel { label: String, valid: bool },
@@ -183,6 +196,16 @@ impl Op {
             } => {
                 format!("{}Merge(:{label} k={k} v={v} uid-on-create={uid})", side(s))
             }
+            Op::Relabel {
+                side: s,
+                label,
+                k,
+                to,
+                v,
+            } => {
+                let write = v.map_or(String::new(), |v| format!(" v:={v}"));
+                format!("{}Relabel(:{label} k={k} -> :{to}{write})", side(s))
+            }
             Op::CreateLabel { label, valid } => format!(
                 "Ddl(CreateLabel {label} {})",
                 if *valid { "valid" } else { "INVALID" }
@@ -239,6 +262,8 @@ struct Gen {
     /// Whether an error-returning failpoint is armed in the current epoch.
     /// At most one is, so an "injected" error is attributable to it.
     return_armed: bool,
+    /// Whether the seed has [`RELABELS`].
+    relabels: bool,
 }
 
 impl Gen {
@@ -280,6 +305,15 @@ impl Gen {
                 uid,
                 k,
                 v,
+            },
+            // Decided by values already drawn, so the rest of the run is that
+            // of the seed without the bit.
+            55..=74 if self.relabels && v % 2 == 0 => Op::Relabel {
+                side,
+                label,
+                k,
+                to: LABELS[uid as usize % LABELS.len()].to_string(),
+                v: (v % 4 == 0).then_some(v),
             },
             55..=74 => Op::Set { side, label, k, v },
             75..=86 => Op::Delete { side, label, k },
@@ -410,6 +444,7 @@ pub fn generate(seed: u64, steps: usize) -> Vec<Op> {
         rng: TestRng::from_seed(RngAlgorithm::ChaCha, &seed_bytes(seed)),
         ops: Vec::with_capacity(steps + 16),
         return_armed: false,
+        relabels: seed & RELABELS != 0,
     };
     g.reopen(Mode::ReadWrite);
     g.ops.push(Op::CreateLabel {

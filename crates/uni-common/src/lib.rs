@@ -34,6 +34,7 @@ pub mod core {
     pub mod names;
     pub mod schema;
     pub mod snapshot;
+    pub mod stored;
     pub mod write_gate;
 }
 

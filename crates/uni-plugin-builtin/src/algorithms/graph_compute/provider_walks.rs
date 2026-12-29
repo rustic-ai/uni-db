@@ -19,6 +19,7 @@
 //
 // Rust guideline compliant
 
+use std::ops::Bound;
 use std::sync::Arc;
 
 use arrow_array::{Int64Array, RecordBatch};
@@ -38,7 +39,7 @@ use uni_plugin::traits::scalar::ArgType;
 use super::graph_compute_slice_req;
 use super::session::{AlgoSession, GraphCompute};
 use super::{Arena, WorkBudget};
-use crate::algorithms::bridge::AlgorithmHostBridge;
+use crate::algorithms::bridge::{AlgorithmHostBridge, read_provider_args};
 
 /// Default walk length when the CALL omits it.
 const DEFAULT_WALK_LENGTH: usize = 10;
@@ -191,27 +192,23 @@ fn parse_config(config_json: &str) -> Result<WalksArgs, FnError> {
         _ => return Err(FnError::new(0x802, "gcwalks: missing sourceVids arg")),
     };
 
-    let usize_arg = |i: usize, default: usize| -> usize {
-        match args.get(i) {
-            Some(serde_json::Value::Number(n)) => n.as_u64().map_or(default, |v| v as usize),
-            _ => default,
-        }
-    };
-    let f64_arg = |i: usize, default: f64| -> f64 {
-        match args.get(i) {
-            Some(serde_json::Value::Number(n)) => n.as_f64().unwrap_or(default),
-            _ => default,
-        }
-    };
-
-    let walk_length = usize_arg(1, DEFAULT_WALK_LENGTH).max(1);
-    let walks_per_node = usize_arg(2, DEFAULT_WALKS_PER_NODE).max(1);
-    let p = f64_arg(3, DEFAULT_BIAS);
-    let q = f64_arg(4, DEFAULT_BIAS);
-    let seed = match args.get(5) {
-        Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0),
-        _ => 0,
-    };
+    let (walk_length, walks_per_node, p, q, seed) = read_provider_args(
+        "uni.algo.gcwalks",
+        &["walkLength", "walksPerNode", "p", "q", "seed"],
+        args.get(1..).unwrap_or(&[]),
+        |o| {
+            let positive: (Bound<f64>, Bound<f64>) = (Bound::Excluded(0.0), Bound::Unbounded);
+            Ok((
+                o.take_in::<usize, _>("walkLength", 1..)?
+                    .unwrap_or(DEFAULT_WALK_LENGTH),
+                o.take_in::<usize, _>("walksPerNode", 1..)?
+                    .unwrap_or(DEFAULT_WALKS_PER_NODE),
+                o.take_in::<f64, _>("p", positive)?.unwrap_or(DEFAULT_BIAS),
+                o.take_in::<f64, _>("q", positive)?.unwrap_or(DEFAULT_BIAS),
+                o.take::<u64>("seed")?.unwrap_or(0),
+            ))
+        },
+    )?;
 
     let (spec, ()) =
         crate::algorithms::bridge::read_provider_config("uni.algo.gcwalks", args.get(6), |_| {

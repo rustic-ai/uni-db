@@ -151,6 +151,11 @@ fn role(plan: &LogicalPlan, var: &str, reader: Reader<'_>, crosses_operators: bo
         LogicalPlan::Project { projections, .. } => when(passes_on(projections, var), Role::Passes),
         LogicalPlan::CrossJoin { .. } => Role::Passes,
         LogicalPlan::Sort { .. } => when(crosses_operators, Role::Passes),
+        // One row out per row in, in order, with the path beside it. A path may
+        // be bound in parts by several nodes: a filter over it stays above the
+        // last of them.
+        LogicalPlan::BindZeroLengthPath { path_variable, .. }
+        | LogicalPlan::BindPath { path_variable, .. } => when(path_variable != var, Role::Passes),
         // A filter does not commute with these, or nothing below is worth
         // reaching. Declining costs speed; it is never wrong.
         LogicalPlan::Limit { .. }
@@ -165,8 +170,6 @@ fn role(plan: &LogicalPlan, var: &str, reader: Reader<'_>, crosses_operators: bo
         | LogicalPlan::RecursiveCTE { .. }
         | LogicalPlan::QuantifiedPattern { .. }
         | LogicalPlan::TraverseMainByType { .. }
-        | LogicalPlan::BindZeroLengthPath { .. }
-        | LogicalPlan::BindPath { .. }
         | LogicalPlan::FusedIndexScan { .. }
         | LogicalPlan::FusedIndexScanWrapped { .. }
         | LogicalPlan::MultiplicityInsensitive { .. }

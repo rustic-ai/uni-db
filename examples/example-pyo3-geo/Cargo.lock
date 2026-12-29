@@ -8600,7 +8600,7 @@ dependencies = [
 
 [[package]]
 name = "uni-algo"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -8621,7 +8621,7 @@ dependencies = [
 
 [[package]]
 name = "uni-btic"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "chrono",
  "serde",
@@ -8630,7 +8630,7 @@ dependencies = [
 
 [[package]]
 name = "uni-bulk"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -8652,7 +8652,7 @@ dependencies = [
 
 [[package]]
 name = "uni-common"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -8680,7 +8680,7 @@ dependencies = [
 
 [[package]]
 name = "uni-crdt"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "rmp-serde",
  "rustc-hash",
@@ -8695,7 +8695,7 @@ dependencies = [
 
 [[package]]
 name = "uni-cypher"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "pest",
  "pest_derive",
@@ -8707,7 +8707,7 @@ dependencies = [
 
 [[package]]
 name = "uni-db"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -8766,7 +8766,7 @@ dependencies = [
 
 [[package]]
 name = "uni-fork"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -8783,7 +8783,7 @@ dependencies = [
 
 [[package]]
 name = "uni-locy"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8798,7 +8798,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -8832,7 +8832,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin-apoc-core"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -8852,7 +8852,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin-builtin"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "anyhow",
  "arrow",
@@ -8880,7 +8880,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin-custom"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "anyhow",
  "arrow",
@@ -8903,7 +8903,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin-host"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -8940,7 +8940,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin-pyo3"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -8964,7 +8964,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin-rhai"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -8988,7 +8988,7 @@ dependencies = [
 
 [[package]]
 name = "uni-query"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "anyhow",
  "arrow",
@@ -9038,7 +9038,7 @@ dependencies = [
 
 [[package]]
 name = "uni-query-functions"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "anyhow",
  "arrow",
@@ -9076,7 +9076,7 @@ dependencies = [
 
 [[package]]
 name = "uni-sidecar"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -9085,7 +9085,7 @@ dependencies = [
 
 [[package]]
 name = "uni-sparse-vector"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -9093,7 +9093,7 @@ dependencies = [
 
 [[package]]
 name = "uni-store"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "anyhow",
  "arc-swap",

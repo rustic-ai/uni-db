@@ -23,7 +23,7 @@ use uni_cypher::ast::{
     AlterAction, AlterEdgeType, AlterLabel, ConstraintTarget as AstConstraintTarget, Expr,
     ShowConstraints,
 };
-use uni_query_functions::row_eval::{self, RowEnv};
+use uni_query_functions::row_eval::{self, RowEnv, node};
 use uni_store::QueryContext;
 use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::runtime::writer::Writer;
@@ -2201,9 +2201,11 @@ impl Executor {
                     .evaluate_expr(&list, scope, prop_manager, params, ctx)
                     .await?;
                 let items = match list_val {
-                    Value::List(arr) => arr,
-                    Value::Null => return Ok(()),
-                    _ => return Err(anyhow!("FOREACH requires a list")),
+                    Value::List(items) => items,
+                    other => match node::elements(&other, "FOREACH")? {
+                        Some(items) => items.into_owned(),
+                        None => return Ok(()),
+                    },
                 };
                 // Cloned once, not per item: a nested FOREACH accumulates
                 // across its own iterations for the same reason the outer one
@@ -2282,7 +2284,7 @@ impl Executor {
         if rows.is_empty() {
             if group_by.is_empty() {
                 let accs = Self::create_accumulators(aggregates);
-                let row = Self::build_aggregate_result(group_by, aggregates, &[], &accs);
+                let row = Self::build_aggregate_result(group_by, aggregates, &[], &accs)?;
                 return Ok(vec![row]);
             }
             return Ok(vec![]);
@@ -2307,12 +2309,10 @@ impl Executor {
                 .await?;
         }
 
-        let results = groups
+        groups
             .values()
             .map(|(k_vals, accs)| Self::build_aggregate_result(group_by, aggregates, k_vals, accs))
-            .collect();
-
-        Ok(results)
+            .collect()
     }
 
     pub(crate) async fn execute_window(
@@ -2630,7 +2630,7 @@ impl Executor {
                 };
                 running.update(&value, arg.is_none())?;
             }
-            let value = running.finish();
+            let value = running.finish()?;
             folded.extend(peers.iter().map(|_| value.clone()));
         }
         Ok(folded)
@@ -2916,20 +2916,24 @@ impl Executor {
     }
 
     /// Build result row from group-by keys and accumulators.
+    ///
+    /// # Errors
+    ///
+    /// For an aggregate that has no answer ([`Accumulator::finish`]).
     pub(crate) fn build_aggregate_result(
         group_by: &[Expr],
         aggregates: &[Expr],
         key_vals: &[Value],
         accs: &[Accumulator],
-    ) -> HashMap<String, Value> {
+    ) -> Result<HashMap<String, Value>> {
         let mut res_row = HashMap::new();
         for (i, expr) in group_by.iter().enumerate() {
             res_row.insert(expr.column_name(), key_vals[i].clone());
         }
         for (i, expr) in aggregates.iter().enumerate() {
-            res_row.insert(expr.column_name(), accs[i].finish());
+            res_row.insert(expr.column_name(), accs[i].finish()?);
         }
-        res_row
+        Ok(res_row)
     }
 
     /// Orders two rows by the keys of the values they are sorted by.

@@ -32,6 +32,7 @@ use uni_store::QueryContext;
 use uni_store::runtime::property_manager::PropertyManager;
 
 use super::core::Executor;
+use crate::query::df_graph::expr_compiler::{comprehension_query, pattern_naming_path};
 use crate::query::expr_eval::{eval_binary_op, eval_in_op, eval_unary_op};
 
 /// Loads the properties of a node or relationship that carries none.
@@ -220,6 +221,14 @@ impl<'a> Scope<'a> {
         }
         Ok((names, sub_params))
     }
+}
+
+/// The error for a `COLLECT` body that does not return exactly one column.
+///
+/// openCypher requires one; anything else is a query error rather than an
+/// arbitrary pick.
+fn not_one_column(got: usize) -> anyhow::Error {
+    anyhow!("COLLECT {{ … }} must return exactly one column, got {got}")
 }
 
 impl Executor {
@@ -428,6 +437,62 @@ impl Executor {
         })
     }
 
+    /// The single column that `query`, the body of a `COLLECT` or of a pattern
+    /// comprehension, returns for the row in `scope`.
+    ///
+    /// The body is planned with the row's variables in scope, so that a
+    /// correlated reference resolves.
+    async fn collect(
+        &self,
+        query: &Query,
+        scope: Scope<'_>,
+        prop_manager: &PropertyManager,
+        params: &Params,
+    ) -> Result<Value> {
+        let planner = self.subquery_planner();
+        let (vars_in_scope, sub_params) = scope.for_subquery(query, params)?;
+        let plan = planner
+            .plan_with_scope(query.clone(), vars_in_scope)
+            .map_err(|e| {
+                crate::typed_error::anyhow_with(format!("COLLECT subquery planning failed: {e}"), e)
+            })?;
+
+        // The rows also hold helper columns of the elements they return
+        // (`q._vid`), so the plan says which column the body names.
+        let column = match crate::query::planner::projection_columns(&plan) {
+            Some(columns) => match <[String; 1]>::try_from(columns) {
+                Ok([column]) => Some(column),
+                Err(columns) => return Err(not_one_column(columns.len())),
+            },
+            None => None,
+        };
+
+        let results = self
+            .execute(plan, prop_manager, &sub_params)
+            .await
+            .map_err(|e| {
+                crate::typed_error::anyhow_with(
+                    format!("COLLECT subquery execution failed: {e}"),
+                    e,
+                )
+            })?;
+
+        let mut collected = Vec::with_capacity(results.len());
+        for mut result_row in results {
+            let value = match &column {
+                Some(column) => result_row.remove(column).ok_or_else(|| {
+                    anyhow!("the body of COLLECT {{ … }} gave no column `{column}`")
+                })?,
+                None if result_row.len() == 1 => {
+                    result_row.into_values().next().expect("one column")
+                }
+                None => return Err(not_one_column(result_row.len())),
+            };
+            collected.push(value);
+        }
+        Ok(Value::List(collected))
+    }
+
     /// Evaluates an expression whose value is not a part of an existing one.
     fn eval_new<'a>(
         &'a self,
@@ -445,53 +510,18 @@ impl Executor {
                 | Expr::Property(..)
                 | Expr::ArrayIndex { .. }
                 | Expr::Case { .. } => unreachable!("`eval` answers these by reference"),
-                Expr::PatternComprehension { .. } => {
-                    // Handled by DataFusion path via PatternComprehensionExecExpr
-                    Err(anyhow::anyhow!(
-                        "Pattern comprehensions are handled by DataFusion executor"
-                    ))
+                Expr::PatternComprehension {
+                    path_variable,
+                    pattern,
+                    where_clause,
+                    map_expr,
+                } => {
+                    let pattern = pattern_naming_path(pattern, path_variable.as_deref());
+                    let query = comprehension_query(pattern, where_clause.as_deref(), map_expr);
+                    this.collect(&query, scope, prop_manager, params).await
                 }
                 Expr::CollectSubquery(query) => {
-                    // The twin of `CountSubquery` below: plan the body with the
-                    // current row's variables in scope so a correlated
-                    // reference resolves, run it, and gather the single column
-                    // it returns.
-                    let planner = this.subquery_planner();
-                    let (vars_in_scope, sub_params) = scope.for_subquery(query, params)?;
-                    let plan = planner
-                        .plan_with_scope(*query.clone(), vars_in_scope)
-                        .map_err(|e| {
-                            crate::typed_error::anyhow_with(
-                                format!("COLLECT subquery planning failed: {e}"),
-                                e,
-                            )
-                        })?;
-
-                    let results = this
-                        .execute(plan, prop_manager, &sub_params)
-                        .await
-                        .map_err(|e| {
-                            crate::typed_error::anyhow_with(
-                                format!("COLLECT subquery execution failed: {e}"),
-                                e,
-                            )
-                        })?;
-
-                    let mut collected = Vec::with_capacity(results.len());
-                    for mut result_row in results {
-                        // openCypher requires the body to return exactly one
-                        // column; anything else is a query error rather than an
-                        // arbitrary pick.
-                        if result_row.len() != 1 {
-                            return Err(anyhow!(
-                                "COLLECT {{ … }} must return exactly one column, got {}",
-                                result_row.len()
-                            ));
-                        }
-                        let (_, value) = result_row.drain().next().expect("one column");
-                        collected.push(value);
-                    }
-                    Ok(Value::List(collected))
+                    this.collect(query, scope, prop_manager, params).await
                 }
                 Expr::ArraySlice { array, start, end } => {
                     let container = this.eval(array, scope, prop_manager, params, ctx).await?;
@@ -701,26 +731,25 @@ impl Executor {
                 Expr::Wildcard => Err(anyhow!("`*` is not a value")),
                 Expr::FunctionCall { name, args, .. } => {
                     functions::check_arity(name, args.len())?;
-                    // Special case: startNode() returns the start node of a relationship
-                    if name.eq_ignore_ascii_case("STARTNODE") {
-                        let val = this
+                    // The nodes a relationship connects are in the row, not in
+                    // its value.
+                    let start = name.eq_ignore_ascii_case("startNode");
+                    if start || name.eq_ignore_ascii_case("endNode") {
+                        let relationship = this
                             .eval(&args[0], scope, prop_manager, params, ctx)
                             .await?;
-                        if let Value::Edge(edge) = &*val {
-                            return Ok(Self::find_node_by_vid(scope, edge.src));
+                        // A map the user spelled like one is none: its endpoint
+                        // would be read from storage by an id they made up.
+                        if matches!(&*relationship, Value::Map(_))
+                            && !node::is_absent(&relationship)
+                        {
+                            return Err(anyhow!(
+                                "TypeError: InvalidArgumentValue - {name}() requires a \
+                                 relationship argument, got map"
+                            ));
                         }
-                        return Ok(Value::Null);
-                    }
-
-                    // Special case: endNode() returns the end node of a relationship
-                    if name.eq_ignore_ascii_case("ENDNODE") {
-                        let val = this
-                            .eval(&args[0], scope, prop_manager, params, ctx)
-                            .await?;
-                        if let Value::Edge(edge) = &*val {
-                            return Ok(Self::find_node_by_vid(scope, edge.dst));
-                        }
-                        return Ok(Value::Null);
+                        return Ok(node::endpoint(&relationship, start)?
+                            .map_or(Value::Null, |vid| Self::find_node_by_vid(scope, vid)));
                     }
 
                     // Quantifier functions (ANY/ALL/NONE/SINGLE) as function calls are not supported.
@@ -898,6 +927,9 @@ impl Executor {
 
                 Expr::MapProjection { base, items } => {
                     let mut base = this.eval(base, scope, prop_manager, params, ctx).await?;
+                    if node::is_absent(&base) {
+                        return Ok(Value::Null);
+                    }
                     if items.contains(&MapProjectionItem::AllProperties) {
                         hydrate_entity_if_needed(&mut base, prop_manager, ctx).await?;
                     }

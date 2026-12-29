@@ -4,7 +4,9 @@
     "IN": { "id": 2, "src_labels": [], "dst_labels": [] },
     "KNOWN_BY": { "id": 3, "src_labels": [], "dst_labels": [] },
     "KNOWS": { "id": 4, "src_labels": [], "dst_labels": [] },
-    "SAME_AS": { "id": 5, "src_labels": [], "dst_labels": [] }
+    "SAME_AS": { "id": 5, "src_labels": [], "dst_labels": [] },
+    "SUGGESTED_FRIEND": { "id": 6, "src_labels": [], "dst_labels": [] },
+    "RISK_LINK": { "id": 7, "src_labels": [], "dst_labels": [] }
   },
   "indexes": [],
   "labels": {
@@ -21,8 +23,18 @@
       "name": { "type": "String", "nullable": true },
       "capital": { "type": "String", "nullable": true }
     },
+    "KNOWS": {
+      "weight": { "type": "Float64", "nullable": true }
+    },
     "Person": {
       "name": { "type": "String", "nullable": false }
+    },
+    "RISK_LINK": {
+      "score": { "type": "Float64", "nullable": true },
+      "detected_at": { "type": "DateTime", "nullable": true }
+    },
+    "SUGGESTED_FRIEND": {
+      "via": { "type": "String", "nullable": true }
     }
   },
   "schema_version": 1

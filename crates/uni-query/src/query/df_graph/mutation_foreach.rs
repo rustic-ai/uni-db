@@ -27,6 +27,7 @@ use std::sync::Arc;
 use uni_common::Value;
 use uni_cypher::ast::Expr;
 use uni_plugin::metered::OperatorMeter;
+use uni_query_functions::row_eval::node;
 
 use crate::query::df_graph::common::{collect_accounted, operator_reservation};
 use crate::query::planner::LogicalPlan;
@@ -245,13 +246,12 @@ async fn execute_foreach_inner(
             .map_err(|e| df_err("list evaluation failed", e))?;
 
         let items = match list_val {
-            Value::List(arr) => arr,
-            Value::Null => continue,
-            _ => {
-                return Err(datafusion::error::DataFusionError::Execution(
-                    "FOREACH requires a list expression".to_string(),
-                ));
-            }
+            Value::List(items) => items,
+            other => match node::elements(&other, "FOREACH") {
+                Ok(Some(items)) => items.into_owned(),
+                Ok(None) => continue,
+                Err(e) => return Err(df_err("list evaluation failed", e)),
+            },
         };
 
         // Execute body plans for each item.
