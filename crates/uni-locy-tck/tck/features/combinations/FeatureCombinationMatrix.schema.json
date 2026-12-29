@@ -22,51 +22,51 @@
   },
   "properties": {
     "Drug": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "SE": {
-      "name": { "type": "String", "nullable": true },
-      "sev": { "type": "Float64", "nullable": true }
+      "name": { "type": "String", "nullable": false },
+      "sev": { "type": "Float64", "nullable": false }
     },
     "Disease": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Node": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Account": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Factor": {
-      "type": { "type": "String", "nullable": true }
+      "type": { "type": "String", "nullable": false }
     },
     "Source": {
-      "type": { "type": "String", "nullable": true }
+      "type": { "type": "String", "nullable": false }
     },
     "Doc": {
-      "name": { "type": "String", "nullable": true },
-      "emb": { "type": "CypherValue", "nullable": true }
+      "name": { "type": "String", "nullable": false },
+      "emb": { "type": "CypherValue", "nullable": false }
     },
     "Category": {
-      "type": { "type": "String", "nullable": true }
+      "type": { "type": "String", "nullable": false }
     },
     "ADR": {
-      "freq": { "type": "Float64", "nullable": true }
+      "freq": { "type": "Float64", "nullable": false }
     },
     "SIG": {
-      "s": { "type": "Float64", "nullable": true }
+      "s": { "type": "Float64", "nullable": false }
     },
     "CAUSE": {
-      "prob": { "type": "Float64", "nullable": true }
+      "prob": { "type": "Float64", "nullable": false }
     },
     "RISK": {
-      "prob": { "type": "Float64", "nullable": true }
+      "prob": { "type": "Float64", "nullable": false }
     },
     "TRUST": {
-      "level": { "type": "Float64", "nullable": true }
+      "level": { "type": "Float64", "nullable": false }
     },
     "CHECK": {
-      "conf": { "type": "Float64", "nullable": true }
+      "conf": { "type": "Float64", "nullable": false }
     }
   },
   "schema_version": 1

@@ -82,9 +82,16 @@ impl TxView {
     }
 
     /// The statement's scope on the buffer: its writes pay the write throttle
-    /// once, and its side-effect counts see what it created.
-    pub(crate) fn statement_scope(&self) -> StatementScope {
-        StatementScope::begin(Arc::clone(&self.l0))
+    /// once, and its side-effect counts see what it created. What a statement
+    /// that `may_write` writes is held to the constraints when it ends
+    /// ([`UniInner::check_writes`]).
+    pub(crate) fn statement_scope(&self, may_write: bool) -> StatementScope {
+        let l0 = Arc::clone(&self.l0);
+        if may_write {
+            StatementScope::writing(l0)
+        } else {
+            StatementScope::begin(l0)
+        }
     }
 
     /// The state of the store the transaction began in.
@@ -290,11 +297,16 @@ impl UniInner {
                 let planned = self.front_end(&run).await?;
                 let db = planned.pinned.as_deref().unwrap_or(self);
                 let executor = db.begin(&run, &planned.env, &seen)?;
-                let _statement = run.tx.as_ref().map(TxView::statement_scope);
+                let writes = planned.plan.may_write();
+                let _statement = run.tx.as_ref().map(|tx| tx.statement_scope(writes));
                 let order = extract_projection_order(&planned.plan);
                 let began = Instant::now();
                 let (rows, mut profile) = db
-                    .bounded(&run, executor.profile(planned.plan, &run.params))
+                    .bounded(&run, async {
+                        let done = executor.profile(planned.plan, &run.params).await?;
+                        db.check_writes(run.tx.as_ref().filter(|_| writes)).await?;
+                        anyhow::Ok(done)
+                    })
                     .await?;
                 // The one planning time an operator tree cannot show.
                 profile.logical_planning_ms = planned.front.plan.as_secs_f64() * 1000.0;
@@ -686,6 +698,19 @@ impl UniInner {
         Ok(done)
     }
 
+    /// Holds what a statement wrote through `tx` to the constraints, once all
+    /// its clauses have run.
+    ///
+    /// # Errors
+    ///
+    /// [`UniError::Constraint`] for a row that violates one; a failed read.
+    pub(crate) async fn check_writes(&self, tx: Option<&TxView>) -> anyhow::Result<()> {
+        match (tx, &self.writer) {
+            (Some(tx), Some(writer)) => writer.check_statement_writes(&tx.l0).await,
+            _ => Ok(()),
+        }
+    }
+
     /// Executes `planned` and collects its rows.
     async fn rows(
         &self,
@@ -701,11 +726,16 @@ impl UniInner {
         } = planned;
         let db = pinned.as_deref().unwrap_or(self);
         let executor = db.begin(run, &env, seen)?;
-        let _statement = run.tx.as_ref().map(TxView::statement_scope);
+        let writes = plan.may_write();
+        let _statement = run.tx.as_ref().map(|tx| tx.statement_scope(writes));
         let order = extract_projection_order(&plan);
         let began = Instant::now();
         let rows = db
-            .bounded(run, executor.execute(plan, &db.properties, &run.params))
+            .bounded(run, async {
+                let rows = executor.execute(plan, &db.properties, &run.params).await?;
+                db.check_writes(run.tx.as_ref().filter(|_| writes)).await?;
+                anyhow::Ok(rows)
+            })
             .await?;
         db.result(run, &executor, rows, order, front, began.elapsed())
     }

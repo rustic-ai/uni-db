@@ -78,7 +78,7 @@
     },
     "FB": {
       "foobar": {
-        "nullable": true,
+        "nullable": false,
         "type": "CypherValue"
       }
     },

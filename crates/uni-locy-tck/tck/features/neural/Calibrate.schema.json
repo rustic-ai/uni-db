@@ -12,11 +12,11 @@
   "properties": {
     "Sample": {
       "idx": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       },
       "label": {
-        "nullable": true,
+        "nullable": false,
         "type": "Bool"
       },
       "score": {
@@ -26,7 +26,7 @@
     },
     "Supplier": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     }

@@ -9,15 +9,15 @@
   "properties": {
     "Item": {
       "idx": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       },
       "label": {
-        "nullable": true,
+        "nullable": false,
         "type": "Bool"
       },
       "prob": {
-        "nullable": true,
+        "nullable": false,
         "type": "Float64"
       }
     }

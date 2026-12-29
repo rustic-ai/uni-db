@@ -170,15 +170,14 @@ impl Uni {
             if let Some(writer) = inner.writer.as_ref()
                 && let Some(coord) = writer.flush_coordinator()
             {
-                if coord
+                // The hold keeps new flushes back until the coordinator is
+                // shut down.
+                let _hold = coord
                     .drain(self.inner.config.drop_fork_drain_timeout)
                     .await
-                    .is_err()
-                {
-                    return Err(UniError::PendingFlushTimeout {
+                    .map_err(|_| UniError::PendingFlushTimeout {
                         name: name.to_string(),
-                    });
-                }
+                    })?;
                 // Drop submit_tx + await finalizer task exit so
                 // Arc<storage> (+ Arc<ForkScope>) drops on this writer.
                 coord.shutdown().await;
@@ -721,7 +720,10 @@ impl Uni {
         };
 
         let primary_tx = primary.tx().await?;
-        // An error drops `primary_tx`, which rolls back what it holds.
+        // One operation: two rows may trade a key, or an edge's end be written
+        // after it. An error drops `primary_tx`, which rolls back what it holds.
+        let promoting = primary_tx.view();
+        let scope = promoting.statement_scope(true);
         let report = fork_diff::run_promote(
             fork_name,
             &fork,
@@ -732,6 +734,8 @@ impl Uni {
             baseline.as_ref(),
         )
         .await?;
+        primary_tx.check_writes(&promoting).await?;
+        drop(scope);
         primary_tx.commit().await?;
         Ok(report)
     }

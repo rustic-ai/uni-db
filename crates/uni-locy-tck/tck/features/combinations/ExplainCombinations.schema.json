@@ -11,17 +11,17 @@
   },
   "properties": {
     "Node": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Doc": {
-      "name": { "type": "String", "nullable": true },
-      "embedding": { "type": "CypherValue", "nullable": true }
+      "name": { "type": "String", "nullable": false },
+      "embedding": { "type": "CypherValue", "nullable": false }
     },
     "CAUSE": {
-      "prob": { "type": "Float64", "nullable": true }
+      "prob": { "type": "Float64", "nullable": false }
     },
     "HAS": {
-      "score": { "type": "Float64", "nullable": true }
+      "score": { "type": "Float64", "nullable": false }
     }
   },
   "schema_version": 1

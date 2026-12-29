@@ -2447,6 +2447,26 @@ impl<'a> NativeExecutionAdapter<'a> {
         ast: Query,
         params: uni_common::Params,
     ) -> std::result::Result<uni_query::QueryResult, LocyError> {
+        self.run_command_typed(ast, params)
+            .await
+            .map_err(|e| self.command_error(e))
+    }
+
+    /// The error of a command as the program reports it.
+    fn command_error(&self, error: UniError) -> LocyError {
+        match error {
+            // The budget is the program's, not the command's.
+            UniError::Timeout { .. } if self.budget.is_some() => self.timeout_error(),
+            e => LocyError::executor(e.to_string(), e),
+        }
+    }
+
+    /// [`Self::run_command`] with the error as the statement raised it.
+    async fn run_command_typed(
+        &self,
+        ast: Query,
+        params: uni_common::Params,
+    ) -> std::result::Result<uni_query::QueryResult, UniError> {
         let timeout = self
             .deadline
             .map(|deadline| deadline.saturating_duration_since(Instant::now()));
@@ -2461,11 +2481,7 @@ impl<'a> NativeExecutionAdapter<'a> {
             free_names: self.free_names.clone(),
             ..StatementRun::new("<locy>", params)
         };
-        self.db.run_ast(ast, run).await.map_err(|e| match e {
-            // The budget is the program's, not the command's.
-            UniError::Timeout { .. } if self.budget.is_some() => self.timeout_error(),
-            e => LocyError::executor(e.to_string(), e),
-        })
+        self.db.run_ast(ast, run).await
     }
 
     /// How many mutations the buffer the commands write to has taken.
@@ -2745,6 +2761,35 @@ impl LocyExecutionContext for NativeExecutionAdapter<'_> {
         let before = self.mutation_count().await;
         self.run_command(ast, params).await?;
         Ok(self.mutation_count().await.saturating_sub(before))
+    }
+
+    async fn apply_proposal(&self, ast: Query) -> std::result::Result<bool, LocyError> {
+        // Marking the buffer is safe only on a copy: rows it lets in must not
+        // reach a transaction.
+        if self.l0_save_stack.lock().unwrap().is_empty() {
+            return Err(LocyError::SavepointFailed {
+                message: "a proposal needs a forked state".into(),
+            });
+        }
+        self.advance_epoch();
+        let state = self.active_l0();
+        let mark = |on: bool| {
+            if let Some(l0) = &state {
+                l0.write().proposals = on;
+            }
+        };
+        mark(true);
+        let applied = self.run_command_typed(ast, uni_common::Params::new()).await;
+        mark(false);
+        match applied {
+            Ok(_) => Ok(true),
+            Err(UniError::Constraint { .. }) => Ok(false),
+            Err(e) => Err(self.command_error(e)),
+        }
+    }
+
+    fn properties_to_supply(&self, edge_type: &str) -> Vec<String> {
+        self.db.schema.schema().properties_to_supply(edge_type)
     }
 
     async fn fork_l0(&self) -> std::result::Result<(), LocyError> {

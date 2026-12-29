@@ -51,7 +51,7 @@
     },
     "Begin": {
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "CypherValue"
       }
     },
@@ -61,25 +61,25 @@
         "type": "Int64"
       },
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "T1": {
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "T2": {
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "T3": {
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     }

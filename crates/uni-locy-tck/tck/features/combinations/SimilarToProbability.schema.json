@@ -13,23 +13,23 @@
   },
   "properties": {
     "Doc": {
-      "name": { "type": "String", "nullable": true },
-      "embedding": { "type": "CypherValue", "nullable": true }
+      "name": { "type": "String", "nullable": false },
+      "embedding": { "type": "CypherValue", "nullable": false }
     },
     "Signal": {
-      "name": { "type": "String", "nullable": true },
-      "vec": { "type": "CypherValue", "nullable": true }
+      "name": { "type": "String", "nullable": false },
+      "vec": { "type": "CypherValue", "nullable": false }
     },
     "Asset": {
-      "name": { "type": "String", "nullable": true },
-      "ref_vec": { "type": "CypherValue", "nullable": true }
+      "name": { "type": "String", "nullable": false },
+      "ref_vec": { "type": "CypherValue", "nullable": false }
     },
     "Part": {
-      "name": { "type": "String", "nullable": true },
-      "spec": { "type": "CypherValue", "nullable": true }
+      "name": { "type": "String", "nullable": false },
+      "spec": { "type": "CypherValue", "nullable": false }
     },
     "Assembly": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     }
   },
   "schema_version": 1

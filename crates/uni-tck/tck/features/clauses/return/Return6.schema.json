@@ -36,19 +36,19 @@
   "properties": {
     "ATE": {
       "times": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "Person": {
       "age": {
-        "nullable": true,
+        "nullable": false,
         "type": "CypherValue"
       }
     },
     "T": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     }

@@ -19,34 +19,34 @@
   },
   "properties": {
     "Node": {
-      "name": { "type": "String", "nullable": true },
+      "name": { "type": "String", "nullable": false },
       "score": { "type": "Float64", "nullable": true },
       "risk": { "type": "Float64", "nullable": true }
     },
     "Risk": {
-      "score": { "type": "Float64", "nullable": true }
+      "score": { "type": "Float64", "nullable": false }
     },
     "Drug": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Disease": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "SE": {
-      "name": { "type": "String", "nullable": true },
-      "sev": { "type": "Float64", "nullable": true }
+      "name": { "type": "String", "nullable": false },
+      "sev": { "type": "Float64", "nullable": false }
     },
     "CAUSE": {
-      "prob": { "type": "Float64", "nullable": true }
+      "prob": { "type": "Float64", "nullable": false }
     },
     "CHECK": {
-      "conf": { "type": "Float64", "nullable": true }
+      "conf": { "type": "Float64", "nullable": false }
     },
     "ADR": {
-      "freq": { "type": "Float64", "nullable": true }
+      "freq": { "type": "Float64", "nullable": false }
     },
     "SIGNAL": {
-      "strength": { "type": "Float64", "nullable": true }
+      "strength": { "type": "Float64", "nullable": false }
     }
   },
   "schema_version": 1

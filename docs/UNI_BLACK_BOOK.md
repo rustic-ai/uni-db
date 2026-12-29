@@ -1121,7 +1121,7 @@ EdgeTypeMeta {
 }
 ```
 
-Declared endpoints are enforced on write (wave P1, G2). `Writer::insert_edge` — the create path behind `CREATE`, `MERGE`, `Transaction::bulk_insert_edges`, `COPY … FROM` and fork promote — calls `check_edge_endpoints`: an endpoint passes when it carries at least one declared label, read from the writing transaction's buffer first, then the committed buffers, the `VidLabelsIndex`, and storage. `Writer::update_edge` (a `SET` / `REMOVE` on an existing edge) does not re-check. A `REMOVE n:L` that would leave one of `n`'s existing edges outside its declaration is refused (`Executor::check_label_removal_keeps_edges_declared`, probing the CSR + L0 overlay with `get_neighbors`). Both raise `UniError::EdgeEndpointViolation { edge_type, endpoint, labels, allowed }`. An edge type that declares no labels for an end accepts any vertex there, but it must exist: the paths that take ids from the caller (`bulk_insert_edges`, `BulkWriter::insert_edges`) refuse a deleted or unknown one with `UniError::Constraint` (`Writer::check_endpoints_exist`). Before, the writer checked nothing, while the planner narrows unlabelled endpoints by the declaration; stores written before the check may still hold violating edges, and the read side does not drop them.
+Declared endpoints are enforced on write (wave P1, G2), at the end of the statement when one writes. `Writer::insert_edge` — the create path behind `CREATE`, `MERGE`, `Transaction::bulk_insert_edges`, `COPY … FROM` and fork promote — calls `check_edge_endpoints`: an endpoint passes when it carries at least one declared label, read from the writing transaction's buffer first, then the committed buffers, the `VidLabelsIndex`, and storage. `Writer::update_edge` (a `SET` / `REMOVE` on an existing edge) does not re-check. A `REMOVE n:L` that would leave one of `n`'s existing edges outside its declaration is refused (`Executor::ends_losing_their_label` finds them in the CSR + L0 overlay with `get_neighbors`, `Writer::check_label_removal` decides), unless the statement deletes the edge or gives the label back. Both raise `UniError::EdgeEndpointViolation { edge_type, endpoint, labels, allowed }`. An edge type that declares no labels for an end accepts any vertex there, but it must exist: the paths that take ids from the caller (`bulk_insert_edges`, `BulkWriter::insert_edges`) refuse a deleted or unknown one with `UniError::Constraint` (`Writer::check_endpoints_exist`). Before, the writer checked nothing, while the planner narrows unlabelled endpoints by the declaration; stores written before the check may still hold violating edges, and the read side does not drop them.
 
 ### PropertyMeta
 
@@ -2705,10 +2705,25 @@ of these caches.
 
 1. **Validate**: `check_write_pressure()` — enforce write throttle limits
 2. **Declared form + embed**: `Writer::put_in_declared_form()` (CRDTs validated, float lists in `VECTOR` columns made `Vector`s, integers in float columns made floats), then `Writer::fill_auto_embeddings()` — fill every auto-embedded column the row lacks, for every label of the vertex that declares one, in model calls of at most `AUTO_EMBED_CHUNK` (256) texts (or defer it to the flush under `defer_embeddings`)
-3. **Constrain**: Validate constraints (NOT NULL, UNIQUE, EXISTS, CHECK, global ext_id uniqueness)
+3. **Constrain**: Validate constraints (NOT NULL, UNIQUE, NODE KEY, EXISTS, CHECK, global ext_id uniqueness, declared edge endpoints). A write of a running statement is only noted here and checked when the statement ends (see *Constraints are checked when the statement ends*); one outside any statement is checked now
 4. **Merge**: `prepare_vertex_upsert()` / `prepare_edge_upsert()` — CRDT merge for CRDT properties, LWW for others. The row written is the entity's whole state, so the merge reads whichever layer holds it, storage included; an edge flushes as a full row and readers take its newest one. A batched `SET` hands the writer the CRDT state its own prefetch read (`Writer::carry_stored_edge_crdts`), so an edge update costs no read per row
 5. **Log**: `WAL::append(mutation)` — buffer mutation for durability
 6. **Buffer**: Write to L0Buffer (SimpleGraph topology + property maps + version tracking)
+
+### Constraints are checked when the statement ends
+
+A clause may leave a row that a later clause completes (`CREATE (d)-[r:B]->(p) SET r += {..}`), and two rows may share a key until the other has moved (`SET n.k = n.k + 1`). So a statement is held to the constraints as it leaves the graph.
+
+- `StatementScope::writing(l0)` opens the scope of a statement that may write (`LogicalPlan::may_write`). While one is open, the buffer notes in `L0Buffer::unchecked` which vertices and edges were written, instead of the writer checking them. Rows and keys enter the buffer at once, so later clauses read them.
+- `Writer::check_statement_writes` runs once, before the outermost writing scope closes, on the rows as they stand: required properties, `EXISTS`, `CHECK`, unique and node keys, `ext_id`, the declared labels of a new edge's ends, and the ends that lost a label (`Writer::check_label_removal`). A row deleted meanwhile is skipped. A commit runs it too, for whatever is still owed.
+- Statements that write in one transaction at the same time are checked by the last of them to end.
+- `KeyIndex` keeps every holder of a key, since several may hold it until the statement ends. With only the last one, an entity whose key another took and gave back was forgotten.
+- A cursor is checked during its first poll, before it hands out a row; a writing `UNION` is collected whole first.
+- What runs outside a transaction (a declared trigger's action) goes through `Writer::run_unattended_statement`: a buffer of its own, one check, one commit. A refused action leaves nothing.
+- Fork promote is one scope: its patterns are checked together.
+- Conversion to a property's declared type is not deferred: a value the type cannot hold is refused where it is written.
+
+A refused statement has written to the transaction's buffer, so the transaction can only roll back.
 
 ### L0 → L1 Flush
 
@@ -2738,8 +2753,8 @@ Two refinements to this sequence:
   observe post-pin writes, and uncontended commits never pay for the clone.
 - **`flush_to_l1` is a synchronization barrier.** Fork setup, shutdown and test
   fixtures rely on it meaning *all writes are now durably in Lance*. With async
-  flush on it first drains in-flight streams, bounded by `flush_drain_timeout`
-  (default 900s). **A drain that does not finish is an error**, never a silent
+  flush on it first waits for the streams begun before it, bounded by
+  `flush_drain_timeout` (default 900s). **A drain that does not finish is an error**, never a silent
   partial flush.
 
   This was a live defect: the drain was previously bounded by
@@ -2750,6 +2765,19 @@ Two refinements to this sequence:
   `BuildOutcome::NotAttempted`, which maps to `Online`. The observable effect was
   an ANN index that was never built while queries silently fell back to an exact
   scan of the unflushed L0. See `docs/perf/ann-2026-08-25.md`.
+- **Two waits for background flushes, neither prolonged by steady writes.** Up to
+  7.0.0 every waiter waited for the pending count to reach zero, which a writer
+  that always has a next flush pending never lets it do: a fork took its whole
+  10 s allowance, and a flush, a declaration or a snapshot failed at
+  `flush_drain_timeout`. `FlushCoordinator::drain_issued` waits for the flushes
+  whose rotation came before the call, which is what a barrier needs
+  (`flush_to_l1`, the fork point, the label backfill). `drain` waits for none in
+  flight and returns a `RotationHold`: while it lives, `flush_after_commit` and
+  `check_flush_in_background` start no flush, and commits go on into the current
+  L0. `Writer::lock_without_flushes` keeps the hold until it has `flush_lock`
+  (declarations, snapshot create, delete and restore), and `drop_fork` until the
+  fork's coordinator is shut down. Guard: `flush_resilience` in `uni-store`, which
+  stops each flush at a gate and so sets the order of events itself.
 
 ### BulkWriter Path
 
@@ -3084,8 +3112,9 @@ L0Buffer {
     mutation_count: usize,                       // For flush decisions
     mutation_stats: MutationStats,               // Statement side-effect counters (see below)
     estimated_size: usize,                       // O(1) maintained estimate
-    constraint_index: HashMap<Vec<u8>, Vid>,     // Unique constraint lookups
+    constraint_index: KeyIndex<Vec<u8>, Vid>,    // Unique constraint lookups, every holder of a key
     constraint_keys_by_vid: HashMap<Vid, Vec<KeySlot>>, // Key held or given up, per constraint
+    unchecked: Unchecked,                        // Writes whose constraint check waits for the statement's end
     vertex_removals: Removals<Vid>,              // Properties removed here (edge_removals alike)
     wal: Option<Arc<WriteAheadLog>>,             // Durability
     wal_lsn_at_flush: u64,                       // WAL LSN at rotation
@@ -13331,7 +13360,7 @@ Quick reference of all anti-patterns from every chapter:
 
 ---
 
-*The Uni Black Book — Version 7.0.0*
+*The Uni Black Book — Version 7.0.1*
 *Generated from Uni DB codebase analysis*
 
 

@@ -33,7 +33,7 @@
   "properties": {
     "Person": {
       "age": {
-        "nullable": true,
+        "nullable": false,
         "type": "CypherValue"
       }
     }

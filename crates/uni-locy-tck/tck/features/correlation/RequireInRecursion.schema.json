@@ -15,17 +15,17 @@
   "properties": {
     "Entity": {
       "designated": {
-        "nullable": true,
+        "nullable": false,
         "type": "Bool"
       },
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "OWNS": {
       "pct": {
-        "nullable": true,
+        "nullable": false,
         "type": "Float64"
       }
     }

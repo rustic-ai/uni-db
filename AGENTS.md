@@ -390,6 +390,11 @@
   units are never waited for and make no table busy. Commits made outside one are loose.
   A unit's guard must travel with whatever finalizes it (a bulk re-drive's included), so
   a dropped future closes the unit.
+- **Wait for background flushes with `drain_issued` or `lock_without_flushes`.** The
+  first waits for the flushes begun before it, enough for "what is committed is in
+  storage". The second is for a caller that needs none in flight: it holds new ones
+  back until it has `flush_lock`. Never wait for `pending_flush_count` to reach zero
+  without a `RotationHold`: under steady writes it does not.
 - **A failed commit has no effect; only plain appends are requeued.** A WAL
   flush failure (serialize, put, fsync) drops every commit span it carried
   (`reject_unflushed`) and puts back only plain `append`s, which are already in
@@ -489,6 +494,15 @@
   load). Compacted edges can be found no other way.
 - **A write that gives a key up records it** (`KeySlot::Vacant`, through
   `key_slots` and `record_*_keys`), so a commit frees the key in the main buffer.
+- **A statement is checked once, when it ends**, on the rows it leaves
+  (`Writer::check_statement_writes`), never as each clause writes: a later clause
+  may complete a row or move a key. A new way to run a writing statement opens
+  `StatementScope::writing` on the buffer and calls the check before the scope
+  closes and before it hands out a row; a new constraint defers through
+  `L0Buffer::defer_*` and is checked there.
+  `constraint_keys::statement_end` runs every rule over every shape of write.
+- **A key can have several holders until the statement ends.** Read them all
+  (`KeyIndex::holders`); one holder alone is not the answer.
 - **Pending buffers have no plain iterator.** Ask `L0Chain` (`find`,
   `vertex_labels`) for what holds now; `PendingBuffers::oldest_first` is only for
   laying newer state over older.

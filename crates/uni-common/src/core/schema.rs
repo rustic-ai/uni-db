@@ -1771,6 +1771,40 @@ impl Schema {
         missing
     }
 
+    /// The properties a new relationship of `edge_type` must be given a value
+    /// for, in name order: those declared `NOT NULL` or held to exist by a
+    /// constraint, without the ones a `DEFAULT` fills.
+    #[must_use]
+    pub fn properties_to_supply(&self, edge_type: &str) -> Vec<String> {
+        let declared = self.properties.get(edge_type);
+        let required = declared
+            .into_iter()
+            .flatten()
+            .filter(|(_, meta)| meta.required_on_write())
+            .map(|(name, _)| name);
+        let must_exist = self
+            .constraints
+            .iter()
+            .filter(|c| {
+                c.enabled && matches!(&c.target, ConstraintTarget::EdgeType(t) if t == edge_type)
+            })
+            .flat_map(|c| match &c.constraint_type {
+                ConstraintType::Exists { property } => std::slice::from_ref(property),
+                ConstraintType::NodeKey { properties } => properties.as_slice(),
+                _ => &[],
+            });
+        let has_default = |name: &String| {
+            declared
+                .and_then(|d| d.get(name))
+                .is_some_and(|meta| meta.default.is_some())
+        };
+        let names: std::collections::BTreeSet<&String> = required
+            .chain(must_exist)
+            .filter(|name| !has_default(name))
+            .collect();
+        names.into_iter().cloned().collect()
+    }
+
     /// Fill `props` with the DDL `DEFAULT` of every active property one of
     /// `entities` (labels or edge types) declares and `props` does not name.
     ///

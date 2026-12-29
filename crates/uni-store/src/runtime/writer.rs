@@ -4,7 +4,8 @@
 use crate::backend::types::{FilterExpr, Scalar};
 use crate::runtime::attended::{Caller, attended};
 use crate::runtime::constraints::{
-    BatchCheck, HorizonProbe, KeySlot, Owner, RowKey, check_row, duplicate_key, key_slots,
+    BatchCheck, HorizonProbe, KeySlot, Owner, RowKey, WrittenRows, check_proposed_row, check_row,
+    check_written_ext_ids, duplicate_key, key_slots,
 };
 use crate::runtime::context::QueryContext;
 use crate::runtime::embed_caps::is_multivector_property;
@@ -12,7 +13,9 @@ use crate::runtime::flush_coordinator::{
     FinalizeFn, FlushCoordinator, FlushOutcome as AsyncFlushOutcome, RotatedFlush, SharedFlushCtx,
 };
 use crate::runtime::id_allocator::IdAllocator;
-use crate::runtime::l0::{L0Buffer, Removals, TombstoneEntry, nulls_of};
+use crate::runtime::l0::{
+    EdgeEnd, L0Buffer, OwedCheck, Removals, StatementScope, TombstoneEntry, Unchecked, nulls_of,
+};
 use crate::runtime::l0_manager::{L0Manager, LayerAnswer, PendingBuffers};
 use crate::runtime::l0_visibility;
 use crate::runtime::property_manager::PropertyManager;
@@ -36,6 +39,7 @@ use uni_common::Value;
 use uni_common::config::UniConfig;
 use uni_common::core::fork::ForkId;
 use uni_common::core::id::{Eid, Vid};
+use uni_common::core::names::{self, NameKind};
 use uni_common::core::schema::{ConstraintTarget, IndexDefinition};
 use uni_common::core::snapshot::{EdgeSnapshot, LabelSnapshot, SnapshotManifest};
 use uni_xervo::error::RuntimeError;
@@ -2270,6 +2274,59 @@ impl Writer {
         Arc::new(RwLock::new(buf))
     }
 
+    /// Runs `body` as one statement of its own, for work that belongs to no
+    /// transaction: a trigger's action after its commit, or a procedure called
+    /// outside one.
+    ///
+    /// `body` writes to the buffer it is given. Its writes are held to the
+    /// constraints when it ends and become visible together, or not at all.
+    /// They do not conflict with transactions that ran beside it: like any write
+    /// outside a transaction, they follow whatever is committed when they land.
+    ///
+    /// # Errors
+    ///
+    /// `body`'s error, `UniError::Constraint` for a row that violates a
+    /// constraint, and `UniError::ConstraintConflict` when a commit beside it
+    /// took one of its keys. Nothing of it is written then.
+    pub async fn run_unattended_statement<T, F>(
+        self: &Arc<Self>,
+        body: impl FnOnce(Arc<RwLock<L0Buffer>>) -> F,
+    ) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        /// Commits that may slip in between the stamp and the commit's turn.
+        const ATTEMPTS: usize = 64;
+        let l0 = self.create_transaction_l0();
+        l0.write().occ_read_set = None;
+        let done = {
+            let _statement = StatementScope::writing(Arc::clone(&l0));
+            let done = body(Arc::clone(&l0)).await?;
+            self.check_statement_writes(&l0).await?;
+            done
+        };
+        if l0.read().mutation_count == 0 {
+            return Ok(done);
+        }
+        for attempt in 1.. {
+            l0.write().occ_read_seq = self
+                .commit_sequence
+                .load(crate::runtime::sync::Ordering::Relaxed);
+            match self.commit_transaction_l0(Arc::clone(&l0)).await {
+                Ok(_) => break,
+                // Refused before anything was logged, so it can be tried again.
+                Err(e)
+                    if attempt < ATTEMPTS
+                        && matches!(
+                            e.downcast_ref(),
+                            Some(uni_common::UniError::SerializationConflict { .. })
+                        ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(done)
+    }
+
     /// Resolve the target L0 buffer for a mutation.
     ///
     /// When `tx_l0` is `Some`, the mutation targets a transaction-private buffer.
@@ -2639,7 +2696,7 @@ impl Writer {
                         message: format!("{what} already committed by a concurrent transaction"),
                     })
                 };
-                for (key, vid) in &tx_l0.constraint_index {
+                for (key, vid) in tx_l0.constraint_index.iter() {
                     if overlay
                         .key_holder(key, *vid)
                         .is_some_and(|holder| !tx_l0.vertex_gave_up_key(key, holder))
@@ -2647,7 +2704,7 @@ impl Writer {
                         return Err(taken("unique key"));
                     }
                 }
-                for (key, eid) in &tx_l0.edge_constraint_index {
+                for (key, eid) in tx_l0.edge_constraint_index.iter() {
                     if overlay
                         .edge_key_holder(key, *eid)
                         .is_some_and(|holder| !tx_l0.edge_gave_up_key(key, holder))
@@ -2659,16 +2716,16 @@ impl Writer {
                 // Same race window for global ext_id uniqueness: the per-insert
                 // check ran against an older main L0; re-probe the committed
                 // index here, where commits serialize.
-                for (ext_id, vid) in &tx_l0.extid_index {
-                    let holds = |owner: &Vid| {
-                        *owner != *vid
-                            && !tx_l0.vertex_tombstones.contains(owner)
-                            && !tx_l0.vertex_properties.contains_key(owner)
-                            && overlay.ext_id_verdict(*owner, ext_id) != Some(false)
+                for (ext_id, vid) in tx_l0.extid_index.iter() {
+                    let holds = |owner: Vid| {
+                        owner != *vid
+                            && !tx_l0.vertex_tombstones.contains(&owner)
+                            && !tx_l0.vertex_properties.contains_key(&owner)
+                            && overlay.ext_id_verdict(owner, ext_id) != Some(false)
                     };
                     let taken = overlay
                         .newest_first()
-                        .any(|b| b.read().extid_index.get(ext_id).is_some_and(holds));
+                        .any(|b| b.read().extid_index.holders(ext_id).any(holds));
                     if taken {
                         metrics::counter!("uni_ssi_constraint_conflicts_total").increment(1);
                         return Err(anyhow::Error::new(
@@ -2741,6 +2798,10 @@ impl Writer {
             let tx_l0 = tx_l0_arc.read();
             self.validate_edge_endpoints_overlay(&tx_l0)?;
         }
+
+        // Every statement checked what it wrote when it ended; whatever wrote
+        // through a statement's scope and did not is checked here.
+        self.check_statement_writes(&tx_l0_arc).await?;
 
         // A declaration that landed while the transaction was open: its
         // statements validated property values against the schema before it,
@@ -3055,8 +3116,11 @@ impl Writer {
                 // flush would hit the same stall with no timeout and hang holding
                 // `flush_lock`, cascading into a full runtime park. A stalled
                 // async flush is instead bounded by `flush_stream_timeout`, which
-                // frees its permit for the retry.
-                if coord.pending_flush_count() < self.config.max_pending_flushes {
+                // frees its permit for the retry. A caller waiting for the
+                // pending flushes to end holds new ones back (`RotationHold`).
+                if !coord.rotations_held()
+                    && coord.pending_flush_count() < self.config.max_pending_flushes
+                {
                     match coord.try_acquire_permit() {
                         Some(permit) => {
                             match self.flush_l0_rotate().await {
@@ -3125,7 +3189,8 @@ impl Writer {
                         }
                     }
                 } else {
-                    // Pipeline full — possibly a stalled flush occupying a slot.
+                    // Held back, or pipeline full — possibly a stalled flush
+                    // occupying a slot.
                     // Skip and retry on a later commit rather than blocking on an
                     // inline flush that could hit the same stall (issue #132).
                     metrics::counter!("uni_flush_trigger_skipped_total").increment(1);
@@ -3475,7 +3540,8 @@ impl Writer {
     }
 
     /// Edge counterpart of [`validate_vertex_constraints`](Self::validate_vertex_constraints).
-    /// `properties` is the edge's full row.
+    /// `properties` is the edge's full row. In a buffer of proposals
+    /// ([`L0Buffer::proposals`]) a required property may be missing.
     ///
     /// # Errors
     /// `UniError::Constraint` when a key collides with another live edge, a
@@ -3489,7 +3555,12 @@ impl Writer {
     ) -> Result<()> {
         let schema = self.schema_manager.schema();
         let owner = Owner::EdgeType(edge_type_name);
-        let keys = check_row(&schema, owner, properties, &|_| false)?;
+        let proposed = tx_l0.is_some_and(|l0| l0.read().proposals);
+        let keys = if proposed {
+            check_proposed_row(&schema, owner, properties)?
+        } else {
+            check_row(&schema, owner, properties, &|_| false)?
+        };
         if keys.is_empty() {
             return Ok(());
         }
@@ -3608,8 +3679,10 @@ impl Writer {
                 .await?;
             return Ok(());
         }
-        self.validate_vertex_constraints(vid, &props, gained, tx_l0)
-            .await?;
+        if !tx_l0.is_some_and(|l0| l0.write().defer_vertex_check(vid, Some(gained))) {
+            self.validate_vertex_constraints(vid, &props, gained, tx_l0)
+                .await?;
+        }
         let slots = vertex_key_slots(&schema, gained, &props);
         let _flush_lock_guard = match tx_l0 {
             None => Some(self.flush_lock.lock().await),
@@ -4205,8 +4278,10 @@ impl Writer {
                 .await?;
         }
         self.fill_generated_columns(labels, std::slice::from_mut(&mut properties))?;
-        self.validate_vertex_constraints(vid, &properties, labels, tx_l0)
-            .await?;
+        if !tx_l0.is_some_and(|l0| l0.write().defer_vertex_check(vid, None)) {
+            self.validate_vertex_constraints(vid, &properties, labels, tx_l0)
+                .await?;
+        }
         self.prepare_vertex_upsert(vid, &mut properties, labels, tx_l0)
             .await?;
 
@@ -4557,8 +4632,14 @@ impl Writer {
             if labels.is_empty() {
                 return Err(anyhow!("No labels provided"));
             }
-            self.validate_vertex_batch_constraints(&vids, &properties_batch, &labels, tx_l0)
-                .await?;
+            let deferred = tx_l0.is_some_and(|l0| {
+                let mut l0 = l0.write();
+                vids.iter().all(|vid| l0.defer_vertex_check(*vid, None))
+            });
+            if !deferred {
+                self.validate_vertex_batch_constraints(&vids, &properties_batch, &labels, tx_l0)
+                    .await?;
+            }
 
             // Batch prepare (CRDT merging if needed): every CRDT property any of
             // the labels declares, read through the first label declaring it.
@@ -4884,7 +4965,7 @@ impl Writer {
     ///
     /// Refused with `UniError::EdgeEndpointViolation` when the edge type
     /// declares source or target labels and the endpoint carries none of
-    /// them. Counted as a create in the buffer's `MutationStats`. To rewrite
+    /// them, at the end of the statement that writes it if there is one. Counted as a create in the buffer's `MutationStats`. To rewrite
     /// an existing edge's row use [`Self::update_edge`].
     #[expect(clippy::too_many_arguments)]
     pub async fn insert_edge(
@@ -4897,14 +4978,16 @@ impl Writer {
         edge_type_name: Option<String>,
         tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
     ) -> Result<()> {
-        self.check_edge_endpoints(
-            src_vid,
-            dst_vid,
-            edge_type,
-            edge_type_name.as_deref(),
-            tx_l0,
-        )
-        .await?;
+        if !tx_l0.is_some_and(|l0| l0.write().defer_edge_check(eid, true)) {
+            self.check_edge_endpoints(
+                src_vid,
+                dst_vid,
+                edge_type,
+                edge_type_name.as_deref(),
+                tx_l0,
+            )
+            .await?;
+        }
         Box::pin(self.write_edge_row(
             src_vid,
             dst_vid,
@@ -5268,9 +5351,12 @@ impl Writer {
 
         // Enforce the edge type's declared constraints (UNIQUE / NODE KEY
         // across the full write horizon, EXISTS / CHECK on the row) before the
-        // edge lands; its keys are registered as it does, so later writes (this
-        // tx and concurrent ones) observe it.
-        if let Some(type_name) = constrained_type.as_deref() {
+        // edge lands, or when the statement that writes it ends. Its keys are
+        // registered as it lands, so later writes (this tx and concurrent
+        // ones) observe it.
+        if let Some(type_name) = constrained_type.as_deref()
+            && !tx_l0.is_some_and(|l0| l0.write().defer_edge_check(eid, create))
+        {
             self.validate_edge_constraints(eid, type_name, &properties, tx_l0)
                 .await?;
         }
@@ -5424,8 +5510,8 @@ impl Writer {
     /// that (a loaded machine, a slow disk, a debug build) failed a user
     /// commit with `CommitTimeout` although no other commit was running.
     ///
-    /// Does not wait for the flush to land. When the pipeline is full the
-    /// flush is skipped; the next tick retries it. Without async flush this
+    /// Does not wait for the flush to land. When the pipeline is full, or new
+    /// flushes are held back, the flush is skipped; the next tick retries it. Without async flush this
     /// is [`Self::check_flush`].
     ///
     /// # Errors
@@ -5442,7 +5528,8 @@ impl Writer {
         if !self.should_flush() {
             return Ok(());
         }
-        if coord.pending_flush_count() >= self.config.max_pending_flushes {
+        if coord.rotations_held() || coord.pending_flush_count() >= self.config.max_pending_flushes
+        {
             metrics::counter!("uni_flush_trigger_skipped_total").increment(1);
             return Ok(());
         }
@@ -5904,6 +5991,238 @@ impl Writer {
         Ok(())
     }
 
+    /// Holds what a statement wrote in `tx_l0` to the constraints, as it stands
+    /// now that the statement ends.
+    ///
+    /// A clause may leave a row that a later clause of the statement completes
+    /// (`CREATE (a)-[r:R]->(b) SET r += $props`), or give two rows one key until
+    /// the other has moved (`SET a.k = b.k, b.k = 2`), so no write of a
+    /// [`StatementScope::writing`] scope is judged by itself. A row the
+    /// statement wrote and deleted has nothing to answer for. Within an
+    /// enclosing statement this does nothing: that one answers for all.
+    ///
+    /// # Errors
+    ///
+    /// `UniError::Constraint` for the first row that violates a constraint; a
+    /// failed read. The statement has failed then, and what it wrote is not to
+    /// be committed.
+    ///
+    /// [`StatementScope::writing`]: crate::runtime::l0::StatementScope::writing
+    pub async fn check_statement_writes(&self, tx_l0: &Arc<RwLock<L0Buffer>>) -> Result<()> {
+        /// Rows checked at a time, which bounds what is copied of them.
+        const ROWS: usize = 4096;
+        let Unchecked {
+            vertices,
+            edges,
+            ends,
+            ..
+        } = tx_l0.write().take_unchecked();
+        // In the order they were created, so that the same statement always
+        // reports the same row.
+        let mut vertices: Vec<(Vid, OwedCheck)> = vertices.into_iter().collect();
+        vertices.sort_unstable_by_key(|(vid, _)| *vid);
+        for chunk in vertices.chunks(ROWS) {
+            self.check_written_vertices(chunk, tx_l0).await?;
+        }
+        let mut edges: Vec<(Eid, bool)> = edges.into_iter().collect();
+        edges.sort_unstable();
+        for chunk in edges.chunks(ROWS) {
+            self.check_written_edges(chunk, tx_l0).await?;
+        }
+        self.check_bereft_ends(ends, tx_l0).await
+    }
+
+    /// Holds a removal of labels to what the edges of the vertex need: `ends`
+    /// are those the labels it keeps, `remaining`, leave without a declared one.
+    /// Checked when the statement ends, or now when none answers for it.
+    ///
+    /// # Errors
+    ///
+    /// `UniError::EdgeEndpointViolation` for the first of `ends`, by the name of
+    /// its edge type; `UniError::Constraint` where that may not be shown.
+    pub fn check_label_removal(
+        &self,
+        ends: Vec<EdgeEnd>,
+        remaining: &[String],
+        tx_l0: Option<&Arc<RwLock<L0Buffer>>>,
+    ) -> Result<()> {
+        if ends.is_empty() || tx_l0.is_some_and(|l0| l0.write().defer_end_checks(&ends)) {
+            return Ok(());
+        }
+        let bereft = ends.into_iter().map(|end| (end, remaining.to_vec()));
+        Err(self.bereft_end(bereft.collect()))
+    }
+
+    /// Checks `ends` as they stand now that the statement ends.
+    async fn check_bereft_ends(
+        &self,
+        ends: Vec<EdgeEnd>,
+        tx_l0: &Arc<RwLock<L0Buffer>>,
+    ) -> Result<()> {
+        let schema = self.schema_manager.schema();
+        let mut bereft = Vec::new();
+        for end in ends {
+            if tx_l0.read().tombstones.contains_key(&end.eid) {
+                continue;
+            }
+            // `None` for a vertex deleted since, and its edges with it.
+            let Some(labels) = self.get_vertex_labels(end.vid, Some(tx_l0)).await? else {
+                continue;
+            };
+            let allowed = schema.edge_types.values().find(|m| m.id == end.edge_type);
+            let allowed = allowed.map(|m| {
+                if end.is_source {
+                    &m.src_labels
+                } else {
+                    &m.dst_labels
+                }
+            });
+            if allowed.is_some_and(|a| !a.is_empty() && !labels.iter().any(|l| a.contains(l))) {
+                bereft.push((end, labels));
+            }
+        }
+        if bereft.is_empty() {
+            return Ok(());
+        }
+        Err(self.bereft_end(bereft))
+    }
+
+    /// The refusal for ends without a declared label, given with the labels
+    /// their vertices have: that of the first edge type by name, of those the
+    /// caller may read if there is one.
+    fn bereft_end(&self, bereft: Vec<(EdgeEnd, Vec<String>)>) -> anyhow::Error {
+        let schema = self.schema_manager.schema();
+        let first = bereft
+            .iter()
+            .filter_map(|(end, labels)| {
+                let (name, meta) = schema
+                    .edge_types
+                    .iter()
+                    .find(|(_, m)| m.id == end.edge_type)?;
+                names::may_show(NameKind::EdgeType, name).then_some((
+                    name,
+                    end.is_source,
+                    meta,
+                    labels,
+                ))
+            })
+            .min_by_key(|(name, is_source, ..)| (*name, !is_source));
+        match first {
+            Some((name, true, meta, labels)) => {
+                uni_common::UniError::edge_endpoint(name, "source", labels, &meta.src_labels)
+            }
+            Some((name, false, meta, labels)) => {
+                uni_common::UniError::edge_endpoint(name, "target", labels, &meta.dst_labels)
+            }
+            None => uni_common::UniError::Constraint {
+                message: "a label cannot be removed: a relationship of the node requires it"
+                    .to_owned(),
+            },
+        }
+        .into()
+    }
+
+    /// [`Self::check_statement_writes`] for some of the vertices.
+    async fn check_written_vertices(
+        &self,
+        owed: &[(Vid, OwedCheck)],
+        tx_l0: &Arc<RwLock<L0Buffer>>,
+    ) -> Result<()> {
+        let schema = self.schema_manager.schema();
+        let probe = self.horizon_probe(Some(tx_l0));
+        let mut rows: Vec<(Vid, Vec<String>, Properties)> = Vec::with_capacity(owed.len());
+        let mut ext_ids: Vec<(u64, String)> = Vec::new();
+        for (vid, owed) in owed {
+            // `None` for a vertex the statement deleted again.
+            let Some(mut labels) = self.get_vertex_labels(*vid, Some(tx_l0)).await? else {
+                continue;
+            };
+            let props = match owed {
+                OwedCheck::Row => {
+                    let written = tx_l0.read().vertex_properties.get(vid).cloned();
+                    let props = written.unwrap_or_default();
+                    if let Some(ext_id) = props.get("ext_id").and_then(|v| v.as_str()) {
+                        ext_ids.push((vid.as_u64(), ext_id.to_string()));
+                    }
+                    props
+                }
+                OwedCheck::Gained(gained) => {
+                    labels.retain(|label| gained.contains(label));
+                    if labels.is_empty() {
+                        continue;
+                    }
+                    probe.current_vertex_props(*vid).await?
+                }
+            };
+            labels.retain(|label| schema.resolve_label(label).is_some());
+            rows.push((*vid, labels, props));
+        }
+        let mut written = WrittenRows::default();
+        for (vid, labels, props) in &rows {
+            for label in labels {
+                let filled_later =
+                    |prop: &str| self.filled_by_deferred_embedding(&schema, label, prop, props);
+                let owner = Owner::Label(label);
+                written.add(&schema, owner, vid.as_u64(), props, &filled_later, false)?;
+            }
+        }
+        written.check_keys(&schema, &probe).await?;
+        if ext_ids.is_empty() {
+            return Ok(());
+        }
+        check_written_ext_ids(&ext_ids, &probe).await
+    }
+
+    /// [`Self::check_statement_writes`] for some of the edges.
+    async fn check_written_edges(
+        &self,
+        edges: &[(Eid, bool)],
+        tx_l0: &Arc<RwLock<L0Buffer>>,
+    ) -> Result<()> {
+        let schema = self.schema_manager.schema();
+        let (new, rows, proposed) = {
+            let l0 = tx_l0.read();
+            let new: Vec<_> = edges
+                .iter()
+                .filter(|(eid, new)| *new && !l0.tombstones.contains_key(eid))
+                .filter_map(|(eid, _)| {
+                    let ends = l0.edge_endpoints.get(eid).copied()?;
+                    Some((ends, l0.edge_types.get(eid).cloned()))
+                })
+                .collect();
+            let rows: Vec<(Eid, String, Properties)> = edges
+                .iter()
+                .filter(|(eid, _)| !l0.tombstones.contains_key(eid))
+                .filter_map(|(eid, _)| {
+                    let type_name = self.edge_type_name_in(&l0, *eid)?;
+                    let props = l0.edge_properties.get(eid).cloned().unwrap_or_default();
+                    Some((*eid, type_name, props))
+                })
+                .collect();
+            (new, rows, l0.proposals)
+        };
+        for ((src, dst, edge_type), name) in new {
+            self.check_edge_endpoints(src, dst, edge_type, name.as_deref(), Some(tx_l0))
+                .await?;
+        }
+        let mut written = WrittenRows::default();
+        for (eid, type_name, props) in &rows {
+            let owner = Owner::EdgeType(type_name);
+            written.add(&schema, owner, eid.as_u64(), props, &|_| proposed, proposed)?;
+        }
+        written
+            .check_keys(&schema, &self.horizon_probe(Some(tx_l0)))
+            .await
+    }
+
+    /// The type of an edge `l0` wrote.
+    fn edge_type_name_in(&self, l0: &L0Buffer, eid: Eid) -> Option<String> {
+        l0.edge_types.get(&eid).cloned().or_else(|| {
+            let (_, _, edge_type) = l0.edge_endpoints.get(&eid)?;
+            self.schema_manager.edge_type_name_by_id_unified(*edge_type)
+        })
+    }
+
     /// Re-check every row a transaction carries against the constraints
     /// declared now, for a commit whose statements ran against an older
     /// schema; see the call in [`Self::commit_transaction_l0_sequenced`].
@@ -5939,11 +6258,7 @@ impl Writer {
                 .iter()
                 .filter(|(eid, _)| !tx_l0.tombstones.contains_key(eid))
                 .filter_map(|(eid, props)| {
-                    let type_name = tx_l0.edge_types.get(eid).cloned().or_else(|| {
-                        tx_l0.edge_endpoints.get(eid).and_then(|(_, _, t)| {
-                            self.schema_manager.edge_type_name_by_id_unified(*t)
-                        })
-                    })?;
+                    let type_name = self.edge_type_name_in(&tx_l0, *eid)?;
                     Some((*eid, type_name, props.clone()))
                 })
                 .collect();
@@ -6147,28 +6462,34 @@ impl Writer {
     ///
     /// Fails if pending flushes stall past `flush_drain_timeout`.
     pub async fn declaration_lock(&self) -> Result<DeclarationLock> {
+        Ok(DeclarationLock {
+            _guard: self.lock_without_flushes().await?,
+        })
+    }
+
+    /// Take `flush_lock` with no async flush in flight.
+    ///
+    /// New background flushes are held back while the pending ones end, so this
+    /// returns under steady writes too.
+    async fn lock_without_flushes(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let Some(coord) = self.flush_coordinator.as_ref() else {
+            return Ok(self.flush_lock.clone().lock_owned().await);
+        };
         loop {
-            if let Some(coord) = self.flush_coordinator.as_ref() {
-                coord
-                    .drain(self.config.flush_drain_timeout)
-                    .await
-                    .map_err(|e| {
-                        anyhow!(
-                            "cannot start a schema declaration: pending flushes did not \
-                             drain: {e} (waited {:?})",
-                            self.config.flush_drain_timeout
-                        )
-                    })?;
-            }
+            let _hold = coord
+                .drain(self.config.flush_drain_timeout)
+                .await
+                .map_err(|e| {
+                    anyhow!(
+                        "pending flushes did not drain: {e} (waited {:?})",
+                        self.config.flush_drain_timeout
+                    )
+                })?;
             let guard = self.flush_lock.clone().lock_owned().await;
-            // A commit may have rotated an async flush between the drain and
-            // the lock; none can while the lock is held.
-            if self
-                .flush_coordinator
-                .as_ref()
-                .is_none_or(|c| c.pending_flush_count() == 0)
-            {
-                return Ok(DeclarationLock { _guard: guard });
+            // A rotation that had passed its check before the hold may have
+            // come between the drain and the lock; none can while it is held.
+            if coord.pending_flush_count() == 0 {
+                return Ok(guard);
             }
         }
     }
@@ -6213,7 +6534,7 @@ impl Writer {
         drop(self.flush_lock.lock().await);
         if let Some(coord) = self.flush_coordinator.as_ref() {
             coord
-                .drain(self.config.flush_drain_timeout)
+                .drain_issued(self.config.flush_drain_timeout)
                 .await
                 .map_err(|e| {
                     anyhow!(
@@ -6248,13 +6569,15 @@ impl Writer {
         // durably in Lance". Without the drain, an async stream from
         // a recent commit might still be writing to Lance when
         // `flush_to_l1` returns, leaving a window where forks branch
-        // off pre-write Lance state and lose data.
+        // off pre-write Lance state and lose data. Only the flushes begun
+        // before this call matter: under steady writes there is always a later
+        // one.
         if let Some(coord) = self.flush_coordinator.as_ref() {
             // Propagated, not discarded. A drain that does not finish means the
             // barrier this function documents has not been established, and
             // returning Ok would hand the caller a guarantee it does not have.
             coord
-                .drain(self.config.flush_drain_timeout)
+                .drain_issued(self.config.flush_drain_timeout)
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -6310,23 +6633,6 @@ impl Writer {
         Ok(())
     }
 
-    /// Drain in-flight async flushes, so that the caller can take `flush_lock`
-    /// knowing no flush is still writing.
-    async fn drain_async_flushes(&self) -> Result<()> {
-        if let Some(coord) = self.flush_coordinator.as_ref() {
-            coord
-                .drain(self.config.flush_drain_timeout)
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "in-flight flushes did not drain: {e} (waited {:?})",
-                        self.config.flush_drain_timeout
-                    )
-                })?;
-        }
-        Ok(())
-    }
-
     /// Sync primary catalog files (relative to `catalog/`) on a local store,
     /// on the blocking pool.
     async fn fsync_catalog(&self, files: Vec<String>) -> Result<()> {
@@ -6357,14 +6663,13 @@ impl Writer {
         if self.fork_id.is_some() {
             return self.flush_to_l1(name).await;
         }
-        self.drain_async_flushes().await?;
         // Index builds first, compaction second, flush lock last: a build
         // takes neither of the others, and compaction never takes
         // `flush_lock`, so this order cannot deadlock. Builds are paused so
         // the catalog and the artifacts recorded below agree.
         let _builds = self.storage.pause_index_builds().await;
         let _paused = self.storage.pause_compaction().await?;
-        let _flush_lock_guard = self.flush_lock.lock().await;
+        let _flush_lock_guard = self.lock_without_flushes().await?;
         let snapshot_id = self.flush_inline_under_lock(name).await?;
         self.ensure_no_failed_flush()?;
         let point =
@@ -6442,7 +6747,6 @@ impl Writer {
     /// dropped. The caller has the turn of a restore.
     async fn hold_store(&self) -> Result<StoreHeld> {
         let in_progress = RestoreInProgress::set(&self.restore_in_progress);
-        self.drain_async_flushes().await?;
         // Same order as `create_snapshot`. Pausing index builds waits for a
         // build under way to record its outcome, so none straddles the
         // replacement.
@@ -6997,8 +7301,7 @@ impl Writer {
             anyhow::bail!("delete_snapshot refused: a snapshot restore is in progress");
         }
         let sm = self.storage.snapshot_manager();
-        self.drain_async_flushes().await?;
-        let _flush_lock_guard = self.flush_lock.lock().await;
+        let _flush_lock_guard = self.lock_without_flushes().await?;
 
         if let Some(intent) = sm.load_restore_intent().await? {
             anyhow::bail!(
@@ -7126,10 +7429,12 @@ impl Writer {
         parent_branches: &BTreeMap<String, String>,
     ) -> Result<ForkPoint> {
         if let Some(coord) = self.flush_coordinator.as_ref() {
-            // Only shortens the hold on `flush_lock` below. Under steady writes
-            // new flushes keep arriving and this can give up; the flush under
-            // the lock still waits for every earlier stream's turn.
-            if let Err(e) = coord.drain(self.config.drop_fork_drain_timeout).await {
+            // Only shortens the hold on `flush_lock` below: the flush under the
+            // lock waits for every earlier stream's turn itself.
+            if let Err(e) = coord
+                .drain_issued(self.config.drop_fork_drain_timeout)
+                .await
+            {
                 debug!("fork point: {e}; waiting for the flushes under the lock");
             }
         }

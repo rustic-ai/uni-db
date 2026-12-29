@@ -23,21 +23,21 @@
   "properties": {
     "Person": {
       "level": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       },
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "R": {
       "level": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       },
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     }

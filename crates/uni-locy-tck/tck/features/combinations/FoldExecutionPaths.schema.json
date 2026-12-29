@@ -22,47 +22,47 @@
   },
   "properties": {
     "Node": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Dept": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Person": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Sensor": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Reading": {
-      "ts": { "type": "Int64", "nullable": true }
+      "ts": { "type": "Int64", "nullable": false }
     },
     "Server": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Metric": {
-      "id": { "type": "Int64", "nullable": true }
+      "id": { "type": "Int64", "nullable": false }
     },
     "Team": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "Member": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     },
     "CAUSE": {
-      "prob": { "type": "Float64", "nullable": true }
+      "prob": { "type": "Float64", "nullable": false }
     },
     "CHECK": {
       "conf": { "type": "Float64", "nullable": true },
       "amt": { "type": "Float64", "nullable": true }
     },
     "WORKS_IN": {
-      "hours": { "type": "Float64", "nullable": true }
+      "hours": { "type": "Float64", "nullable": false }
     },
     "FROM": {
-      "value": { "type": "Float64", "nullable": true }
+      "value": { "type": "Float64", "nullable": false }
     },
     "MEASURED": {
-      "latency": { "type": "Float64", "nullable": true }
+      "latency": { "type": "Float64", "nullable": false }
     }
   },
   "schema_version": 1

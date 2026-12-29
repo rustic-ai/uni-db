@@ -27,7 +27,7 @@
   "properties": {
     "REL": {
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     }

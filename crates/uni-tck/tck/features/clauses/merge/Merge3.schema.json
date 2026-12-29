@@ -21,13 +21,13 @@
   "properties": {
     "City": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "CypherValue"
       }
     },
     "Person": {
       "bornIn": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },

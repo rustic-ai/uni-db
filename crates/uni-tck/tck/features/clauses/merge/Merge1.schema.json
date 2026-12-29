@@ -36,19 +36,19 @@
     },
     "B": {
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "City": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "CypherValue"
       }
     },
     "L": {
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
@@ -68,11 +68,11 @@
     },
     "Person": {
       "bornIn": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       },
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },

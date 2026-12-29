@@ -59,3 +59,31 @@ Feature: Abductive Reasoning (ABDUCE)
       ABDUCE reachable WHERE a.name = 'A'
       """
     Then evaluation should succeed
+
+  # With a declared schema `weight` is required, so an added relationship is
+  # one a plain CREATE could not make without choosing a value.
+  Scenario: ABDUCE proposes a relationship whose type has a property
+    Given having executed:
+      """
+      CREATE (:Node {name: 'A'})-[:LINK {weight: 0.5}]->(:Node {name: 'B'})
+      """
+    When evaluating the following Locy program:
+      """
+      CREATE RULE linked AS MATCH (a:Node)-[l:LINK]->(b:Node) YIELD KEY a, KEY b, l.weight AS weight
+      ABDUCE linked WHERE a.name = 'B'
+      """
+    Then evaluation should succeed
+    And the result at path 0 should be an Abduce with 2 modifications of which 2 validated
+
+  Scenario: ABDUCE does not assume a value for a property it leaves open
+    Given having executed:
+      """
+      CREATE (:Node {name: 'A'})-[:LINK {weight: 0.5}]->(:Node {name: 'B'})
+      """
+    When evaluating the following Locy program:
+      """
+      CREATE RULE strong AS MATCH (a:Node)-[l:LINK]->(b:Node) WHERE l.weight > 0.1 YIELD KEY a, KEY b
+      ABDUCE strong WHERE a.name = 'B'
+      """
+    Then evaluation should succeed
+    And the result at path 0 should be an Abduce with 2 modifications of which 0 validated

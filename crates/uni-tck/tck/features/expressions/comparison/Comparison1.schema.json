@@ -23,7 +23,7 @@
   "properties": {
     "TheLabel": {
       "id": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     }

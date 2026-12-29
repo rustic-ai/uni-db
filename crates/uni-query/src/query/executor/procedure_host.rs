@@ -467,7 +467,8 @@ impl QueryProcedureHost {
     ///   [`Self::with_writer`]). When the L0 context carries a
     ///   transaction buffer, mutations land in it, so they commit or
     ///   roll back with the outer transaction; without one (a
-    ///   declared trigger's after-commit action) they land in main L0.
+    ///   declared trigger's after-commit action) they are a statement of their
+    ///   own, committed when it ends (`Writer::run_unattended_statement`).
     ///   If no writer was threaded through,
     ///   write-mode invocations error with `"inner write requires a
     ///   writer-enabled procedure host"`.
@@ -536,7 +537,19 @@ impl QueryProcedureHost {
             Arc::new(PM::new(Arc::clone(&self.storage), schema_manager_arc, 100))
         };
 
-        let rows = executor.execute(plan, &prop_manager, params).await?;
+        let rows = match &executor.writer {
+            // Outside a transaction it is a statement of its own.
+            Some(writer) if self.l0_context.transaction_l0.is_none() && plan.may_write() => {
+                let writer = Arc::clone(writer);
+                writer
+                    .run_unattended_statement(|l0| async {
+                        executor.set_transaction_l0(l0);
+                        executor.execute(plan, &prop_manager, params).await
+                    })
+                    .await?
+            }
+            _ => executor.execute(plan, &prop_manager, params).await?,
+        };
         Ok(rows.into_iter().map(columns_as_written).collect())
     }
 

@@ -988,7 +988,8 @@ pub struct UniConfig {
 
     /// Maximum time `drop_fork` waits for the fork's live sessions to be
     /// released, failing with `ForkInUse`, and for its pending async flushes
-    /// to drain, failing with `PendingFlushTimeout`. Default: 10s.
+    /// to drain, failing with `PendingFlushTimeout`. Fork creation waits as long
+    /// for the flushes begun before it, then goes on. Default: 10s.
     pub drop_fork_drain_timeout: Duration,
 
     /// Maximum time `flush_to_l1` will wait **without progress** while draining

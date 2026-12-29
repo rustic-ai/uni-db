@@ -18,13 +18,13 @@
   "properties": {
     "DoesExist": {
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "Int64"
       }
     },
     "DoesNotExist": {
       "num": {
-        "nullable": true,
+        "nullable": false,
         "type": "CypherValue"
       }
     }

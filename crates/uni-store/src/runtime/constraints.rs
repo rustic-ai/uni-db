@@ -337,7 +337,8 @@ pub fn key_slots(schema: &Schema, owner: Owner<'_>, props: Option<&Properties>) 
 /// widths, NOT NULL, EXISTS, CHECK, and the presence half of NODE KEY.
 ///
 /// `filled_later` names a NOT NULL property an embedding will fill before the
-/// row is stored. Returns the row's keys, for [`HorizonProbe::first_held_key`].
+/// row is stored. A relationship that is only proposed is checked with
+/// [`check_proposed_row`] instead. Returns the row's keys, for [`HorizonProbe::first_held_key`].
 ///
 /// # Errors
 ///
@@ -348,6 +349,17 @@ pub fn check_row(
     owner: Owner<'_>,
     props: &Properties,
     filled_later: &dyn Fn(&str) -> bool,
+) -> Result<Vec<RowKey>> {
+    check_row_with(schema, owner, props, filled_later, false)
+}
+
+/// [`check_row`], and [`check_proposed_row`] when `proposed`.
+fn check_row_with(
+    schema: &Schema,
+    owner: Owner<'_>,
+    props: &Properties,
+    filled_later: &dyn Fn(&str) -> bool,
+    proposed: bool,
 ) -> Result<Vec<RowKey>> {
     let (kind, name) = (owner.kind(), owner.name());
     let absent = |p: &str| props.get(p).is_none_or(Value::is_null);
@@ -382,12 +394,36 @@ pub fn check_row(
     }
     let mut keys = Vec::new();
     for (i, constraint) in constraints_of(schema, owner) {
-        check_presence(&constraint.name, &constraint.constraint_type, owner, props)?;
+        let rule = &constraint.constraint_type;
+        let unknown = proposed
+            && match rule {
+                ConstraintType::Exists { property } => absent(property),
+                ConstraintType::NodeKey { properties } => properties.iter().any(|p| absent(p)),
+                _ => false,
+            };
+        if !unknown {
+            check_presence(&constraint.name, rule, owner, props)?;
+        }
         if let Some(names) = constraint.constraint_type.unique_properties() {
             keys.extend(key_over(schema, owner, i, names, props));
         }
     }
     Ok(keys)
+}
+
+/// [`check_row`] for a row that is only proposed: a required property without
+/// a value is unknown rather than missing, so it breaks none of NOT NULL,
+/// EXISTS and NODE KEY. A value that is there is held to every rule.
+///
+/// # Errors
+///
+/// As [`check_row`].
+pub fn check_proposed_row(
+    schema: &Schema,
+    owner: Owner<'_>,
+    props: &Properties,
+) -> Result<Vec<RowKey>> {
+    check_row_with(schema, owner, props, &|_| true, true)
 }
 
 /// The part of one constraint a single row can break: EXISTS, CHECK, and the
@@ -640,7 +676,9 @@ impl<'s> BatchCheck<'s> {
             let row_keys =
                 check_row(schema, owner, props, &|_| false).map_err(|e| at_row(&place, e))?;
             for key in row_keys {
-                let holder = if let Some(first) = first_at.insert(key.bytes.clone(), row) {
+                // Two constraints over the same properties give a row one key twice.
+                let first = first_at.insert(key.bytes.clone(), row);
+                let holder = if let Some(first) = first.filter(|first| *first != row) {
                     Some(format!("the row {} {first} of the same batch", self.place))
                 } else if self
                     .load
@@ -723,6 +761,126 @@ impl<'s> BatchCheck<'s> {
             .ext_ids
             .extend(ids.into_iter().map(str::to_string));
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The rows of a statement
+// ---------------------------------------------------------------------------
+
+/// Rows of a statement as they stand at its end, held to the constraints
+/// together: each by itself first ([`Self::add`]), then the keys of all
+/// ([`Self::check_keys`]).
+///
+/// Its messages are those of a single write: the rows are entities the caller
+/// knows, not positions in a batch.
+#[derive(Debug, Default)]
+pub(crate) struct WrittenRows<'a> {
+    owners: Vec<OwnedKeys<'a>>,
+    position: HashMap<(bool, &'a str), usize>,
+}
+
+/// The rows of one label or edge type, and the keys they hold under it.
+#[derive(Debug)]
+struct OwnedKeys<'a> {
+    owner: Owner<'a>,
+    ids: HashSet<u64>,
+    keys: Vec<(u64, RowKey)>,
+}
+
+impl<'a> WrittenRows<'a> {
+    /// Checks what the row `id` can break alone under `owner`, and keeps its
+    /// keys. A row only `proposed` may leave required properties open.
+    ///
+    /// # Errors
+    ///
+    /// As [`check_row`].
+    pub(crate) fn add(
+        &mut self,
+        schema: &Schema,
+        owner: Owner<'a>,
+        id: u64,
+        props: &Properties,
+        filled_later: &dyn Fn(&str) -> bool,
+        proposed: bool,
+    ) -> Result<()> {
+        let keys = check_row_with(schema, owner, props, filled_later, proposed)?;
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let at = *self
+            .position
+            .entry((owner.is_edge(), owner.name()))
+            .or_insert_with(|| {
+                self.owners.push(OwnedKeys {
+                    owner,
+                    ids: HashSet::new(),
+                    keys: Vec::new(),
+                });
+                self.owners.len() - 1
+            });
+        let rows = &mut self.owners[at];
+        rows.ids.insert(id);
+        rows.keys.extend(keys.into_iter().map(|key| (id, key)));
+        Ok(())
+    }
+
+    /// Checks the keys of the rows against each other and against every other
+    /// entity `probe` sees.
+    ///
+    /// # Errors
+    ///
+    /// `UniError::Constraint` for the first key held twice; a failed read.
+    pub(crate) async fn check_keys(self, schema: &Schema, probe: &HorizonProbe) -> Result<()> {
+        for OwnedKeys { owner, ids, keys } in self.owners {
+            let kind = if owner.is_edge() { "edge" } else { "vertex" };
+            let mut held: HashMap<&[u8], u64> = HashMap::with_capacity(keys.len());
+            for (id, key) in &keys {
+                if let Some(first) = held.insert(&key.bytes, *id)
+                    && first != *id
+                {
+                    let holder = format!("{kind} {first}");
+                    return Err(duplicate_key(schema, owner, key, &holder, ""));
+                }
+            }
+            let wanted: Vec<&RowKey> = keys.iter().map(|(_, key)| key).collect();
+            // Only the rows checked here are left out: one of the statement's
+            // that kept its key under this owner still holds it.
+            if let Some((at, holder)) = probe.first_held_key(owner, &wanted, &ids).await? {
+                let holder = format!("{kind} {holder}");
+                return Err(duplicate_key(schema, owner, wanted[at], &holder, ""));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Checks the global uniqueness of the `ext_id`s vertices hold at the end of a
+/// statement.
+///
+/// # Errors
+///
+/// `UniError::Constraint` for the first one held twice; a failed read.
+pub(crate) async fn check_written_ext_ids(
+    rows: &[(u64, String)],
+    probe: &HorizonProbe,
+) -> Result<()> {
+    let taken = |ext_id: &str, holder: Vid| {
+        violation(format!(
+            "ext_id '{ext_id}' already exists (vertex {holder:?})"
+        ))
+    };
+    let mut held: HashMap<&str, u64> = HashMap::with_capacity(rows.len());
+    for (vid, ext_id) in rows {
+        if let Some(first) = held.insert(ext_id, *vid) {
+            return Err(taken(ext_id, Vid::new(first)));
+        }
+    }
+    let ids: Vec<&str> = rows.iter().map(|(_, ext_id)| ext_id.as_str()).collect();
+    let exclude = rows.iter().map(|(vid, _)| *vid).collect();
+    match probe.first_held_ext_id(&ids, &exclude).await? {
+        Some((at, holder)) => Err(taken(ids[at], holder)),
+        None => Ok(()),
     }
 }
 
@@ -887,10 +1045,10 @@ impl KeyCandidates {
         if self.maps.read().is_empty() {
             return;
         }
-        for (key, vid) in &l0.constraint_index {
+        for (key, vid) in l0.constraint_index.iter() {
             self.add(false, key, vid.as_u64());
         }
-        for (key, eid) in &l0.edge_constraint_index {
+        for (key, eid) in l0.edge_constraint_index.iter() {
             self.add(true, key, eid.as_u64());
         }
     }
@@ -1226,9 +1384,13 @@ impl HorizonProbe {
             let l0 = layer.read();
             for key in keys {
                 found.extend(match owner {
-                    Owner::Label(_) => l0.constraint_index.get(&key.bytes).map(|v| v.as_u64()),
+                    Owner::Label(_) => {
+                        let held = l0.constraint_index.holders(&key.bytes);
+                        held.map(|v| v.as_u64()).collect::<Vec<_>>()
+                    }
                     Owner::EdgeType(_) => {
-                        l0.edge_constraint_index.get(&key.bytes).map(|e| e.as_u64())
+                        let held = l0.edge_constraint_index.holders(&key.bytes);
+                        held.map(|e| e.as_u64()).collect()
                     }
                 });
             }
@@ -1371,7 +1533,7 @@ impl HorizonProbe {
         for layer in self.chain.newest_first() {
             let l0 = layer.read();
             for (i, ext_id) in ext_ids.iter().enumerate() {
-                candidates.extend(l0.extid_index.get(*ext_id).map(|vid| (i, *vid)));
+                candidates.extend(l0.extid_index.holders(*ext_id).map(|vid| (i, vid)));
             }
         }
         let wanted: Vec<String> = ext_ids.iter().map(|s| (*s).to_string()).collect();

@@ -27,19 +27,19 @@
     },
     "Customer": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "Part": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     },
     "Supplier": {
       "name": {
-        "nullable": true,
+        "nullable": false,
         "type": "String"
       }
     }

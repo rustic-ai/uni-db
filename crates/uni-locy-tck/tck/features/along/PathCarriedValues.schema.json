@@ -9,14 +9,14 @@
   },
   "properties": {
     "E": {
-      "len": { "type": "Float64", "nullable": true },
-      "weight": { "type": "Float64", "nullable": true }
+      "len": { "type": "Float64", "nullable": false },
+      "weight": { "type": "Float64", "nullable": false }
     },
     "EDGE": {
       "weight": { "type": "Float64", "nullable": true }
     },
     "Node": {
-      "name": { "type": "String", "nullable": true }
+      "name": { "type": "String", "nullable": false }
     }
   },
   "schema_version": 1

@@ -456,6 +456,8 @@ pub enum Modification {
         source_var: String,
         target_var: String,
         edge_type: String,
+        /// Values of the new edge's properties. `Null` marks a required
+        /// property: a write that adds the edge must give it a value.
         properties: HashMap<String, Value>,
         /// Identity of the new edge's source node.
         source_vid: Option<Vid>,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
+use crate::runtime::key_index::KeyIndex;
 use crate::runtime::wal::{Mutation, WriteAheadLog};
 use crate::storage::property_change::{PropertyChange, RowsInTheWay};
 use anyhow::Result;
@@ -103,7 +104,7 @@ fn gave_up(slots: Option<&Vec<KeySlot>>, key: &[u8]) -> bool {
 /// Records `slot` as what an entity holds under the slot's constraint, taking
 /// back the key it held before.
 fn set_key_slot<Id: Copy + Eq>(
-    index: &mut HashMap<Vec<u8>, Id>,
+    index: &mut KeyIndex<Vec<u8>, Id>,
     held: &mut Vec<KeySlot>,
     slot: KeySlot,
     id: Id,
@@ -112,9 +113,8 @@ fn set_key_slot<Id: Copy + Eq>(
         let old = std::mem::replace(&mut held[at], slot);
         if let KeySlot::Held(key) = &old
             && old != held[at]
-            && index.get(key) == Some(&id)
         {
-            index.remove(key);
+            index.remove(key, id);
         }
         if let KeySlot::Held(key) = &held[at] {
             index.insert(key.clone(), id);
@@ -186,6 +186,8 @@ pub enum StatEntity {
 #[must_use = "the scope closes when this guard drops"]
 pub struct StatementScope {
     l0: Arc<parking_lot::RwLock<L0Buffer>>,
+    /// Whether the rows written in it are checked when it ends.
+    defers_checks: bool,
 }
 
 impl StatementScope {
@@ -193,21 +195,85 @@ impl StatementScope {
     /// entities the statement creates are remembered for its side effects.
     pub fn begin(l0: Arc<parking_lot::RwLock<L0Buffer>>) -> Self {
         l0.write().begin_statement(true);
-        Self { l0 }
+        Self {
+            l0,
+            defers_checks: false,
+        }
+    }
+
+    /// Opens a statement scope for a statement that may write: what it writes
+    /// is held to the constraints as it stands when the statement ends, not row
+    /// by row as it is written.
+    ///
+    /// The statement ends with `Writer::check_statement_writes`, called before
+    /// the scope closes.
+    pub fn writing(l0: Arc<parking_lot::RwLock<L0Buffer>>) -> Self {
+        {
+            let mut buffer = l0.write();
+            buffer.begin_statement(true);
+            buffer.unchecked.scopes += 1;
+        }
+        Self {
+            l0,
+            defers_checks: true,
+        }
     }
 
     /// Opens a bulk-batch scope on `l0`: one throttle charge for the batch.
     /// A batch reports no side effects, so it does not track what it creates.
     pub fn begin_batch(l0: Arc<parking_lot::RwLock<L0Buffer>>) -> Self {
         l0.write().begin_statement(false);
-        Self { l0 }
+        Self {
+            l0,
+            defers_checks: false,
+        }
     }
 }
 
 impl Drop for StatementScope {
     fn drop(&mut self) {
-        self.l0.write().end_statement();
+        let mut l0 = self.l0.write();
+        if self.defers_checks {
+            l0.unchecked.scopes = l0.unchecked.scopes.saturating_sub(1);
+        }
+        l0.end_statement();
     }
+}
+
+/// The constraints a vertex written by a statement is still to be held to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OwedCheck {
+    /// Those of every label it has: its properties were written.
+    Row,
+    /// Those of the labels it gained; its properties were not written.
+    Gained(Vec<String>),
+}
+
+/// One end of an edge, whose vertex must carry a label the edge type declares
+/// for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeEnd {
+    /// The edge.
+    pub eid: Eid,
+    /// The edge's type.
+    pub edge_type: u32,
+    /// The vertex at this end.
+    pub vid: Vid,
+    /// Whether it is the source; the target otherwise.
+    pub is_source: bool,
+}
+
+/// What the running statements wrote and nothing has checked yet.
+#[derive(Debug, Default)]
+pub(crate) struct Unchecked {
+    /// The open scopes of statements whose writes are checked at their end.
+    scopes: usize,
+    pub(crate) vertices: HashMap<Vid, OwedCheck>,
+    /// The edges written, and whether they are new: only then are their ends
+    /// checked too.
+    pub(crate) edges: HashMap<Eid, bool>,
+    /// The ends of older edges whose vertex lost the labels they need.
+    pub(crate) ends: Vec<EdgeEnd>,
 }
 
 impl std::fmt::Debug for StatementScope {
@@ -359,6 +425,14 @@ pub struct L0Buffer {
     /// present without a property has none stored. Transaction buffers only,
     /// never merged or flushed.
     pub stored_edge_crdt_hints: HashMap<Eid, Properties>,
+    /// Whether the relationships written here are proposals, whose required
+    /// properties nobody has given a value yet.
+    ///
+    /// ABDUCE sets it on the copy it tries a proposal in. A missing property is
+    /// then no violation of NOT NULL, EXISTS or NODE KEY; every value that
+    /// is there is still checked. Set only on a copy that is thrown away: such rows must never be
+    /// merged or flushed.
+    pub proposals: bool,
     /// The properties a write in this buffer removed from each vertex, with
     /// the version of the removal.
     ///
@@ -382,7 +456,7 @@ pub struct L0Buffer {
     /// Per-constraint index for O(1) unique key checks.
     /// Key: constraint composite key (label + sorted property values serialized).
     /// Value: Vid that owns this key.
-    pub constraint_index: HashMap<Vec<u8>, Vid>,
+    pub constraint_index: KeyIndex<Vec<u8>, Vid>,
     /// Reverse of [`constraint_index`](Self::constraint_index): the keys each
     /// vertex holds. Lets [`insert_constraint_key`](Self::insert_constraint_key)
     /// retire a vertex's previous key for the same constraint when a `SET`
@@ -410,7 +484,7 @@ pub struct L0Buffer {
     /// discriminator). Populated by the edge-insert path for declared edge-type
     /// `Unique`/`NodeKey` constraints, tombstoned in `apply_edge_deletion`, and
     /// rebuilt from live edge properties on recovery.
-    pub edge_constraint_index: HashMap<Vec<u8>, Eid>,
+    pub edge_constraint_index: KeyIndex<Vec<u8>, Eid>,
     edge_keys_by_eid: HashMap<Eid, Vec<KeySlot>>,
     /// Reverse index `ext_id` → owning vid for O(1) global ext_id uniqueness
     /// checks (`Writer::check_extid_globally_unique` previously scanned every
@@ -418,7 +492,10 @@ pub struct L0Buffer {
     /// vertex insert impls (synced to the post-CRDT-merge value) and by
     /// `apply_vertex_deletion`, so merge and WAL replay keep it consistent
     /// for free.
-    pub extid_index: HashMap<String, Vid>,
+    pub extid_index: KeyIndex<String, Vid>,
+    /// Rows written by the running statements that are held to the constraints
+    /// when the statement ends. See [`StatementScope::writing`].
+    unchecked: Unchecked,
     /// Nesting depth of the statements (or bulk batches) running against
     /// this buffer; zero outside one. See [`StatementScope`].
     statement_depth: usize,
@@ -607,6 +684,7 @@ impl Clone for L0Buffer {
             vertex_updated_at: self.vertex_updated_at.clone(),
             stored_created_at_hints: self.stored_created_at_hints.clone(),
             stored_edge_crdt_hints: self.stored_edge_crdt_hints.clone(),
+            proposals: self.proposals,
             vertex_removals: self.vertex_removals.clone(),
             edge_removals: self.edge_removals.clone(),
             base_version: self.base_version,
@@ -623,7 +701,9 @@ impl Clone for L0Buffer {
             merge_keys_by_vid: self.merge_keys_by_vid.clone(),
             edge_keys_by_eid: self.edge_keys_by_eid.clone(),
             extid_index: self.extid_index.clone(),
-            // A statement scope belongs to the buffer it was opened on.
+            // A statement scope belongs to the buffer it was opened on, and so
+            // does what its statement has yet to answer for.
+            unchecked: Unchecked::default(),
             statement_depth: 0,
             statement_write_admitted: false,
             statement_created_vertices: HashSet::new(),
@@ -832,10 +912,8 @@ impl L0Buffer {
         if old == new {
             return;
         }
-        if let Some(old) = old
-            && self.extid_index.get(&old) == Some(&vid)
-        {
-            self.extid_index.remove(&old);
+        if let Some(old) = old {
+            self.extid_index.remove(&old, vid);
         }
         if let Some(new) = new {
             self.extid_index.insert(new, vid);
@@ -1163,19 +1241,21 @@ impl L0Buffer {
             vertex_updated_at: HashMap::new(),
             stored_created_at_hints: HashMap::new(),
             stored_edge_crdt_hints: HashMap::new(),
+            proposals: false,
             vertex_removals: Removals::default(),
             edge_removals: Removals::default(),
             base_version: start_version,
             edge_created_at: HashMap::new(),
             edge_updated_at: HashMap::new(),
             estimated_size: 0,
-            constraint_index: HashMap::new(),
+            constraint_index: KeyIndex::default(),
             constraint_keys_by_vid: HashMap::new(),
-            edge_constraint_index: HashMap::new(),
+            edge_constraint_index: KeyIndex::default(),
             merge_guard_index: HashMap::new(),
             merge_keys_by_vid: HashMap::new(),
             edge_keys_by_eid: HashMap::new(),
-            extid_index: HashMap::new(),
+            extid_index: KeyIndex::default(),
+            unchecked: Unchecked::default(),
             statement_depth: 0,
             statement_write_admitted: false,
             statement_created_vertices: HashSet::new(),
@@ -1383,6 +1463,69 @@ impl L0Buffer {
         }
     }
 
+    /// Leaves the check of `vid` to the end of the running statement: under
+    /// every label, or under those in `gained` when only they are new. `false`
+    /// when no statement answers for it, and it is to be checked now.
+    pub(crate) fn defer_vertex_check(&mut self, vid: Vid, gained: Option<&[String]>) -> bool {
+        if self.unchecked.scopes == 0 {
+            return false;
+        }
+        let owed = self
+            .unchecked
+            .vertices
+            .entry(vid)
+            .or_insert_with(|| OwedCheck::Gained(Vec::new()));
+        match (gained, owed) {
+            (None, owed) => *owed = OwedCheck::Row,
+            (Some(gained), OwedCheck::Gained(labels)) => {
+                for label in gained {
+                    if !labels.contains(label) {
+                        labels.push(label.clone());
+                    }
+                }
+            }
+            (Some(_), OwedCheck::Row) => {}
+        }
+        true
+    }
+
+    /// Edge form of [`Self::defer_vertex_check`]; the ends of a `new` edge are
+    /// checked with it.
+    pub(crate) fn defer_edge_check(&mut self, eid: Eid, new: bool) -> bool {
+        let deferred = self.unchecked.scopes > 0;
+        if deferred {
+            *self.unchecked.edges.entry(eid).or_default() |= new;
+        }
+        deferred
+    }
+
+    /// Leaves the check of `ends`, whose vertex loses labels, to the end of the
+    /// running statement; `false` when no statement answers for them.
+    pub(crate) fn defer_end_checks(&mut self, ends: &[EdgeEnd]) -> bool {
+        let deferred = self.unchecked.scopes > 0;
+        if deferred {
+            self.unchecked.ends.extend_from_slice(ends);
+        }
+        deferred
+    }
+
+    /// What is to be checked now that a statement ends; nothing while an
+    /// enclosing one runs, which answers for it.
+    ///
+    /// Two statements that write side by side in one transaction are not told
+    /// apart: the one that ends last answers for both.
+    pub(crate) fn take_unchecked(&mut self) -> Unchecked {
+        if self.unchecked.scopes > 1 {
+            return Unchecked::default();
+        }
+        Unchecked {
+            scopes: 0,
+            vertices: std::mem::take(&mut self.unchecked.vertices),
+            edges: std::mem::take(&mut self.unchecked.edges),
+            ends: std::mem::take(&mut self.unchecked.ends),
+        }
+    }
+
     /// Whether the running statement has already paid the write throttle.
     /// Always `false` outside a statement scope.
     pub fn write_admitted(&self) -> bool {
@@ -1583,9 +1726,8 @@ impl L0Buffer {
         // value, read before the property map entry is removed below).
         if let Some(props) = self.vertex_properties.get(&vid)
             && let Some(ext) = Self::extid_of(props)
-            && self.extid_index.get(&ext) == Some(&vid)
         {
-            self.extid_index.remove(&ext);
+            self.extid_index.remove(&ext, vid);
         }
         self.vertex_properties.remove(&vid);
         self.vertex_removals.forget(vid);
@@ -1599,10 +1741,8 @@ impl L0Buffer {
 
         // Remove constraint index entries for this vertex
         for slot in self.constraint_keys_by_vid.remove(&vid).unwrap_or_default() {
-            if let KeySlot::Held(key) = slot
-                && self.constraint_index.get(&key) == Some(&vid)
-            {
-                self.constraint_index.remove(&key);
+            if let KeySlot::Held(key) = slot {
+                self.constraint_index.remove(&key, vid);
             }
         }
         // Same for the implicit MERGE guard, so a later re-MERGE of a deleted
@@ -2036,17 +2176,13 @@ impl L0Buffer {
     /// Check if a constraint key exists in the index, excluding a specific VID.
     /// Returns true if the key exists and is owned by a different vertex.
     pub fn has_constraint_key(&self, key: &[u8], exclude_vid: Vid) -> bool {
-        self.constraint_index
-            .get(key)
-            .is_some_and(|&v| v != exclude_vid)
+        self.constraint_index.holders(key).any(|v| v != exclude_vid)
     }
 
     fn retire_edge_constraint_keys(&mut self, eid: Eid) {
         for slot in self.edge_keys_by_eid.remove(&eid).unwrap_or_default() {
-            if let KeySlot::Held(key) = slot
-                && self.edge_constraint_index.get(&key) == Some(&eid)
-            {
-                self.edge_constraint_index.remove(&key);
+            if let KeySlot::Held(key) = slot {
+                self.edge_constraint_index.remove(&key, eid);
             }
         }
     }
@@ -2073,8 +2209,8 @@ impl L0Buffer {
     /// [`has_constraint_key`](Self::has_constraint_key).
     pub fn has_edge_constraint_key(&self, key: &[u8], exclude_eid: Eid) -> bool {
         self.edge_constraint_index
-            .get(key)
-            .is_some_and(|&e| e != exclude_eid)
+            .holders(key)
+            .any(|e| e != exclude_eid)
     }
 
     /// Register a MERGE-create's key into the implicit phantom guard.
