@@ -31,6 +31,9 @@
 
 use crate::query::df_graph::GraphExecutionContext;
 use crate::query::df_graph::bitmap::{EidFilter, VidFilter};
+use crate::query::df_graph::catalog_scan::{
+    VirtualEdgeRows, read_virtual_vertices, virtual_label_of,
+};
 use crate::query::df_graph::common::{
     EdgeAppendCtx, EntityPropertyCache, append_bound_path, append_node_to_struct_with,
     append_traversed_edge, arrow_err, as_paths, build_edge_list_field, build_node_list_field,
@@ -2306,6 +2309,15 @@ fn estimate_adjacency_bytes(adjacency: &EdgeAdjacencyMap) -> usize {
         .sum()
 }
 
+/// The relationships of one type that a plugin serves, as a child of a step.
+#[derive(Clone, Debug)]
+pub struct VirtualEdges {
+    /// The type of the relationships.
+    pub type_name: Arc<str>,
+    /// Their rows: id, start, end, and then the properties the step reads.
+    pub scan: Arc<dyn ExecutionPlan>,
+}
+
 /// Graph traversal execution plan for schemaless edge types (TraverseMainByType).
 ///
 /// Unlike GraphTraverseExec which uses CSR adjacency for known types, this operator
@@ -2329,6 +2341,9 @@ fn estimate_adjacency_bytes(adjacency: &EdgeAdjacencyMap) -> usize {
 /// );
 /// ```
 pub struct GraphTraverseMainExec {
+    /// The relationships of the types that plugins serve.
+    virtual_edges: Vec<VirtualEdges>,
+
     /// Input execution plan.
     input: Arc<dyn ExecutionPlan>,
 
@@ -2399,6 +2414,7 @@ impl GraphTraverseMainExec {
         input: Arc<dyn ExecutionPlan>,
         source_column: impl Into<String>,
         type_names: Vec<String>,
+        virtual_edges: Vec<VirtualEdges>,
         direction: Direction,
         target_variable: impl Into<String>,
         edge_variable: Option<String>,
@@ -2429,6 +2445,7 @@ impl GraphTraverseMainExec {
             input,
             source_column,
             type_names,
+            virtual_edges,
             direction,
             target_variable,
             edge_variable,
@@ -2533,7 +2550,12 @@ impl DisplayAs for GraphTraverseMainExec {
             f,
             "GraphTraverseMainExec: types={:?}, direction={:?}",
             self.type_names, self.direction
-        )
+        )?;
+        if !self.virtual_edges.is_empty() {
+            let names: Vec<&str> = self.virtual_edges.iter().map(|v| &*v.type_name).collect();
+            write!(f, ", plugin types={names:?}")?;
+        }
+        Ok(())
     }
 }
 
@@ -2551,23 +2573,37 @@ impl ExecutionPlan for GraphTraverseMainExec {
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![&self.input]
+        std::iter::once(&self.input)
+            .chain(self.virtual_edges.iter().map(|v| &v.scan))
+            .collect()
     }
 
     fn with_new_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        if children.len() != 1 {
-            return Err(datafusion::error::DataFusionError::Plan(
-                "GraphTraverseMainExec expects exactly one child".to_string(),
-            ));
+        if children.len() != 1 + self.virtual_edges.len() {
+            return Err(datafusion::error::DataFusionError::Plan(format!(
+                "GraphTraverseMainExec expects {} children, got {}",
+                1 + self.virtual_edges.len(),
+                children.len()
+            )));
         }
+        let virtual_edges = self
+            .virtual_edges
+            .iter()
+            .zip(&children[1..])
+            .map(|(edges, scan)| VirtualEdges {
+                type_name: Arc::clone(&edges.type_name),
+                scan: Arc::clone(scan),
+            })
+            .collect();
 
         Ok(Arc::new(Self {
             input: children[0].clone(),
             source_column: self.source_column.clone(),
             type_names: self.type_names.clone(),
+            virtual_edges,
             direction: self.direction,
             target_variable: self.target_variable.clone(),
             edge_variable: self.edge_variable.clone(),
@@ -2592,6 +2628,14 @@ impl ExecutionPlan for GraphTraverseMainExec {
         let meter = OperatorMeter::new(&self.metrics, partition);
         let reservation = MemoryConsumer::new(format!("GraphTraverseMainExec[{partition}]"))
             .register(context.memory_pool());
+        let virtual_edges = self
+            .virtual_edges
+            .iter()
+            .map(|edges| {
+                let rows = edges.scan.execute(partition, Arc::clone(&context))?;
+                Ok((Arc::clone(&edges.type_name), meter.input(rows)))
+            })
+            .collect::<DFResult<_>>()?;
         let input_stream = meter.input(self.input.execute(partition, context)?);
 
         Ok(meter.output(Box::pin(GraphTraverseMainStream::new(
@@ -2599,6 +2643,7 @@ impl ExecutionPlan for GraphTraverseMainExec {
             input_stream,
             self.source_column.clone(),
             self.type_names.clone(),
+            virtual_edges,
             self.direction,
             self.target_variable.clone(),
             self.edge_variable.clone(),
@@ -2662,6 +2707,9 @@ enum GraphTraverseMainState {
 
 /// Stream that executes schemaless edge traversal.
 struct GraphTraverseMainStream {
+    /// The rows of the types that plugins serve, until they are loaded.
+    virtual_edges: Vec<(Arc<str>, SendableRecordBatchStream)>,
+
     /// Bytes of buffered input held while expanding, carried from `Loading` so
     /// each expanded batch's reservation stays honest about everything the
     /// operator holds at once (#242).
@@ -2727,6 +2775,7 @@ impl GraphTraverseMainStream {
         input_stream: SendableRecordBatchStream,
         source_column: String,
         type_names: Vec<String>,
+        virtual_edges: Vec<(Arc<str>, SendableRecordBatchStream)>,
         direction: Direction,
         target_variable: String,
         edge_variable: Option<String>,
@@ -2756,6 +2805,7 @@ impl GraphTraverseMainStream {
             used_edge_columns,
             schema,
             type_names,
+            virtual_edges,
             direction,
             state: GraphTraverseMainState::CollectingInput {
                 input_stream,
@@ -2919,10 +2969,13 @@ impl GraphTraverseMainStream {
             let query_ctx = self.graph_ctx.query_context();
             let mut labels_builder = ListBuilder::new(StringBuilder::new());
             for (_, target_vid, _, _, _, _) in &expansions {
-                let row_labels = self
-                    .graph_ctx
-                    .resolve_vertex_labels(*target_vid, &query_ctx)
-                    .unwrap_or_default();
+                let row_labels = match virtual_label_of(&self.graph_ctx, *target_vid) {
+                    Some(entry) => vec![entry.name.to_string()],
+                    None => self
+                        .graph_ctx
+                        .resolve_vertex_labels(*target_vid, &query_ctx)
+                        .unwrap_or_default(),
+                };
                 let values = labels_builder.values();
                 for lbl in &row_labels {
                     values.append_value(lbl);
@@ -3334,6 +3387,62 @@ async fn attach_edge_system_timestamps(
     Ok(())
 }
 
+/// Adds the relationships in `rows`, which a plugin serves, to `adjacency`.
+///
+/// Only those that start at one of `source_vids` when walked in `direction`.
+/// They are no reads of the store, so a transaction records none of them.
+///
+/// # Errors
+///
+/// Returns an error if the plugin's scan fails, if a value has no counterpart,
+/// or if the statement runs out of time.
+async fn add_virtual_edges(
+    graph_ctx: &GraphExecutionContext,
+    adjacency: &mut EdgeAdjacencyMap,
+    type_name: &Arc<str>,
+    mut rows: SendableRecordBatchStream,
+    direction: Direction,
+    source_vids: Option<&HashSet<Vid>>,
+) -> DFResult<()> {
+    while let Some(batch) = rows.next().await {
+        let batch = batch?;
+        graph_ctx.check_timeout().map_err(exec_err)?;
+        let rows = VirtualEdgeRows::new(&batch, type_name)?;
+        for row in 0..batch.num_rows() {
+            let (eid, start, end) = rows.ids(row);
+            let walks = [
+                (start, end, true, direction != Direction::Incoming),
+                // One relationship is walked once from a node it starts and ends at.
+                (
+                    end,
+                    start,
+                    false,
+                    direction == Direction::Incoming
+                        || (direction == Direction::Both && start != end),
+                ),
+            ];
+            let mut props = None;
+            for (from, to, is_fwd, walked) in walks {
+                if !walked || source_vids.is_some_and(|vids| !vids.contains(&from)) {
+                    continue;
+                }
+                let props = match &props {
+                    Some(props) => Arc::clone(props),
+                    None => Arc::clone(props.insert(Arc::new(rows.properties(row)?))),
+                };
+                adjacency.entry(from).or_default().push((
+                    to,
+                    eid,
+                    Arc::clone(type_name),
+                    props,
+                    is_fwd,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Build the edge adjacency map AND hydrate the traversed target vertices'
 /// properties from BOTH the L0 buffers and persisted (Lance) storage.
 ///
@@ -3347,16 +3456,50 @@ async fn attach_edge_system_timestamps(
 async fn build_edge_adjacency_and_target_props(
     graph_ctx: &GraphExecutionContext,
     type_names: &[String],
+    virtual_edges: Vec<(Arc<str>, SendableRecordBatchStream)>,
     direction: Direction,
     source_vids: Option<HashSet<Vid>>,
     target_properties: &[String],
     edge_stamps: bool,
 ) -> DFResult<(EdgeAdjacencyMap, HashMap<Vid, uni_common::Properties>)> {
-    let mut adjacency =
-        build_edge_adjacency_map(graph_ctx, type_names, direction, source_vids).await?;
+    let mut adjacency = if type_names.is_empty() {
+        EdgeAdjacencyMap::new()
+    } else {
+        build_edge_adjacency_map(graph_ctx, type_names, direction, source_vids.clone()).await?
+    };
     if edge_stamps {
         attach_edge_system_timestamps(graph_ctx, &mut adjacency).await?;
     }
+
+    for (type_name, rows) in virtual_edges {
+        add_virtual_edges(
+            graph_ctx,
+            &mut adjacency,
+            &type_name,
+            rows,
+            direction,
+            source_vids.as_ref(),
+        )
+        .await?;
+    }
+
+    // A target that a plugin serves is read from there, also where the step
+    // reads nothing of it: an end the plugin has no row for is no node.
+    let mut virtual_vids: HashSet<Vid> = HashSet::new();
+    for (vid, ..) in adjacency.values().flatten() {
+        if virtual_label_of(graph_ctx, *vid).is_some() {
+            virtual_vids.insert(*vid);
+        }
+    }
+    let virtual_props = if virtual_vids.is_empty() {
+        HashMap::new()
+    } else {
+        let read = read_virtual_vertices(graph_ctx, &virtual_vids, target_properties).await?;
+        for neighbors in adjacency.values_mut() {
+            neighbors.retain(|(vid, ..)| !virtual_vids.contains(vid) || read.contains_key(vid));
+        }
+        read
+    };
 
     if target_properties.is_empty() {
         return Ok((adjacency, HashMap::new()));
@@ -3369,7 +3512,7 @@ async fn build_edge_adjacency_and_target_props(
     let mut seen: HashSet<Vid> = HashSet::new();
     for neighbors in adjacency.values() {
         for (tvid, _, _, _, _) in neighbors {
-            if seen.insert(*tvid) {
+            if !virtual_vids.contains(tvid) && seen.insert(*tvid) {
                 target_vids.push(*tvid);
             }
         }
@@ -3389,16 +3532,17 @@ async fn build_edge_adjacency_and_target_props(
     }
 
     if target_vids.is_empty() || names.is_empty() {
-        return Ok((adjacency, HashMap::new()));
+        return Ok((adjacency, virtual_props));
     }
 
     let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
     let query_ctx = graph_ctx.query_context();
-    let props = graph_ctx
+    let mut props = graph_ctx
         .property_manager()
         .get_batch_vertex_props(&target_vids, &name_refs, Some(&query_ctx))
         .await
         .map_err(exec_err)?;
+    props.extend(virtual_props);
     Ok((adjacency, props))
 }
 
@@ -4312,6 +4456,7 @@ impl Stream for GraphTraverseMainStream {
                         let loading_ctx = self.graph_ctx.clone();
                         let loading_types = self.type_names.clone();
                         let direction = self.direction;
+                        let virtual_edges = std::mem::take(&mut self.virtual_edges);
                         let target_properties = self.target_properties.clone();
                         let edge_stamps = self.edge_variable.is_some()
                             && self
@@ -4322,6 +4467,7 @@ impl Stream for GraphTraverseMainStream {
                             build_edge_adjacency_and_target_props(
                                 &loading_ctx,
                                 &loading_types,
+                                virtual_edges,
                                 direction,
                                 source_vids,
                                 &target_properties,

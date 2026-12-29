@@ -147,7 +147,7 @@ pub use procedure_call::GraphProcedureCallExec;
 pub use read_set_exec::ReadSetRecordingExec;
 pub use scan::GraphScanExec;
 pub use shortest_path::GraphShortestPathExec;
-pub use traverse::{GraphTraverseExec, GraphTraverseMainExec};
+pub use traverse::{GraphTraverseExec, GraphTraverseMainExec, VirtualEdges};
 pub use unwind::GraphUnwindExec;
 pub use vector_knn::GraphVectorKnnExec;
 

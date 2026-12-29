@@ -144,3 +144,39 @@ async fn the_covered_shapes_still_work() {
         Value::String("KNOWS".to_string())
     );
 }
+
+/// `labels()` and `type()` of an element that a `WITH` took out of a list, a map
+/// or a path. The planner knew no type for it and refused the call; it refuses
+/// only what is surely something else.
+#[tokio::test]
+async fn labels_and_type_of_an_element_taken_out_of_a_value() {
+    let db = fixture().await;
+    for value in [
+        "relationships(p)[0]",
+        "head(relationships(p))",
+        "[r][0]",
+        "{r: r}.r",
+        "CASE WHEN true THEN r END",
+    ] {
+        let q = format!("MATCH p = ()-[r:KNOWS]->() WITH {value} AS e RETURN type(e) AS t");
+        assert_eq!(one(&db, &q).await, Value::String("KNOWS".into()), "{q}");
+    }
+    for value in ["nodes(p)[0]", "last(nodes(p))", "[a][0]", "{a: a}.a"] {
+        let q = format!("MATCH p = (a)-[:KNOWS]->() WITH {value} AS e RETURN labels(e)[0] AS l");
+        assert_eq!(one(&db, &q).await, Value::String("P".into()), "{q}");
+    }
+    for (value, call) in [
+        ("1", "type"),
+        ("'a'", "labels"),
+        ("a", "type"),
+        ("r", "labels"),
+        ("p", "labels"),
+    ] {
+        let q = format!("MATCH p = (a)-[r:KNOWS]->() WITH {value} AS e RETURN {call}(e) AS x");
+        let refused = match db.session().query(&q).await {
+            Ok(_) => panic!("{q} was not refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(refused.contains("InvalidArgumentType"), "{q}: {refused}");
+    }
+}

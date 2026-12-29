@@ -5389,6 +5389,8 @@ impl Executor {
 
                                     if is_schemaless {
                                         plan = LogicalPlan::TraverseMainByType {
+                                            // MERGE refuses a type that a plugin serves.
+                                            virtual_type_ids: Vec::new(),
                                             type_names: vec![type_name.clone()],
                                             input: Box::new(plan),
                                             direction: r.direction.clone(),

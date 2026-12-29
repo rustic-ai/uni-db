@@ -2,31 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2024-2026 Dragonscale Team
 
-//! M5b.3 — mid-pattern native↔virtual joins.
+//! Steps of a pattern over a relationship type that a plugin serves.
 //!
-//! Three scenarios:
-//!
-//! 1. `MATCH (a:Native)-[r:VirtualRel]->(b:External)` — native source,
-//!    virtual edge, virtual destination. The planner must:
-//!    a. dispatch a `CatalogEdgeScanExec` (no native adjacencies exist
-//!       for the virtual edge type),
-//!    b. hash-join the input on `{source}._vid = {edge}._src_vid`,
-//!    c. layer `CatalogVertexScanExec` on the destination side so
-//!       `b.foo` resolves against the catalog table's properties.
-//!
-//! 2. `MATCH (a:External)-[r:VirtualRel]->(b:Native)` — virtual source,
-//!    virtual edge, native destination. The source side is a
-//!    `CatalogVertexScanExec` (already wired in M5b.1's `plan_scan`); the
-//!    edge side is a `CatalogEdgeScanExec`; the destination is left
-//!    unresolved against native storage (its `_vid` flows through but no
-//!    property hydration is layered because the destination label is
-//!    native and the fixture does not stage a native vertex with that
-//!    vid — the resulting row count is whatever the join produces, which
-//!    is the regression guard the test asserts).
-//!
-//! 3. `shortestPath((a:Native)-[r:VirtualRel*]->(b))` — regression guard
-//!    that the planner survives a variable-length virtual edge through
-//!    the existing standalone-virtual code path.
+//! `GraphTraverseMainExec` walks such a type beside the stored ones. It reads
+//! the plugin's rows from a `CatalogEdgeScanExec` below it, and the labels and
+//! properties of the plugin's nodes from the plugin's own table. The tests
+//! cover each kind of end (stored or the plugin's), a step that mixes stored
+//! types with a plugin's, the rules every step follows (direction, `OPTIONAL
+//! MATCH`, bound ends, no relationship twice), paths, conditions and
+//! comprehensions. A repeated step and a shortest path refuse the type.
 //!
 //! Rust guideline compliant.
 
@@ -512,5 +496,320 @@ async fn a_native_edge_traversal_avoids_the_catalog_edge_scan() -> anyhow::Resul
         "CatalogEdgeScanExec",
     )
     .await;
+    Ok(())
+}
+
+// ── A plugin's relationships follow the rules of stored ones ──────────
+
+/// Three stored nodes and two of a plugin's, with these relationships:
+///
+/// - stored: `1 -NativeRel{weight: 1}-> 2` (declared), `2 -Loose{weight: 2}-> 3`
+///   (undeclared);
+/// - the plugin's `VirtualRel`: `1 -10-> 3`, `2 -11-> alpha`, `3 -12-> 3`.
+async fn mixed_graph(flushed: bool) -> anyhow::Result<(Arc<Uni>, Arc<MidPatternCatalog>)> {
+    let (db, catalog) = fresh_db_with_catalog().await;
+    db.schema()
+        .label("Native")
+        .property("id", uni_db::DataType::Int64)
+        .edge_type("NativeRel", &["Native"], &["Native"])
+        .property("weight", uni_db::DataType::Int64)
+        .apply()
+        .await?;
+    let tx = db.session().tx().await?;
+    tx.execute(
+        "CREATE (a:Native {id: 1}), (b:Native {id: 2}), (c:Native {id: 3}), \
+         (a)-[:NativeRel {weight: 1}]->(b), (b)-[:Loose {weight: 2}]->(c)",
+    )
+    .await?;
+    tx.commit().await?;
+    if flushed {
+        db.flush().await?;
+    }
+    let found = db
+        .session()
+        .query("MATCH (n:Native) RETURN id(n) AS v ORDER BY n.id")
+        .await?;
+    let vid = |i: usize| found.rows()[i].get::<i64>("v").map(|v| v as u64);
+    let (one, two, three) = (vid(0)?, vid(1)?, vid(2)?);
+    let _ = db.session().query("MATCH (n:External) RETURN n").await?;
+    let label = db
+        .plugin_registry()
+        .virtual_label_by_name("External")
+        .expect("External label is allocated after the first MATCH");
+    populate_fixture(&catalog, label, &[]);
+    catalog.edge.set_batches(vec![RecordBatch::try_new(
+        catalog.edge.schema(),
+        vec![
+            Arc::new(UInt64Array::from(vec![one, two, three])),
+            Arc::new(UInt64Array::from(vec![three, virtual_vid(label, 0), three])),
+            Arc::new(Int64Array::from(vec![Some(10), Some(11), Some(12)])),
+        ],
+    )?]);
+    Ok((db, catalog))
+}
+
+/// Checks each query's column `o`, sorted, on unflushed and flushed data.
+async fn answers(cases: &[(&str, &[&str])]) -> anyhow::Result<()> {
+    let mut wrong = Vec::new();
+    for flushed in [false, true] {
+        let (db, _catalog) = mixed_graph(flushed).await?;
+        for (query, want) in cases {
+            let got = match db.session().query(query).await {
+                Ok(read) => {
+                    let mut got = read
+                        .rows()
+                        .iter()
+                        .map(|row| row.get::<String>("o"))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    got.sort();
+                    got
+                }
+                Err(e) => vec![format!("error: {e}")],
+            };
+            if got != *want {
+                wrong.push(format!(
+                    "flushed={flushed} {query}\n  {got:?}\n  not {want:?}"
+                ));
+            }
+        }
+    }
+    anyhow::ensure!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A step that names a stored type and a plugin's reads both, whether the
+/// stored one is declared or not. Such a step failed, and as a condition it
+/// answered for the stored type alone.
+#[tokio::test]
+async fn a_step_reads_a_stored_type_and_a_plugins() -> anyhow::Result<()> {
+    answers(&[
+        (
+            "MATCH (a:Native)-[r:NativeRel|VirtualRel]->(b:Native) \
+             RETURN a.id + type(r) + b.id + ':' + r.weight AS o",
+            &["1NativeRel2:1", "1VirtualRel3:10", "3VirtualRel3:12"],
+        ),
+        (
+            "MATCH (a:Native)-[r:Loose|VirtualRel]->(b:Native) \
+             RETURN a.id + type(r) + b.id + ':' + r.weight AS o",
+            &["1VirtualRel3:10", "2Loose3:2", "3VirtualRel3:12"],
+        ),
+        (
+            "MATCH (a:Native)-[r:NativeRel|Loose|VirtualRel]->() \
+             RETURN a.id + type(r) + r.weight AS o",
+            &[
+                "1NativeRel1",
+                "1VirtualRel10",
+                "2Loose2",
+                "2VirtualRel11",
+                "3VirtualRel12",
+            ],
+        ),
+        (
+            "MATCH (a:Native)-[r:NativeRel|VirtualRel {weight: 10}]->(b) \
+             RETURN a.id + type(r) + b.id AS o",
+            &["1VirtualRel3"],
+        ),
+        (
+            "MATCH (a:Native) RETURN a.id + ':' + \
+             COUNT { (a)-[:NativeRel|VirtualRel]->() } AS o",
+            &["1:2", "2:1", "3:1"],
+        ),
+        (
+            "MATCH (a:Native) WHERE (a)-[:Loose|VirtualRel]->(:External) RETURN '' + a.id AS o",
+            &["2"],
+        ),
+    ])
+    .await
+}
+
+/// The end of a plugin's relationship is a whole node: a stored one with its
+/// labels and properties, or the plugin's own.
+#[tokio::test]
+async fn the_end_of_a_plugins_relationship_is_a_whole_node() -> anyhow::Result<()> {
+    answers(&[
+        (
+            "MATCH (a:Native)-[:VirtualRel]->(b) \
+             RETURN a.id + ':' + labels(b)[0] + ':' + coalesce(b.foo, '-') AS o",
+            &["1:Native:-", "2:External:alpha", "3:Native:-"],
+        ),
+        (
+            "MATCH (a:Native)-[:VirtualRel]->(b:Native) RETURN a.id + ':' + b.id AS o",
+            &["1:3", "3:3"],
+        ),
+        (
+            "MATCH (a:Native)-[:VirtualRel]->(b:External) RETURN a.id + ':' + b.foo AS o",
+            &["2:alpha"],
+        ),
+        (
+            "MATCH (a:Native)-[:VirtualRel]->(b:External {foo: 'beta'}) RETURN b.foo AS o",
+            &[],
+        ),
+        (
+            "MATCH (a:Native)-[:VirtualRel]->(b) WHERE b.id = 3 RETURN '' + a.id AS o",
+            &["1", "3"],
+        ),
+        (
+            "MATCH (a:Native {id: 1})-[r:VirtualRel]->(b) \
+             RETURN type(r) + properties(r).weight + startNode(r).id + endNode(r).id AS o",
+            &["VirtualRel1013"],
+        ),
+    ])
+    .await
+}
+
+/// `OPTIONAL MATCH`, a step without direction, an end that is bound already
+/// and "no relationship twice" hold for a plugin's relationships.
+#[tokio::test]
+async fn a_plugins_relationship_follows_the_rules_of_a_step() -> anyhow::Result<()> {
+    answers(&[
+        (
+            "MATCH (a:Native) OPTIONAL MATCH (a)-[r:VirtualRel {weight: 10}]->(b) \
+             RETURN a.id + ':' + coalesce(b.id, 0) AS o",
+            &["1:3", "2:0", "3:0"],
+        ),
+        (
+            "MATCH (a:Native) OPTIONAL MATCH (a)<-[r:VirtualRel]-(b:Native) \
+             RETURN a.id + ':' + coalesce(r.weight, 0) AS o",
+            &["1:0", "2:0", "3:10", "3:12"],
+        ),
+        (
+            "MATCH (a:Native)-[r:VirtualRel]-(b:Native) RETURN a.id + ':' + b.id AS o",
+            &["1:3", "3:1", "3:3"],
+        ),
+        (
+            "MATCH (a:Native)<-[r:VirtualRel]-(b) RETURN a.id + ':' + r.weight AS o",
+            &["3:10", "3:12"],
+        ),
+        (
+            "MATCH (a:Native {id: 1}), (b:Native) MATCH (a)-[r:VirtualRel]->(b) \
+             RETURN b.id + ':' + r.weight AS o",
+            &["3:10"],
+        ),
+        (
+            "MATCH (a:Native)-[r:VirtualRel]->(a) RETURN a.id + ':' + r.weight AS o",
+            &["3:12"],
+        ),
+        (
+            "MATCH (a:Native)-[:VirtualRel]->(b:Native)<-[:VirtualRel]-(c) \
+             RETURN a.id + ':' + c.id AS o",
+            &["1:3", "3:1"],
+        ),
+        (
+            "MATCH (a:Native)-[:NativeRel]->(b)-[:NativeRel|VirtualRel]->(c) \
+             RETURN a.id + ':' + b.id + ':' + coalesce(c.foo, '-') AS o",
+            &["1:2:alpha"],
+        ),
+        (
+            "MATCH p = (a:Native {id: 1})-[:NativeRel|VirtualRel]->(b) \
+             RETURN length(p) + ':' + nodes(p)[1].id + type(relationships(p)[0]) AS o",
+            &["1:2NativeRel", "1:3VirtualRel"],
+        ),
+    ])
+    .await
+}
+
+/// A path holds a plugin's nodes and relationships as they are: with their
+/// properties, and each relationship from its start to its end however it was
+/// walked. The store, which a path reads its parts from, knows none of them.
+#[tokio::test]
+async fn a_path_and_a_comprehension_hold_a_plugins_parts() -> anyhow::Result<()> {
+    answers(&[
+        (
+            "MATCH p = (a:Native {id: 2})-[:VirtualRel]->(b) \
+             RETURN labels(nodes(p)[1])[0] + ':' + nodes(p)[1].foo + ':' + \
+             relationships(p)[0].weight AS o",
+            &["External:alpha:11"],
+        ),
+        (
+            "MATCH p = (b:Native {id: 3})<-[:VirtualRel]-(a:Native {id: 1}) \
+             WITH relationships(p)[0] AS r \
+             RETURN startNode(r).id + '>' + endNode(r).id + type(r) + r.weight AS o",
+            &["1>3VirtualRel10"],
+        ),
+        (
+            "MATCH p = (a:Native {id: 1})-[r:VirtualRel]-(b)-[:VirtualRel]-(c) \
+             RETURN nodes(p)[1].id + ':' + relationships(p)[1].weight AS o",
+            &["3:12"],
+        ),
+        (
+            "MATCH (a:Native) UNWIND [(a)-[r:NativeRel|VirtualRel]->(b) | \
+             a.id + ':' + r.weight + coalesce(b.foo, '')] AS o RETURN o",
+            &["1:1", "1:10", "2:11alpha", "3:12"],
+        ),
+        (
+            "MATCH (a:Native) WHERE NOT (a)-[:VirtualRel]->(:Native) RETURN '' + a.id AS o",
+            &["2"],
+        ),
+    ])
+    .await
+}
+
+/// A plugin's row whose end is none of the plugin's nodes is no relationship,
+/// and one without an end is refused. Its missing end was read as the id 0,
+/// which is a stored node's.
+#[tokio::test]
+async fn a_plugins_relationship_has_two_ends() -> anyhow::Result<()> {
+    let (db, catalog) = mixed_graph(false).await?;
+    let found = db
+        .session()
+        .query("MATCH (n:Native {id: 1}) RETURN id(n) AS v")
+        .await?;
+    let one = found.rows()[0].get::<i64>("v")? as u64;
+    let label = db
+        .plugin_registry()
+        .virtual_label_by_name("External")
+        .expect("mixed_graph allocates the label");
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("src_id", DataType::UInt64, false),
+        Field::new("dst_id", DataType::UInt64, true),
+        Field::new("weight", DataType::Int64, true),
+    ]));
+    let row = |end: Option<u64>| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from(vec![one])),
+                Arc::new(UInt64Array::from(vec![end])),
+                Arc::new(Int64Array::from(vec![Some(1)])),
+            ],
+        )
+    };
+    let query = "MATCH (a:Native)-[r:VirtualRel]->(b) RETURN r.weight AS w";
+
+    catalog
+        .edge
+        .set_batches(vec![row(Some(virtual_vid(label, 9)))?]);
+    assert_eq!(db.session().query(query).await?.len(), 0);
+
+    catalog.edge.set_batches(vec![row(None)?]);
+    let refused = match db.session().query(query).await {
+        Ok(read) => anyhow::bail!("{} rows", read.len()),
+        Err(e) => e.to_string(),
+    };
+    anyhow::ensure!(refused.contains("dst_id is null"), "{refused}");
+    Ok(())
+}
+
+/// A search for a shortest path walks the store alone, so it refuses a
+/// plugin's type, as every other repeated step does. It found no path.
+#[tokio::test]
+async fn a_shortest_path_refuses_a_type_a_plugin_serves() -> anyhow::Result<()> {
+    let (db, _catalog) = mixed_graph(false).await?;
+    for types in ["VirtualRel", "NativeRel|VirtualRel"] {
+        for search in ["shortestPath", "allShortestPaths"] {
+            let query = format!(
+                "MATCH (a:Native {{id: 1}}), (b:Native {{id: 3}}) \
+                 MATCH p = {search}((a)-[:{types}*]->(b)) RETURN length(p) AS n"
+            );
+            let refused = match db.session().query(&query).await {
+                Ok(read) => anyhow::bail!("{query}: {} rows", read.len()),
+                Err(e) => e.to_string(),
+            };
+            anyhow::ensure!(
+                refused.contains("'VirtualRel'") && refused.contains("plugin"),
+                "{query}: {refused}"
+            );
+        }
+    }
     Ok(())
 }

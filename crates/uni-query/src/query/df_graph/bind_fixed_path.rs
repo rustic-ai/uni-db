@@ -448,8 +448,11 @@ impl BindFixedPathStream {
                 let traversal_src = adjacent(edge_idx);
                 let traversal_dst = adjacent(edge_idx + 1);
 
-                let (src_vid, dst_vid, probed_type_id) = match eid {
-                    Some(e) => {
+                let served = eid.and_then(|e| prop_cache?.virtual_edge(e));
+                let (src_vid, dst_vid, probed_type_id) = match (served, eid) {
+                    // The store knows nothing of one that a plugin serves.
+                    (Some(edge), _) => (edge.start.as_u64(), edge.end.as_u64(), None),
+                    (None, Some(e)) => {
                         // `edge_type_id_unified`, not `edge_type_id_by_name`:
                         // the latter reads only the declared `edge_types` map,
                         // so an undeclared type resolved to no candidate at all
@@ -483,7 +486,7 @@ impl BindFixedPathStream {
                         );
                         (resolved.src, resolved.dst, resolved.type_id)
                     }
-                    None => (traversal_src, traversal_dst, None),
+                    (None, None) => (traversal_src, traversal_dst, None),
                 };
 
                 // Batch column first, then the probe. The appender supplies the
@@ -500,6 +503,7 @@ impl BindFixedPathStream {
                 // alternatives (`-[:A|:B]->`) stay unresolved rather than
                 // guessing which one this edge was.
                 let type_name = batch_type_name
+                    .or_else(|| served.map(|edge| edge.type_name.clone()))
                     .or_else(|| {
                         probed_type_id.and_then(|id| {
                             self.graph_ctx

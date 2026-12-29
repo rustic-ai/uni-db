@@ -80,6 +80,10 @@ Some queries return different results than before, and some statements that did 
 - **`MERGE` does not match one relationship twice.** `MERGE (a)-[:R]->(b)<-[:R]-(c)` took one for both and created
   nothing. `MERGE` of a relationship without a name returns one row per match.
 - **`LIMIT toInteger(rand() * n)` is drawn at each run**, also in a cached plan and a prepared statement. `SKIP` too.
+- **A condition on two nodes that also bounds one of them is a join.** `MATCH (a:A), (b:B), (c:C)` with such
+  conditions built every pair of nodes first, so its time and memory grew with the product of the labels (#384).
+- `labels()` and `type()` take an element that a `WITH` took out of a list, a map or a path, as in
+  `WITH relationships(p)[0] AS r RETURN type(r)`. They were refused with `InvalidArgumentType`.
 - `(a)-[*0..1]->(b)` in a store without relationship types binds `b`, and checks its label.
 - A pattern comprehension can name its path where none of its nodes is bound outside.
 - A later clause of a `FOREACH` body can read what a `CREATE` or `MERGE` before it made.
@@ -95,6 +99,8 @@ Some queries return different results than before, and some statements that did 
 - **The properties of a derived relationship read the whole matched row.** Only the two endpoints worked.
 - **A rule condition with a subquery waits for the variables it reads.** Beside `IS .. TO y`, a subquery over `y`
   held for every row.
+- **A subquery, a list comprehension and `reduce()` in a rule read the plain values that `IS .. TO v` and `ALONG`
+  bind.** The rule failed with `UndefinedVariable`.
 - `EXPLAIN RULE` returns the error of a yielded expression that fails.
 
 ## Fixed: algorithms, search, jobs and plugins
@@ -110,6 +116,11 @@ Some queries return different results than before, and some statements that did 
   `elementaryCircuits`, a quantified path cut at 100 hops, and `pageRank`, `eigenvectorCentrality`,
   `katzCentrality`, `labelPropagation` and `louvain` that had not settled.
 - Multi-vector search returned at most 1,000 flushed rows, whatever `k` was.
+- **A relationship type that a plugin serves follows the rules of a stored one** in a step of a pattern:
+  - `[:Stored|Plugins]` reads both. It failed, and as a condition in `WHERE` it left the plugin's rows out.
+  - `OPTIONAL MATCH`, `<-[]-`, `-[]-`, an end that is bound already, and "no relationship twice" hold.
+  - Its ends are whole nodes with labels and properties, in a path and a pattern comprehension too.
+  - A row whose `src_id` or `dst_id` is null or negative is an error. A null was read as the node with the id 0.
 - **Built-in jobs run.** `uni.system.ttl_sweep` and others with a dot in the local name were scheduled and never ran.
 - **`dropDeclared` drops what was declared**, whatever dots the name has. It reported success and left it callable.
 - A declared procedure whose name has upper-case letters can be called in that spelling.
@@ -137,7 +148,8 @@ Some queries return different results than before, and some statements that did 
   `WHERE` after `FOLD` or `BEST BY`; clauses of different `PRIORITY`; an endpoint the body does not bind. Such rules
   still register. Write the `FOLD` in a rule with `YIELD KEY` and derive from it.
 - A quantified group refuses an undeclared relationship type beside a declared one. It and a variable-length
-  relationship refuse a type that a plugin serves; they answered without its rows.
+  relationship refuse a type that a plugin serves, and so do `shortestPath` and `allShortestPaths`; they answered
+  without its rows.
 - Options out of their range are refused with `InvalidArgument`, such as a `dampingFactor` outside 0 to 1, a
   `samplingSize` of 0, or a `minLength` above `maxLength`. So is an interval of 0 for a background timer, which
   panicked; use the option that turns the task off.
@@ -209,7 +221,5 @@ A stored job may run once right after the first open.
 
 ## Known limits
 
-- In a Locy rule, a subquery cannot read a plain value that `IS .. TO v` binds. The rule fails with
-  `UndefinedVariable`, as in 7.0.1. A node bound that way works.
 - A bulk load or an index rebuild on a fork, on a label whose index has a file of its own, ends with an "index
   rebuild" warning, as in 7.0.1.

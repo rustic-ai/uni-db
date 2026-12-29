@@ -36,6 +36,7 @@ use crate::query::df_expr::{TranslationContext, VariableKind, cypher_expr_to_df}
 use crate::query::df_graph::ReadSetRecordingExec;
 use crate::query::df_graph::bind_fixed_path::BindFixedPathExec;
 use crate::query::df_graph::bind_zero_length_path::BindZeroLengthPathExec;
+use crate::query::df_graph::catalog_scan::{CatalogEdgeScanExec, edge_properties};
 use crate::query::df_graph::common::{identified_by, is_identity_column, owner_of_engine_column};
 use crate::query::df_graph::edge_source_scan::EdgeSourceScanExec;
 use crate::query::df_graph::mutation_common::{
@@ -54,7 +55,7 @@ use crate::query::df_graph::{
     GraphApplyExec, GraphExecutionContext, GraphExtIdLookupExec, GraphProcedureCallExec,
     GraphScanExec, GraphShortestPathExec, GraphTraverseExec, GraphTraverseMainExec,
     GraphUnwindExec, GraphVectorKnnExec, L0Context, MutationContext, MutationExec,
-    OptionalFilterExec,
+    OptionalFilterExec, VirtualEdges,
 };
 use crate::query::planner::{
     COL_FWD, ImportKind, LogicalPlan, STRUCT_ONLY_SENTINEL, WITH_PASSTHROUGH_SENTINEL,
@@ -1620,6 +1621,7 @@ impl HybridPhysicalPlanner {
             // TraverseMainByType is now supported via schemaless traversal
             LogicalPlan::TraverseMainByType {
                 type_names,
+                virtual_type_ids,
                 input,
                 direction,
                 source_variable,
@@ -1670,6 +1672,7 @@ impl HybridPhysicalPlanner {
                     let base_plan = self.plan_traverse_main_by_type(
                         input,
                         type_names,
+                        virtual_type_ids,
                         direction.clone(),
                         source_variable,
                         target_variable,
@@ -4397,7 +4400,7 @@ impl HybridPhysicalPlanner {
     /// `CatalogVertexScanExec` for a virtual destination label, projecting
     /// away the duplicate `_vid` column from the catalog side.
     ///
-    /// Used by `plan_traverse` and `plan_traverse_main_by_type` when the
+    /// Used by `plan_traverse`, for a step over a stored type, when the
     /// destination label is plugin-registered. The catalog side contributes
     /// `{target}._labels` and `{target}.<prop>` for every requested
     /// property; the traverse side contributes everything else (source
@@ -4529,210 +4532,6 @@ impl HybridPhysicalPlanner {
         Ok(Arc::new(projected))
     }
 
-    /// M5b.3 — physical plan for `MATCH (a)-[r:VirtualEdge]->(b)` where the
-    /// relationship type is plugin-registered.
-    ///
-    /// Builds: `HashJoin(input × CatalogEdgeScanExec)` keyed on
-    /// `{source}._vid = {step}._src_vid`, then a `ProjectionExec` that
-    /// renames `{step}._dst_vid` -> `{target}._vid` and drops the
-    /// duplicate join-key column from the right side. If the destination
-    /// label is itself virtual, the postlude layers
-    /// `hydrate_virtual_target_from_catalog` on top.
-    ///
-    /// SSI note: the `CatalogEdgeScanExec` and any virtual target are NOT
-    /// read-set recorded — virtual edges/vertices are read-only with synthetic
-    /// ids, so no antidependency is possible (see the rationale in `plan_scan`).
-    /// The *real* source vertex `{source}._vid` entering the join was already
-    /// recorded by whatever scan produced `input_plan`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors plan_traverse's argument set"
-    )]
-    fn plan_traverse_virtual_edge(
-        &self,
-        input_plan: Arc<dyn ExecutionPlan>,
-        source_col: String,
-        source_variable: &str,
-        virtual_edge_type_id: u32,
-        direction: AstDirection,
-        target_variable: &str,
-        target_label_id: u16,
-        step_variable: Option<&str>,
-        all_properties: &HashMap<String, HashSet<String>>,
-        target_filter: Option<&Expr>,
-        optional: bool,
-        optional_pattern_vars: &HashSet<String>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        use datafusion::common::NullEquality;
-        use datafusion::physical_expr::expressions::{Column, col as col_expr};
-        use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
-
-        let entry = self
-            .plugin_registry
-            .virtual_edge_type_by_id(virtual_edge_type_id)
-            .ok_or_else(|| {
-                anyhow!(
-                    "Virtual edge-type id {virtual_edge_type_id:#x} for `{target_variable}` has \
-                     no registered CatalogTable; the originating CatalogProvider may have been \
-                     deregistered after the plan was cached"
-                )
-            })?;
-        let type_name = entry.name.as_str();
-        let edge_var = step_variable
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("__anon_edge_{target_variable}"));
-
-        let edge_properties: Vec<String> = step_variable
-            .and_then(|sv| all_properties.get(sv))
-            .map(|props| {
-                props
-                    .iter()
-                    .filter(|p| {
-                        !uni_common::core::schema::is_reserved_property_name(p) && *p != "*"
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let catalog_exec = crate::query::df_graph::catalog_scan::CatalogEdgeScanExec::try_new(
-            entry.table,
-            virtual_edge_type_id,
-            type_name.to_string(),
-            edge_var.clone(),
-            edge_properties,
-            Vec::new(),
-            None,
-        )?;
-        let catalog_plan: Arc<dyn ExecutionPlan> = Arc::new(catalog_exec);
-
-        let edge_src_col = format!("{edge_var}._src_vid");
-        let edge_dst_col = format!("{edge_var}._dst_vid");
-        let (right_key, target_src_col) = match direction {
-            AstDirection::Outgoing => (edge_src_col.clone(), edge_dst_col.clone()),
-            AstDirection::Incoming => (edge_dst_col.clone(), edge_src_col.clone()),
-            AstDirection::Both => (edge_src_col.clone(), edge_dst_col.clone()),
-        };
-
-        let left_idx = input_plan.schema().index_of(&source_col).map_err(|e| {
-            crate::typed_error::anyhow_with(
-                format!("input plan missing source vid column `{source_col}`: {e}"),
-                e,
-            )
-        })?;
-        let right_idx = catalog_plan.schema().index_of(&right_key).map_err(|e| {
-            crate::typed_error::anyhow_with(
-                format!("CatalogEdgeScanExec missing `{right_key}`: {e}"),
-                e,
-            )
-        })?;
-        let on: Vec<(
-            Arc<dyn datafusion::physical_plan::PhysicalExpr>,
-            Arc<dyn datafusion::physical_plan::PhysicalExpr>,
-        )> = vec![(
-            Arc::new(Column::new(&source_col, left_idx)),
-            Arc::new(Column::new(&right_key, right_idx)),
-        )];
-        let join = HashJoinExec::try_new(
-            input_plan,
-            catalog_plan,
-            on,
-            None,
-            &JoinType::Inner,
-            None,
-            PartitionMode::CollectLeft,
-            NullEquality::NullEqualsNothing,
-            false,
-        )?;
-        let join_plan: Arc<dyn ExecutionPlan> = Arc::new(join);
-
-        let join_schema = join_plan.schema();
-        let target_vid_name = format!("{target_variable}._vid");
-        let mut projection_exprs: Vec<(Arc<dyn datafusion::physical_plan::PhysicalExpr>, String)> =
-            Vec::with_capacity(join_schema.fields().len());
-        for field in join_schema.fields() {
-            let name = field.name();
-            if name == &right_key {
-                continue;
-            }
-            let expr = col_expr(name, &join_schema).map_err(|e| {
-                crate::typed_error::anyhow_with(
-                    format!("plan_traverse_virtual_edge projection: {e}"),
-                    e,
-                )
-            })?;
-            let out_name = if name == &target_src_col {
-                target_vid_name.clone()
-            } else {
-                name.clone()
-            };
-            projection_exprs.push((expr, out_name));
-        }
-        let projected: Arc<dyn ExecutionPlan> = Arc::new(
-            ProjectionExec::try_new(projection_exprs, join_plan).map_err(|e| {
-                crate::typed_error::anyhow_with(
-                    format!("plan_traverse_virtual_edge projection: {e}"),
-                    e,
-                )
-            })?,
-        );
-
-        let mut plan = if uni_common::core::schema::is_virtual_label_id(target_label_id) {
-            self.hydrate_virtual_target_from_catalog(
-                projected,
-                target_label_id,
-                target_variable,
-                all_properties,
-                optional,
-            )?
-        } else {
-            projected
-        };
-
-        plan = self.add_wildcard_structural_projection(plan, target_variable, all_properties)?;
-        plan = self.maybe_add_edge_structural_projection(
-            plan,
-            step_variable,
-            source_variable,
-            target_variable,
-            all_properties,
-            false,
-            &direction,
-        )?;
-
-        if let Some(filter_expr) = target_filter {
-            let mut variable_kinds = HashMap::new();
-            variable_kinds.insert(source_variable.to_string(), VariableKind::Node);
-            variable_kinds.insert(target_variable.to_string(), VariableKind::Node);
-            if let Some(sv) = step_variable {
-                variable_kinds.insert(sv.to_string(), VariableKind::edge_for(false));
-            }
-            let ctx = TranslationContext {
-                statement_time: self.graph_ctx.statement_time(),
-                parameters: self.params.clone(),
-                variable_kinds,
-                ..Default::default()
-            };
-            let df_filter = cypher_expr_to_df(filter_expr, Some(&ctx))?;
-            let schema = plan.schema();
-            let session = self.session_ctx.read();
-            let physical_filter =
-                self.create_physical_filter_expr(&df_filter, &schema, &session)?;
-            plan = if optional {
-                Arc::new(OptionalFilterExec::new(
-                    plan,
-                    physical_filter,
-                    optional_pattern_vars.clone(),
-                ))
-            } else {
-                Arc::new(FilterExec::try_new(physical_filter, plan)?)
-            };
-        } else {
-            let _ = optional_pattern_vars;
-        }
-        Ok(plan)
-    }
-
     /// Plan a scan of all vertices regardless of label.
     ///
     /// This is used for `MATCH (n)` without a label filter.
@@ -4847,13 +4646,7 @@ impl HybridPhysicalPlanner {
         else {
             return Ok(None);
         };
-        if variable != source_variable
-            || is_variable_length
-            || optional
-            || edge_type_ids.is_empty()
-            || edge_type_ids
-                .iter()
-                .any(|&t| uni_common::core::edge_type::is_virtual_edge_type(t))
+        if variable != source_variable || is_variable_length || optional || edge_type_ids.is_empty()
         {
             // Not the traversal's own source scan: not a candidate.
             if variable != source_variable {
@@ -4920,37 +4713,6 @@ impl HybridPhysicalPlanner {
             }
         };
         let (input_plan, source_col) = Self::resolve_source_vid_col(input_plan, source_variable)?;
-
-        // M5b.3 — virtual edge-type dispatch. When the relationship type
-        // is plugin-registered (`is_virtual_edge_type_id`), there are no
-        // native adjacencies: the rows live in a `CatalogTable` accessed
-        // via `CatalogEdgeScanExec`. The all-virtual single-hop case
-        // dispatches to `plan_traverse_virtual_edge`; mixed
-        // native+virtual and VLP-with-virtual continue through the legacy
-        // `GraphTraverseExec` branch (yielding zero rows for the virtual
-        // portion, matching the pre-M5b.3 baseline).
-        if !is_variable_length
-            && !edge_type_ids.is_empty()
-            && edge_type_ids.len() == 1
-            && edge_type_ids
-                .iter()
-                .all(|eid| uni_common::core::edge_type::is_virtual_edge_type(*eid))
-        {
-            return self.plan_traverse_virtual_edge(
-                input_plan,
-                source_col,
-                source_variable,
-                edge_type_ids[0],
-                direction,
-                target_variable,
-                target_label_id,
-                step_variable,
-                all_properties,
-                target_filter,
-                optional,
-                optional_pattern_vars,
-            );
-        }
 
         let traverse_plan: Arc<dyn ExecutionPlan> = if !is_variable_length {
             // Extract edge properties for pushdown hydration, expanding "*" wildcards
@@ -5522,6 +5284,43 @@ impl HybridPhysicalPlanner {
         }
     }
 
+    /// The scan of the relationships of the type `id`, which a plugin serves.
+    ///
+    /// `properties` are those a step reads of them; `_all_props` stands for every
+    /// one the plugin's table has.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the plugin no longer serves the type, or if its table
+    /// cannot be read as relationships.
+    fn plan_virtual_edges(&self, id: u32, properties: &[String]) -> Result<VirtualEdges> {
+        let entry = self
+            .plugin_registry
+            .virtual_edge_type_by_id(id)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Virtual edge-type id {id:#x} has no registered CatalogTable; the originating \
+                     CatalogProvider may have been deregistered after the plan was cached"
+                )
+            })?;
+        let every = properties.iter().any(|p| p == "_all_props");
+        let mut read = edge_properties(entry.table.as_ref());
+        read.retain(|name| every || properties.contains(name));
+        let scan = CatalogEdgeScanExec::try_new(
+            Arc::clone(&entry.table),
+            id,
+            entry.name.as_str(),
+            entry.name.as_str(),
+            read,
+            Vec::new(),
+            None,
+        )?;
+        Ok(VirtualEdges {
+            type_name: entry.name.as_str().into(),
+            scan: Arc::new(scan),
+        })
+    }
+
     /// Plan a schemaless edge traversal (TraverseMainByType).
     ///
     /// This is used for edges without a schema-defined type that must query the main edges table.
@@ -5531,6 +5330,7 @@ impl HybridPhysicalPlanner {
         &self,
         input: &LogicalPlan,
         type_names: &[String],
+        virtual_type_ids: &[u32],
         direction: AstDirection,
         source_variable: &str,
         target_variable: &str,
@@ -5643,11 +5443,22 @@ impl HybridPhysicalPlanner {
             rebound_bound_edge_col.as_deref(),
         );
 
+        let virtual_edges = virtual_type_ids
+            .iter()
+            .map(|&id| self.plan_virtual_edges(id, &edge_properties))
+            .collect::<Result<Vec<_>>>()?;
+        let stored_types = type_names
+            .iter()
+            .filter(|name| !virtual_edges.iter().any(|v| *v.type_name == ***name))
+            .cloned()
+            .collect();
+
         // Create the schemaless traversal execution plan
         let traverse_plan: Arc<dyn ExecutionPlan> = Arc::new(GraphTraverseMainExec::new(
             input_plan,
             source_col,
-            type_names.to_vec(),
+            stored_types,
+            virtual_edges,
             adj_direction,
             target_variable.to_string(),
             step_variable.map(|s| s.to_string()),
@@ -11379,6 +11190,11 @@ fn classify_join_predicate(
     let mut residual_parts: Vec<Expr> = Vec::new();
 
     for conjunct in split_and_conjuncts(predicate) {
+        // `a.k < rand()` is drawn for each pair, not once for each row of a side.
+        if crate::query::planner::is_unrepeatable(&conjunct) {
+            residual_parts.push(conjunct);
+            continue;
+        }
         // Try equi-join: BinaryOp::Eq with one side referencing only left vars
         // and the other only right vars.
         if let Expr::BinaryOp {
@@ -11881,6 +11697,89 @@ fn wrap_with_filter(plan: LogicalPlan, filters: &[Expr]) -> LogicalPlan {
     }
 }
 
+/// Gives each side of a cross join that is a cross join itself the conjuncts of
+/// `predicate` that read nothing else.
+///
+/// Returns the join and what stays above it. In
+/// `MATCH (a), (b) WHERE a.k = e.k AND b.k = e.j` only `b` was joined on its
+/// key: the condition on `a` stood above the pairs of every row with every `a`.
+fn split_among_joins(join: LogicalPlan, predicate: Expr) -> (LogicalPlan, Option<Expr>) {
+    let LogicalPlan::CrossJoin { left, right } = join else {
+        return (join, Some(predicate));
+    };
+    let left_vars = collect_plan_variables(&left);
+    let right_vars = collect_plan_variables(&right);
+    let mut above = Vec::new();
+    let (mut to_left, mut to_right) = (Vec::new(), Vec::new());
+    for conjunct in split_and_conjuncts(&predicate) {
+        let one = classify_join_predicate(&conjunct, &left_vars, &right_vars);
+        if !one.left_only.is_empty() && matches!(*left, LogicalPlan::CrossJoin { .. }) {
+            to_left.push(conjunct);
+        } else if !one.right_only.is_empty() && matches!(*right, LogicalPlan::CrossJoin { .. }) {
+            to_right.push(conjunct);
+        } else {
+            above.push(conjunct);
+        }
+    }
+    let join = LogicalPlan::CrossJoin {
+        left: Box::new(filter_join_side(*left, &to_left)),
+        right: Box::new(filter_join_side(*right, &to_right)),
+    };
+    (join, and_combine(above))
+}
+
+/// Orders the scans of a chain of cross joins so that each has a key to be joined
+/// on, where `predicate` has one.
+///
+/// `MATCH (c), (a) WHERE a.k = e.k AND c.k = a.k` pairs every row with every `c`
+/// when `c` comes first. A scan without a key at its place waits for the first
+/// one that has a key; nothing else moves.
+fn order_scans_by_key(join: LogicalPlan, predicate: &Expr) -> LogicalPlan {
+    fn is_plain_scan(plan: &LogicalPlan) -> bool {
+        matches!(
+            plan,
+            LogicalPlan::Scan {
+                optional: false,
+                ..
+            } | LogicalPlan::ScanMainByLabels {
+                optional: false,
+                ..
+            } | LogicalPlan::ScanAll {
+                optional: false,
+                ..
+            }
+        )
+    }
+    let mut first = join;
+    let mut scans = Vec::new();
+    while let LogicalPlan::CrossJoin { left, right } = first {
+        if !is_plain_scan(&right) {
+            first = LogicalPlan::CrossJoin { left, right };
+            break;
+        }
+        scans.push(*right);
+        first = *left;
+    }
+    scans.reverse();
+    let mut bound = collect_plan_variables(&first);
+    let mut joined = first;
+    while !scans.is_empty() {
+        let keyed = scans.iter().position(|scan| {
+            let own = collect_plan_variables(scan);
+            !classify_join_predicate(predicate, &bound, &own)
+                .equi_pairs
+                .is_empty()
+        });
+        let scan = scans.remove(keyed.unwrap_or(0));
+        bound.extend(collect_plan_variables(&scan));
+        joined = LogicalPlan::CrossJoin {
+            left: Box::new(joined),
+            right: Box::new(scan),
+        };
+    }
+    joined
+}
+
 /// AND-merge an optional existing filter with a new predicate.
 ///
 /// Idempotent: if `existing == predicate`, the existing filter is
@@ -11920,11 +11819,12 @@ fn merge_filter(existing: Option<Expr>, predicate: Expr) -> Option<Expr> {
 ///
 /// **What this pass does NOT do**:
 ///
-///  - It does not push `left_only` / `right_only` predicate conjuncts
-///    into the subtrees. Those are predicate-decomposition concerns
-///    handled by `classify_join_predicate` + the residual logic inside
-///    `try_plan_cross_join_as_hash_join`. Decomposition is part of
-///    HashJoin emission and conceptually belongs with it.
+///  - It does not push the conjuncts of one side into a scan. The planner
+///    places those (`QueryPlanner::place`), and what it leaves is pushed by
+///    `try_plan_cross_join_as_hash_join`. It gives a conjunct to a side that is
+///    a cross join itself, which is then a join on a key as well
+///    ([`split_among_joins`]). That has to come before
+///    `drop_unread_columns`, which may put a node between the two.
 ///  - It does not change a node other than a filter over a cross join. It
 ///    descends through all of them, whatever their kind.
 ///
@@ -11941,8 +11841,16 @@ fn merge_unwind_in_filters(plan: LogicalPlan, params: &uni_common::Params) -> Lo
             optional_variables,
         } if matches!(input.as_ref(), LogicalPlan::CrossJoin { .. }) => {
             // Safe: matches! above guarantees this destructure succeeds.
-            let LogicalPlan::CrossJoin { left, right } = *input else {
-                unreachable!("matches! above guarantees CrossJoin")
+            let (input, predicate) = if optional_variables.is_empty() {
+                split_among_joins(order_scans_by_key(*input, &predicate), predicate)
+            } else {
+                (*input, Some(predicate))
+            };
+            let Some(predicate) = predicate else {
+                return input.map_children(|child| merge_unwind_in_filters(child, params));
+            };
+            let LogicalPlan::CrossJoin { left, right } = input else {
+                unreachable!("both rewrites keep a cross join a cross join")
             };
 
             // Recurse into the subtrees first to catch nested CrossJoins.

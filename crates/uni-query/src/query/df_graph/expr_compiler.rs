@@ -1131,6 +1131,17 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
         )
     }
 
+    /// Whether a plugin serves the relationship type `name`.
+    fn is_served_type(&self, name: &str) -> bool {
+        use uni_common::core::{name_claims::NameClaims, names::NameKind};
+        let Some(graph_ctx) = &self.graph_ctx else {
+            return false;
+        };
+        let env = graph_ctx.planner_env();
+        env.schema.resolve_edge_type(name).is_none()
+            && env.plugin_registry.claims(NameKind::EdgeType, name)
+    }
+
     /// Compile an `EXISTS { … }` subquery expression.
     fn compile_exists(
         &self,
@@ -1207,6 +1218,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
             input_schema,
             &self.outer_entity_vars,
             FastPath::Exists,
+            &|name| self.is_served_type(name),
         ) {
             anyhow::bail!("pattern predicate not vectorizable: {reason}");
         }
@@ -2101,6 +2113,7 @@ impl<'a> CypherPhysicalExprCompiler<'a> {
                     input_schema,
                     &self.outer_entity_vars,
                     FastPath::Comprehension,
+                    &|name| self.is_served_type(name),
                 ) =>
             {
                 // A bound node is in scope, but the pattern uses something the
@@ -4255,6 +4268,7 @@ fn fast_path_unsupported(
     input_schema: &Schema,
     outer: &HashSet<String>,
     path: FastPath,
+    is_served: &dyn Fn(&str) -> bool,
 ) -> Option<&'static str> {
     use uni_cypher::ast::{LabelExpr, PatternElement};
     // An outer name the row does not carry is bound all the same: its value
@@ -4290,6 +4304,9 @@ fn fast_path_unsupported(
                 }
                 if r.variable.as_deref().is_some_and(bound) {
                     return Some("bound relationship variable");
+                }
+                if r.types.names().iter().any(|name| is_served(name)) {
+                    return Some("a relationship type that a plugin serves");
                 }
                 rel_types.push(r.types.names());
             }

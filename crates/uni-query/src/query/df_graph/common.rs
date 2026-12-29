@@ -1188,6 +1188,9 @@ pub struct EntityPropertyCache {
     /// reporting a flushed node as unlabelled while the properties beside it
     /// were correct.
     labels: HashMap<uni_common::core::id::Vid, Vec<String>>,
+    /// The relationships among them that plugins serve. The store knows neither
+    /// their types nor their ends.
+    virtual_edges: HashMap<uni_common::core::id::Eid, super::catalog_scan::VirtualEdge>,
 }
 
 impl EntityPropertyCache {
@@ -1201,6 +1204,9 @@ impl EntityPropertyCache {
         vids: &[uni_common::core::id::Vid],
         eids: &[uni_common::core::id::Eid],
     ) -> DFResult<Self> {
+        use super::catalog_scan::{
+            is_virtual_edge, read_virtual_edges, read_virtual_vertices, virtual_label_of,
+        };
         use std::collections::HashSet;
 
         let pm = graph_ctx.property_manager();
@@ -1214,12 +1220,13 @@ impl EntityPropertyCache {
         let mut cache = Self::default();
 
         if !vids.is_empty() {
-            let distinct: Vec<_> = vids
+            let (served, distinct): (HashSet<_>, HashSet<_>) = vids
                 .iter()
                 .copied()
                 .collect::<HashSet<_>>()
                 .into_iter()
-                .collect();
+                .partition(|vid| virtual_label_of(graph_ctx, *vid).is_some());
+            let distinct: Vec<_> = distinct.into_iter().collect();
             cache.vertices = pm
                 .get_batch_vertex_props(&distinct, &["_all_props"], Some(query_ctx))
                 .await
@@ -1234,15 +1241,28 @@ impl EntityPropertyCache {
                         .map(|labels| (*vid, labels))
                 })
                 .collect();
+            if !served.is_empty() {
+                let every = ["_all_props".to_string()];
+                let read = read_virtual_vertices(graph_ctx, &served, &every).await?;
+                cache.vertices.extend(read);
+                cache.labels.extend(served.iter().filter_map(|vid| {
+                    let entry = virtual_label_of(graph_ctx, *vid)?;
+                    Some((*vid, vec![entry.name.to_string()]))
+                }));
+            }
         }
 
         if !eids.is_empty() {
-            let distinct: Vec<_> = eids
+            let (served, distinct): (HashSet<_>, HashSet<_>) = eids
                 .iter()
                 .copied()
                 .collect::<HashSet<_>>()
                 .into_iter()
-                .collect();
+                .partition(|eid| is_virtual_edge(*eid));
+            let distinct: Vec<_> = distinct.into_iter().collect();
+            if !served.is_empty() {
+                cache.virtual_edges = read_virtual_edges(graph_ctx, &served).await?;
+            }
             // The edge accessor keys its result by the eid reinterpreted as a Vid.
             // No hint available here, and this is the one caller where that is
             // true: the eids come from already-materialised paths, which carry
@@ -1272,7 +1292,17 @@ impl EntityPropertyCache {
     }
 
     fn edge(&self, eid: uni_common::core::id::Eid) -> Option<&uni_common::Properties> {
-        self.edges.get(&eid)
+        self.edges
+            .get(&eid)
+            .or_else(|| Some(&self.virtual_edges.get(&eid)?.properties))
+    }
+
+    /// The relationship `eid`, if a plugin serves it.
+    pub(super) fn virtual_edge(
+        &self,
+        eid: uni_common::core::id::Eid,
+    ) -> Option<&super::catalog_scan::VirtualEdge> {
+        self.virtual_edges.get(&eid)
     }
 }
 

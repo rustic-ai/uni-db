@@ -1056,6 +1056,7 @@ fn infer_expr_type(expr: &Expr, node_vars: &HashSet<String>) -> DataType {
 
 use super::df_graph::common::build_edge_list_field;
 use super::df_graph::locy_fixpoint::{DerivedScanEntry, DerivedScanRegistry, DerivedScanView};
+use super::locy_names::{OuterNames, replace_outer_names};
 use super::planner::{LogicalPlan, QueryPlanner, WhereScope};
 use super::planner_locy_types::{
     DERIV_EVENT_COL, DERIV_ISNOT_COL_PREFIX, DERIV_ISPROB_COL_PREFIX, DERIV_ISREF_COL_PREFIX,
@@ -3350,7 +3351,7 @@ impl<'a> LocyPlanBuilder<'a> {
         // A projected expression: its names resolved, ALONG names inlined, and
         // a bare node or relationship read through its identity column.
         let project = |expr: Expr| -> Result<Expr> {
-            let resolved = substitute_along_vars(projection_scope.resolve(expr)?, &rewritten_along);
+            let resolved = projection_scope.resolve_with(expr, &rewritten_along)?;
             Ok(projection_scope.top_level(resolved))
         };
 
@@ -4530,19 +4531,36 @@ impl ClauseScope<'_> {
     /// renamed to their physical column, entities and passthrough names are
     /// kept for the expression compiler.
     fn resolve(&self, expr: Expr) -> Result<Expr> {
+        self.resolve_with(expr, &HashMap::new())
+    }
+
+    /// [`Self::resolve`], with each name in `along` written out as its value.
+    ///
+    /// An `ALONG` name hides one of the body's.
+    fn resolve_with(&self, expr: Expr, along: &HashMap<&str, Expr>) -> Result<Expr> {
+        // Only a name outside every nested scope is surely the clause's: a
+        // subquery and a comprehension bind names of their own.
         let missing = RefCell::new(None::<String>);
-        let resolved = map_variables(expr, &|name| match self.source(name) {
-            Some(NameSource::Column(column)) => Some(Expr::Variable(column)),
-            Some(NameSource::Entity(_) | NameSource::Passthrough) => None,
-            None => {
+        let _ = map_variables(expr.clone(), &|name| {
+            if !along.contains_key(name) && self.source(name).is_none() {
                 missing.borrow_mut().get_or_insert_with(|| name.to_string());
-                None
             }
+            None
         });
-        match missing.into_inner() {
-            Some(var) => Err(self.unsourced(&var)),
-            None => Ok(resolved),
+        if let Some(var) = missing.into_inner() {
+            return Err(self.unsourced(&var));
         }
+        let names = OuterNames {
+            replace: &|name| match along.get(name) {
+                Some(value) => Some(value.clone()),
+                None => match self.source(name) {
+                    Some(NameSource::Column(column)) => Some(Expr::Variable(column)),
+                    _ => None,
+                },
+            },
+            bound: &|name| self.source(name).is_some(),
+        };
+        Ok(replace_outer_names(expr, names))
     }
 
     /// A resolved projection: a bare entity is read through its identity
@@ -4637,21 +4655,9 @@ fn rewrite_locy_expr(
 /// prevent. Locy reaches all of them: `locy_yield_item` and `fold_expression`
 /// re-parse an arbitrary Cypher `expression` wholesale.
 ///
-/// Three positions are deliberately NOT rewritten:
-///
-/// * **Subquery bodies** (`Exists`, `CountSubquery`, `CollectSubquery`) own a
-///   `Box<Query>`, not an `Expr`. A `Fn(&str) -> Option<Expr>` cannot express a
-///   rewrite over a whole query, and Locy binds no name a subquery could
-///   legally reference.
-/// * **Comprehension bodies** — `ListComprehension`'s where/map, `Quantifier`'s
-///   predicate, `Reduce`'s body — are scoped to the comprehension's own loop
-///   variable, so only their outer-scope children (`list`, `init`) are visited.
-///   Rewriting inside would capture: `ALONG w = e.weight` combined with
-///   `[e IN xs | e + w]` would inline `e.weight` under a binder also named `e`.
-///   `PatternComprehension` is skipped whole, since its shadowing set is every
-///   variable its `pattern` binds rather than a single field.
-/// * **`MapProjectionItem::Variable`** holds a `String`, not an `Expr`, so
-///   `n{w}` cannot receive an expression-valued rewrite.
+/// What a subquery, a comprehension's body or a map projection's bare name reads
+/// is NOT rewritten: another scope may bind the name there. Use
+/// [`replace_outer_names`] for the names that stand for a value of the clause.
 fn map_variables(expr: Expr, f: &dyn Fn(&str) -> Option<Expr>) -> Expr {
     match expr {
         Expr::Variable(name) => f(&name).unwrap_or(Expr::Variable(name)),

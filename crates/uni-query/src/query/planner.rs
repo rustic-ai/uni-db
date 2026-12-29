@@ -50,7 +50,7 @@ mod windows;
 #[doc(inline)]
 pub use required::UnreadColumns;
 pub(crate) use required::{
-    calls_unrepeatable_function, count_unread_column_drop, drop_unread_columns,
+    calls_unrepeatable_function, count_unread_column_drop, drop_unread_columns, is_unrepeatable,
 };
 #[doc(hidden)]
 pub use required::{set_unread_column_dropping, unread_column_drops};
@@ -332,7 +332,7 @@ fn validate_function_call(name: &str, args: &[Expr], vars_in_scope: &[VariableIn
     if name_lower == "labels"
         && let Some(Expr::Variable(var_name)) = args.first()
         && let Some(info) = find_var_in_scope(vars_in_scope, var_name)
-        && !info.var_type.is_compatible_with(VariableType::Node)
+        && info.var_type.never_matches(VariableType::Node)
     {
         return Err(anyhow!(
             "SyntaxError: InvalidArgumentType - labels() requires a node argument"
@@ -343,7 +343,7 @@ fn validate_function_call(name: &str, args: &[Expr], vars_in_scope: &[VariableIn
     if name_lower == "type"
         && let Some(Expr::Variable(var_name)) = args.first()
         && let Some(info) = find_var_in_scope(vars_in_scope, var_name)
-        && !info.var_type.is_compatible_with(VariableType::Edge)
+        && info.var_type.never_matches(VariableType::Edge)
     {
         return Err(anyhow!(
             "SyntaxError: InvalidArgumentType - type() requires a relationship argument"
@@ -2132,6 +2132,8 @@ pub enum LogicalPlan {
     /// Supports OR relationship types like `[:KNOWS|HATES]` via multiple type_names.
     TraverseMainByType {
         type_names: Vec<String>,
+        /// The ids of those of `type_names` that a plugin serves.
+        virtual_type_ids: Vec<u32>,
         input: Box<LogicalPlan>,
         direction: Direction,
         source_variable: String,
@@ -3409,15 +3411,15 @@ fn refuse_bound_non_node(vars_in_scope: &[VariableInfo], variable: &str) -> Resu
     }
 }
 
-/// The refusal of a variable-length step or a quantified group over the type
-/// `name`, which a plugin serves.
+/// The refusal of a variable-length step, a quantified group or a shortest path
+/// over the type `name`, which a plugin serves.
 ///
-/// Its relationships are read from the plugin's table by a join per step. The
-/// variable-length walk reads the store and found none.
+/// A single step reads the plugin's table. These walks read the store alone and
+/// found none of its relationships.
 fn refuse_repeated_virtual_type(name: &str) -> anyhow::Error {
     anyhow!(
-        "A variable-length relationship or a quantified path pattern cannot walk the \
-         relationship type '{name}', which a plugin serves. Write each step as a \
+        "A variable-length relationship, a quantified path pattern or a shortest path \
+         cannot walk the relationship type '{name}', which a plugin serves. Write each step as a \
          relationship of its own."
     )
 }
@@ -6416,8 +6418,8 @@ impl QueryPlanner {
                 // an ordinary `-[:T]->` gives for it, not an error.
                 if let Some(meta) = self.env.schema.resolve_edge_type(type_name) {
                     ids.push(meta.id);
-                } else if let Some((vid, _)) = self.allocate_virtual_edge_type(type_name)? {
-                    ids.push(vid);
+                } else if self.allocate_virtual_edge_type(type_name)?.is_some() {
+                    return Err(refuse_repeated_virtual_type(type_name));
                 } else if let Some(id) = self.env.schema.edge_type_id_unified(type_name) {
                     ids.push(id);
                 }
@@ -8140,11 +8142,7 @@ impl QueryPlanner {
                     Self::narrowing_side(&mut src_labels, edge_meta, &edge_meta.src_labels);
                     Self::narrowing_side(&mut dst_labels, edge_meta, &edge_meta.dst_labels);
                 } else if let Some((vid, _)) = self.allocate_virtual_edge_type(type_name)? {
-                    // M5b.3: virtual edge type (plugin-registered CatalogTable).
-                    // Resolving it into `edge_type_ids` (not `unknown_types`)
-                    // lets the regular `Traverse` planner build a structured
-                    // plan that the physical planner can dispatch to a
-                    // `CatalogEdgeScanExec` mid-pattern.
+                    // Served by a plugin; the step reads it from there.
                     edge_type_ids.push(vid);
                 } else {
                     // Unknown type - will use TraverseMainByType
@@ -8313,12 +8311,14 @@ impl QueryPlanner {
         // A disjunction mixing declared and undeclared types (`[:R|Q]`) is
         // served the same way: the main edge table holds every edge under its
         // type name, declared or not, so one schemaless traversal over all the
-        // names matches either type. Only a plugin-virtual type, which lives
-        // outside that table, still cannot be mixed in.
-        let mixes_virtual = edge_type_ids
+        // names matches either type. A type that a plugin serves lives outside that
+        // table; the step reads it from the plugin and follows the same rules.
+        let virtual_type_ids: Vec<u32> = edge_type_ids
             .iter()
-            .any(|id| uni_common::core::edge_type::is_virtual_edge_type(*id));
-        if mixes_virtual
+            .copied()
+            .filter(|id| uni_common::core::edge_type::is_virtual_edge_type(*id))
+            .collect();
+        if !virtual_type_ids.is_empty()
             && params.rel.range.is_some()
             && let Some(name) = params.rel.types.iter().find(|name| {
                 self.env.schema.resolve_edge_type(name).is_none() && !unknown_types.contains(name)
@@ -8326,18 +8326,10 @@ impl QueryPlanner {
         {
             return Err(refuse_repeated_virtual_type(name));
         }
-        if !unknown_types.is_empty() && !mixes_virtual {
-            let mut type_names = unknown_types.clone();
-            for type_name in &params.rel.types {
-                if self.env.schema.resolve_edge_type(type_name).is_some()
-                    && !type_names.contains(type_name)
-                {
-                    type_names.push(type_name.clone());
-                }
-            }
+        if !unknown_types.is_empty() || !virtual_type_ids.is_empty() {
+            let mut type_names = params.rel.types.to_vec();
             type_names.sort_unstable();
-            // All types are unknown, or declared ones are mixed in - use
-            // schemaless traversal
+            type_names.dedup();
 
             let is_variable_length = params.rel.range.is_some();
 
@@ -8402,6 +8394,7 @@ impl QueryPlanner {
             };
             let mut plan = LogicalPlan::TraverseMainByType {
                 type_names,
+                virtual_type_ids,
                 input: Box::new(plan),
                 direction: params.rel.direction.clone(),
                 source_variable: source_variable.to_string(),

@@ -519,6 +519,13 @@ pub(crate) fn calls_unrepeatable_function(plan: &LogicalPlan) -> bool {
     reads.unrepeatable
 }
 
+/// Whether `expr` calls a built-in that answers differently each time.
+pub(crate) fn is_unrepeatable(expr: &Expr) -> bool {
+    let mut reads = Reads::default();
+    reads.exprs([expr]);
+    reads.unrepeatable
+}
+
 /// Drops what nothing reads around every operator of `plan` that multiplies rows.
 pub(crate) fn drop_unread_columns(mut plan: LogicalPlan) -> LogicalPlan {
     if ENABLED.load(Ordering::Relaxed) {

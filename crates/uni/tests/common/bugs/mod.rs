@@ -360,3 +360,7 @@ pub mod write_targets_are_checked;
 
 // `n.m.x` is a key of the map `n.m`, never a property of `n`.
 pub mod nested_property_access;
+// #384: a MATCH of several nodes multiplied the rows with all but the last.
+pub mod issue_384_join_each_node_of_a_match;
+// A Locy rule's names inside subqueries, comprehensions and other scopes.
+pub mod locy_names_in_nested_scopes;
