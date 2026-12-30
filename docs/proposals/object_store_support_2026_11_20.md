@@ -1,5 +1,7 @@
 # Proposal: correct, complete object-store support
 
+> **State on 2026-12-29:** Phases A to D and the backup of phase E shipped in 6.0.0. The rest of phase E is open.
+
 - **Date:** 2026-11-20
 - **Status:** Phase A implemented (2026-11-21); Phases B and C implemented; BACKUP part of Phase E implemented; Phase D implemented (§8d)
 - **Issues:** #349 (schema ignores the URL prefix), #350 (remote-only open

@@ -49,9 +49,11 @@ use uni_cypher::ast::BinaryOp;
 use uni_store::storage::arrow_convert::{CRDT, values_to_array};
 
 use super::expr_eval::{
-    cypher_type_name, eval_nodes, eval_relationships, eval_size, eval_substring, eval_toboolean,
+    cypher_type_name, eval_bitwise_function, eval_entity_function, eval_head, eval_keys, eval_last,
+    eval_nodes, eval_relationships, eval_size, eval_substring, eval_tail, eval_toboolean,
     eval_tointeger, eval_tostring, is_list_item, to_datafusion_err,
 };
+use super::row_eval::node;
 
 mod float_cmp;
 mod in_list;
@@ -168,6 +170,7 @@ fn remove_library_functions(ctx: &SessionContext) {
 pub fn register_cypher_udfs(ctx: &SessionContext) -> DFResult<()> {
     remove_library_functions(ctx);
     ctx.register_udf(create_id_udf());
+    ctx.register_udf(create_id_of_udf());
     ctx.register_udf(create_created_at_udf());
     ctx.register_udf(create_updated_at_udf());
     ctx.register_udf(create_type_udf());
@@ -488,7 +491,10 @@ impl ScalarUDFImpl for IdUdf {
                                     "id(): the argument failed to decode: {e}"
                                 ))
                             })?;
-                        Ok(entity_identity(&value).map(|id| id as i64))
+                        match eval_entity_function("ID", &value) {
+                            Ok(id) => Ok(id.as_i64()),
+                            Err(e) => Err(to_datafusion_err(e)),
+                        }
                     })
                     .collect::<DFResult<_>>()?;
                 Ok(ColumnarValue::Array(Arc::new(ids)))
@@ -553,21 +559,34 @@ impl ScalarUDFImpl for IdUdf {
     }
 }
 
-/// The id of an entity, whichever way it is encoded.
-///
-/// A typed `Value::Node` / `Value::Edge` and the `Value::Map` form carrying
-/// `_vid` / `_eid` are both live representations of the same thing, and code that
-/// handles only one of them silently does nothing for the other.
-pub(crate) fn entity_identity(value: &Value) -> Option<u64> {
-    // The map arm read `_vid`/`_eid` as integers, so an entity spelling its id
-    // `_id` — the serde round-trip of a `Value::Node` — or carrying the string
-    // form `"Vid(7)"` resolved to `None`, and `id(x)` returned NULL for an
-    // entity sitting right there in the row. It also cast a negative id with
-    // `as u64`, wrapping to `u64::MAX` rather than rejecting it (#234).
-    value.entity_ref().map(|e| match e {
-        EntityRef::Vertex(vid) => vid.as_u64(),
-        EntityRef::Edge(eid) => eid.as_u64(),
-    })
+cypher_scalar_udf! {
+    /// Create the `_id_of` UDF: `id(x)` of a value that should be an entity.
+    ///
+    /// The `id` UDF also takes the numbers of an id column. Here a number is no
+    /// entity, and an error like every other value.
+    create_id_of_udf => IdOfUdf,
+    name: "_id_of",
+    signature: Signature::any(1, Volatility::Immutable),
+    return_type: DataType::Int64,
+    invoke(args) {
+        let holds_ids = |fields: &arrow::datatypes::Fields| {
+            fields.iter().any(|f| f.name() == "_vid" || f.name() == "_eid")
+        };
+        match args.args.first().map(ColumnarValue::data_type) {
+            // A node that was not read may be the column of its ids alone.
+            Some(DataType::UInt64 | DataType::LargeBinary) => {}
+            Some(DataType::Struct(fields)) if holds_ids(&fields) => {}
+            _ => {
+                return invoke_cypher_udf(args, &DataType::Int64, |vals| match vals {
+                    [value] => eval_entity_function("ID", value).map_err(to_datafusion_err),
+                    _ => Err(datafusion::error::DataFusionError::Execution(
+                        "id(): requires 1 argument".to_string(),
+                    )),
+                });
+            }
+        }
+        IdUdf::new().invoke_with_args(args)
+    }
 }
 
 // ============================================================================
@@ -705,38 +724,7 @@ impl ScalarUDFImpl for TypeUdf {
                     "type(): requires 1 argument".to_string(),
                 ));
             }
-            let val = &val_args[0];
-            match val {
-                // A relationship reaches here in either encoding. Only the map
-                // form was handled, so `type(r)` on a native `Value::Edge`
-                // raised "requires a relationship argument" for an argument that
-                // is exactly that (#234).
-                Value::Edge(edge) => Ok(Value::String(edge.edge_type.clone())),
-                // Edge represented as a map (from CypherValue encoding). Read
-                // through the accessor: this arm knew only `_type` holding a
-                // *name*, so an edge straight out of CREATE — which spells the
-                // type as a numeric id — was rejected as not a relationship.
-                // Without a schema here an id cannot become a name, so it is
-                // still an error, but a different and honest one.
-                Value::Map(map) => match Value::Map(map.clone()).edge_type_ref() {
-                    Some(uni_common::value::EdgeTypeRef::Name(t)) => Ok(Value::String(t)),
-                    Some(uni_common::value::EdgeTypeRef::Id(id)) => {
-                        Err(datafusion::error::DataFusionError::Execution(format!(
-                            "type(): relationship carries edge-type id {id} with no name; \
-                             the type name was not projected into this row"
-                        )))
-                    }
-                    None => Err(datafusion::error::DataFusionError::Execution(
-                        "TypeError: InvalidArgumentValue - type() requires a relationship argument"
-                            .to_string(),
-                    )),
-                },
-                Value::Null => Ok(Value::Null),
-                _ => Err(datafusion::error::DataFusionError::Execution(
-                    "TypeError: InvalidArgumentValue - type() requires a relationship argument"
-                        .to_string(),
-                )),
-            }
+            eval_entity_function("TYPE", &val_args[0]).map_err(to_datafusion_err)
         })
     }
 }
@@ -791,33 +779,7 @@ impl ScalarUDFImpl for KeysUdf {
                 ));
             }
 
-            let arg = &val_args[0];
-            let keys = match arg {
-                // An OPTIONAL MATCH that found nothing reaches here as a struct
-                // of null columns rather than a null struct; its identity
-                // column is the tell (see `properties()` below).
-                Value::Map(map) if is_null_entity_struct(map) => return Ok(Value::Null),
-                // One definition for every encoding (#234). A null-valued
-                // property does not exist on an entity, so it is dropped; on a
-                // plain map (a literal or a parameter) a null value is a
-                // legitimate entry and its key is kept.
-                Value::Map(_) | Value::Node(_) | Value::Edge(_) => arg
-                    .property_names()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(Value::String)
-                    .collect(),
-                Value::Null => {
-                    return Ok(Value::Null);
-                }
-                _ => {
-                    // Not a map/object, return empty list or error?
-                    // Cypher: keys(non-map) returns empty list or errors depending on type.
-                    vec![]
-                }
-            };
-
-            Ok(Value::List(keys))
+            eval_keys(&val_args[0]).map_err(to_datafusion_err)
         })
     }
 }
@@ -825,20 +787,6 @@ impl ScalarUDFImpl for KeysUdf {
 // ============================================================================
 // properties(entity) -> Map (all user-visible properties as a map)
 // ============================================================================
-
-/// Whether `map` is the struct an OPTIONAL MATCH builds for an entity it did
-/// not find: the identity column (`_vid` for a node, `_eid` for an edge) is
-/// present and null.
-///
-/// `add_structural_projection` builds a `named_struct` from the entity's
-/// individual columns, which yields a valid struct of null fields rather than a
-/// null struct. A plain map (`properties({name: 'foo'})`) has no identity
-/// column, so it is never mistaken for one.
-fn is_null_entity_struct(map: &std::collections::HashMap<String, Value>) -> bool {
-    map.get("_vid")
-        .or_else(|| map.get("_eid"))
-        .is_some_and(Value::is_null)
-}
 
 pub fn create_properties_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(PropertiesUdf::new())
@@ -882,48 +830,7 @@ impl ScalarUDFImpl for PropertiesUdf {
                 ));
             }
 
-            let arg = &val_args[0];
-            match arg {
-                Value::Map(map) => {
-                    // Detect null entities from OPTIONAL MATCH: when the entity's
-                    // identity field (_vid for nodes, _eid for edges) is present
-                    // but null, the entire entity is null. This happens because
-                    // add_structural_projection builds a named_struct from
-                    // individual columns, producing a valid struct with all-null
-                    // fields rather than a null struct.
-                    // Note: only check when the field EXISTS — regular maps passed
-                    // to properties() (e.g. properties({name: 'foo'})) won't have
-                    // these fields and should proceed normally.
-                    if is_null_entity_struct(map) {
-                        return Ok(Value::Null);
-                    }
-
-                    // An entity, in any of its map encodings: a null-valued
-                    // property does not exist on it. A declared label's
-                    // columns sit flattened beside `_all_props: null`, so an
-                    // unset declared property arrived here as a null entry and
-                    // `properties(n)` listed it.
-                    if let Some(props) = arg.entity_properties() {
-                        return Ok(Value::Map(props));
-                    }
-                    // A plain map keeps its null entries.
-                    let source = uni_common::value::entity_property_container(map).unwrap_or(map);
-                    let filtered: std::collections::HashMap<String, Value> = source
-                        .iter()
-                        .filter(|(k, _)| !uni_common::core::schema::is_reserved_property_name(k))
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                    Ok(Value::Map(filtered))
-                }
-                // Native encodings. Falling through to `Value::Null` meant
-                // `properties(n)` silently returned null for an entity that was
-                // present — the same shape as the map arm above, one encoding
-                // short (#234).
-                Value::Node(_) | Value::Edge(_) => {
-                    Ok(Value::Map(arg.entity_properties().unwrap_or_default()))
-                }
-                _ => Ok(Value::Null),
-            }
+            eval_entity_function("PROPERTIES", &val_args[0]).map_err(to_datafusion_err)
         })
     }
 }
@@ -934,6 +841,22 @@ impl ScalarUDFImpl for PropertiesUdf {
 
 pub fn create_index_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(IndexUdf::new())
+}
+
+/// The property `key` of an entity that is a map holding its properties apart.
+///
+/// A key a schemaless entity's row does not name is one of its `_all_props`, or
+/// of a serialised one's `properties`. `None` for any other value, and for a
+/// map that names the key itself.
+fn contained_property(value: &Value, key: &str) -> Option<Value> {
+    let Value::Map(map) = value else {
+        return None;
+    };
+    if map.contains_key(key) {
+        return None;
+    }
+    let props = uni_common::value::entity_property_container(map)?;
+    Some(props.get(key).cloned().unwrap_or(Value::Null))
 }
 
 #[derive(Debug)]
@@ -976,13 +899,10 @@ impl ScalarUDFImpl for IndexUdf {
 
             let container = &val_args[0];
             let index = &val_args[1];
-            // A key a schemaless entity's row does not name is one of its
-            // `_all_props`, or of a serialised one's `properties`.
-            if let (Value::Map(map), Some(key)) = (container, index.as_str())
-                && !map.contains_key(key)
-                && let Some(props) = uni_common::value::entity_property_container(map)
+            if let Some(key) = index.as_str()
+                && let Some(value) = contained_property(container, key)
             {
-                return Ok(props.get(key).cloned().unwrap_or(Value::Null));
+                return Ok(value);
             }
             let part = crate::row_eval::node::index(&Cow::Borrowed(container), index)
                 .map_err(to_datafusion_err)?;
@@ -1038,32 +958,7 @@ impl ScalarUDFImpl for LabelsUdf {
                 ));
             }
 
-            let node = &val_args[0];
-            match node {
-                // A vertex reaches here in either encoding, and only the map
-                // form was handled — so `labels(n)` on a native `Value::Node`
-                // raised "requires a node argument" for an argument that is
-                // exactly that (#234).
-                Value::Node(n) => Ok(Value::List(
-                    n.labels.iter().cloned().map(Value::String).collect(),
-                )),
-                Value::Map(map) => {
-                    if let Some(Value::List(arr)) = map.get("_labels") {
-                        Ok(Value::List(arr.clone()))
-                    } else {
-                        // Map without _labels key is not a node
-                        Err(datafusion::error::DataFusionError::Execution(
-                            "TypeError: InvalidArgumentValue - labels() requires a node argument"
-                                .to_string(),
-                        ))
-                    }
-                }
-                Value::Null => Ok(Value::Null),
-                _ => Err(datafusion::error::DataFusionError::Execution(
-                    "TypeError: InvalidArgumentValue - labels() requires a node argument"
-                        .to_string(),
-                )),
-            }
+            eval_entity_function("LABELS", &val_args[0]).map_err(to_datafusion_err)
         })
     }
 }
@@ -1152,11 +1047,12 @@ fn startnode_endnode_impl(val_args: &[Value], is_start: bool) -> DFResult<Value>
     }
 
     let edge_val = &val_args[0];
-    let target_vid = extract_endpoint_vid(edge_val, is_start);
-
-    let target_vid = match target_vid {
+    let target_vid = match nested_endpoint_vid(edge_val, is_start) {
         Some(vid) => vid,
-        None => return Ok(Value::Null),
+        None => match node::endpoint(edge_val, is_start).map_err(to_datafusion_err)? {
+            Some(vid) => vid.as_u64(),
+            None => return Ok(Value::Null),
+        },
     };
 
     // Search node arguments (args[1..]) for a matching _vid
@@ -1184,24 +1080,12 @@ fn startnode_endnode_impl(val_args: &[Value], is_start: bool) -> DFResult<Value>
     )))
 }
 
-/// Extract the src or dst VID from an edge value.
-fn extract_endpoint_vid(val: &Value, is_start: bool) -> Option<u64> {
-    // Through the accessor, which knows every spelling of the endpoints in
-    // both encodings — this was the third place to enumerate them by hand.
-    if let Some((src, dst)) = val.edge_endpoints()
-        && let Some(vid) = if is_start { src } else { dst }
-    {
-        return Some(vid.as_u64());
-    }
-    // A nested whole node under `_startNode`/`_endNode`, which is a shape the
-    // accessor does not cover: the endpoint is the node, not an id.
-    if let Value::Map(map) = val {
-        let node_key = if is_start { "_startNode" } else { "_endNode" };
-        if let Some(node_val) = map.get(node_key) {
-            return extract_vid(node_val);
-        }
-    }
-    None
+/// The VID of a whole node nested under `_startNode` / `_endNode`, a shape
+/// [`node::endpoint`] does not cover: the endpoint is the node, not an id.
+fn nested_endpoint_vid(val: &Value, is_start: bool) -> Option<u64> {
+    let Value::Map(map) = val else { return None };
+    let node_key = if is_start { "_startNode" } else { "_endNode" };
+    map.get(node_key).and_then(extract_vid)
 }
 
 /// Extract the VID of a node argument.
@@ -1399,13 +1283,28 @@ impl ScalarUDFImpl for RangeUdf {
 // Bitwise Functions (uni.bitwise.*)
 // ============================================================================
 
-/// Invoke a binary bitwise operation on two Int64 arguments.
+/// Whether every argument is a column or a constant of integers.
+fn are_integers(args: &ScalarFunctionArgs) -> bool {
+    args.args
+        .iter()
+        .all(|arg| arg.data_type() == DataType::Int64)
+}
+
+/// A bitwise function of arguments whose type is known only row by row.
+fn bitwise_by_rows(args: ScalarFunctionArgs, name: &str) -> DFResult<ColumnarValue> {
+    invoke_cypher_udf(args, &DataType::Int64, |vals| {
+        let vals: Vec<&Value> = vals.iter().collect();
+        eval_bitwise_function(name, &vals).map_err(to_datafusion_err)
+    })
+}
+
+/// Invoke a binary bitwise operation on two integer arguments.
 ///
 /// Consolidates the matching logic for all binary bitwise UDFs. A NULL operand
 /// gives NULL; an operation that has no answer (a shift by an amount outside
 /// `0..=63`) is an error.
 fn invoke_binary_bitwise_op<F>(
-    args: &ScalarFunctionArgs,
+    args: ScalarFunctionArgs,
     name: &str,
     op: F,
 ) -> DFResult<ColumnarValue>
@@ -1421,6 +1320,10 @@ where
             "{}(): requires exactly 2 arguments",
             name
         )));
+    }
+
+    if !are_integers(&args) {
+        return bitwise_by_rows(args, name);
     }
 
     let left = &args.args[0];
@@ -1481,11 +1384,11 @@ pub(crate) fn checked_bit_shift(
         .ok_or_else(|| format!("{name}(): the shift amount must be between 0 and 63, got {amount}"))
 }
 
-/// Invoke a unary bitwise operation on a single Int64 argument.
+/// Invoke a unary bitwise operation on a single integer argument.
 ///
 /// Consolidates the matching logic for unary bitwise UDFs.
 fn invoke_unary_bitwise_op<F>(
-    args: &ScalarFunctionArgs,
+    args: ScalarFunctionArgs,
     name: &str,
     op: F,
 ) -> DFResult<ColumnarValue>
@@ -1503,11 +1406,15 @@ where
         )));
     }
 
+    if !are_integers(&args) {
+        return bitwise_by_rows(args, name);
+    }
+
     let operand = &args.args[0];
 
     match operand {
-        ColumnarValue::Scalar(ScalarValue::Int64(Some(v))) => {
-            Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(op(*v)))))
+        ColumnarValue::Scalar(ScalarValue::Int64(v)) => {
+            Ok(ColumnarValue::Scalar(ScalarValue::Int64(v.map(&op))))
         }
         ColumnarValue::Array(arr) => {
             let arr = arr.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
@@ -1538,10 +1445,8 @@ macro_rules! define_binary_bitwise_udf {
         impl $struct_name {
             fn new() -> Self {
                 Self {
-                    signature: Signature::exact(
-                        vec![DataType::Int64, DataType::Int64],
-                        Volatility::Immutable,
-                    ),
+                    // Any type: coerced to integers, 1.5 was 1.
+                    signature: Signature::any(2, Volatility::Immutable),
                 }
             }
         }
@@ -1562,7 +1467,7 @@ macro_rules! define_binary_bitwise_udf {
             }
 
             fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
-                invoke_binary_bitwise_op(&args, $udf_name, $op)
+                invoke_binary_bitwise_op(args, $udf_name, $op)
             }
         }
     };
@@ -1581,7 +1486,7 @@ macro_rules! define_unary_bitwise_udf {
         impl $struct_name {
             fn new() -> Self {
                 Self {
-                    signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+                    signature: Signature::any(1, Volatility::Immutable),
                 }
             }
         }
@@ -1602,7 +1507,7 @@ macro_rules! define_unary_bitwise_udf {
             }
 
             fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
-                invoke_unary_bitwise_op(&args, $udf_name, $op)
+                invoke_unary_bitwise_op(args, $udf_name, $op)
             }
         }
     };
@@ -2060,6 +1965,15 @@ impl ScalarUDFImpl for TemporalPropertyUdf {
                 }
             };
 
+            if let Some(value) = contained_property(&val_args[0], &component) {
+                return Ok(value);
+            }
+            if crate::datetime::is_duration_accessor(&component) {
+                let part =
+                    crate::row_eval::node::property(&Cow::Borrowed(&val_args[0]), &component)
+                        .map_err(to_datafusion_err)?;
+                return Ok(part.map_or(Value::Null, Cow::into_owned));
+            }
             crate::datetime::eval_temporal_accessor_value(&val_args[0], &component).map_err(|e| {
                 datafusion::error::DataFusionError::Execution(format!(
                     "_temporal_property(): {}",
@@ -4684,10 +4598,13 @@ cypher_scalar_udf! {
 }
 
 // ============================================================================
-// _map_project(key1, val1, key2, val2, ...) -> LargeBinary (CypherValue)
+// _map_project(base, key1, val1, key2, val2, ...) -> LargeBinary (CypherValue)
 // ============================================================================
 
 cypher_scalar_udf! {
+    /// Create the `_map_project` UDF: `base {key1: val1, ..}`.
+    ///
+    /// Null if `base`, an entity's id or the value itself, is null.
     create_map_project_udf => MapProjectUdf,
     name: "_map_project",
     signature: Signature::new(TypeSignature::VariadicAny, Volatility::Immutable),
@@ -4695,6 +4612,14 @@ cypher_scalar_udf! {
     invoke(args) {
     let output_type = DataType::LargeBinary;
     invoke_cypher_udf(args, &output_type, |val_args| {
+        let Some((base, val_args)) = val_args.split_first() else {
+            return Err(datafusion::error::DataFusionError::Execution(
+                "_map_project(): requires a base".to_string(),
+            ));
+        };
+        if node::is_absent(base) {
+            return Ok(Value::Null);
+        }
         let mut result_map = std::collections::HashMap::new();
         let mut i = 0;
         while i + 1 < val_args.len() {
@@ -4703,36 +4628,7 @@ cypher_scalar_udf! {
             if let Some(k) = key.as_str() {
                 if k == "__all__" {
                     // AllProperties: expand entity map, skip reserved keys
-                    match value {
-                        Value::Map(map) => {
-                            // Prefer `_all_props` (the CypherValue-encoded
-                            // property map, which round-trips raw `Bytes`
-                            // losslessly) over the top-level struct columns,
-                            // where a raw `Bytes` property decodes to Null
-                            // because `named_struct` drops the `uni_raw_bytes`
-                            // marker. Mirrors `properties()` for consistency.
-                            let source = match map.get("_all_props") {
-                                Some(Value::Map(all)) => all,
-                                _ => map,
-                            };
-                            for (mk, mv) in source {
-                                if !uni_common::core::schema::is_reserved_property_name(mk) {
-                                    result_map.insert(mk.clone(), mv.clone());
-                                }
-                            }
-                        }
-                        Value::Node(node) => {
-                            for (pk, pv) in &node.properties {
-                                result_map.insert(pk.clone(), pv.clone());
-                            }
-                        }
-                        Value::Edge(edge) => {
-                            for (pk, pv) in &edge.properties {
-                                result_map.insert(pk.clone(), pv.clone());
-                            }
-                        }
-                        _ => {}
-                    }
+                    result_map.extend(node::properties(value).map_err(to_datafusion_err)?);
                 } else {
                     result_map.insert(k.to_string(), value.clone());
                 }
@@ -4826,23 +4722,10 @@ cypher_scalar_udf! {
         let element = &vals[0];
         let list_val = &vals[1];
 
-        // If list is null, result is null
-        if list_val.is_null() {
-            return Ok(Value::Null);
-        }
-
-        // Extract list items
-        let items = match list_val {
-            Value::List(items) => items.as_slice(),
-            _ => {
-                return Err(datafusion::error::DataFusionError::Execution(format!(
-                    "_cypher_in(): second argument must be a list, got {:?}",
-                    list_val
-                )));
-            }
-        };
-
-        Ok(in_list::scan_membership(element, items))
+        // Of a null list it is null.
+        Ok(in_list::items_of(list_val)?.map_or(Value::Null, |items| {
+            in_list::scan_membership(element, &items)
+        }))
     })
     }
 }
@@ -4881,7 +4764,7 @@ cypher_scalar_udf! {
                 ))),
             })
             .collect::<DFResult<_>>()?;
-        if entity.is_null() {
+        if node::is_absent(entity) {
             return Ok(Value::Null);
         }
         if let Some(labels) = entity.entity_labels() {
@@ -5146,25 +5029,7 @@ cypher_scalar_udf! {
     return_type: DataType::LargeBinary,
     invoke(args) {
     invoke_cypher_udf(args, &DataType::LargeBinary, |vals| {
-        if vals.len() != 1 {
-            return Err(datafusion::error::DataFusionError::Execution(
-                "_cypher_tail(): requires exactly 1 argument".to_string(),
-            ));
-        }
-        match &vals[0] {
-            Value::Null => Ok(Value::Null),
-            Value::List(l) => {
-                if l.is_empty() {
-                    Ok(Value::List(vec![]))
-                } else {
-                    Ok(Value::List(l[1..].to_vec()))
-                }
-            }
-            other => Err(datafusion::error::DataFusionError::Execution(format!(
-                "_cypher_tail(): expected list, got {:?}",
-                other
-            ))),
-        }
+        eval_tail(&vals[0]).map_err(to_datafusion_err)
     })
     }
 }
@@ -5186,19 +5051,7 @@ cypher_scalar_udf! {
     return_type: DataType::LargeBinary,
     invoke(args) {
     invoke_cypher_udf(args, &DataType::LargeBinary, |vals| {
-        if vals.len() != 1 {
-            return Err(datafusion::error::DataFusionError::Execution(
-                "head(): requires exactly 1 argument".to_string(),
-            ));
-        }
-        match &vals[0] {
-            Value::Null => Ok(Value::Null),
-            Value::List(l) => Ok(l.first().cloned().unwrap_or(Value::Null)),
-            other => Err(datafusion::error::DataFusionError::Execution(format!(
-                "head(): expected list, got {:?}",
-                other
-            ))),
-        }
+        eval_head(&vals[0]).map_err(to_datafusion_err)
     })
     }
 }
@@ -5220,19 +5073,7 @@ cypher_scalar_udf! {
     return_type: DataType::LargeBinary,
     invoke(args) {
     invoke_cypher_udf(args, &DataType::LargeBinary, |vals| {
-        if vals.len() != 1 {
-            return Err(datafusion::error::DataFusionError::Execution(
-                "last(): requires exactly 1 argument".to_string(),
-            ));
-        }
-        match &vals[0] {
-            Value::Null => Ok(Value::Null),
-            Value::List(l) => Ok(l.last().cloned().unwrap_or(Value::Null)),
-            other => Err(datafusion::error::DataFusionError::Execution(format!(
-                "last(): expected list, got {:?}",
-                other
-            ))),
-        }
+        eval_last(&vals[0]).map_err(to_datafusion_err)
     })
     }
 }
@@ -6764,7 +6605,9 @@ impl DfAccumulator for CypherPercentileAccumulator {
         Ok(())
     }
     fn evaluate(&mut self) -> DFResult<ScalarValue> {
-        let pct = self.percentile.unwrap_or(0.0);
+        let pct =
+            crate::percentile::required_percentile(self.percentile, &self.values, self.function)
+                .map_err(datafusion::error::DataFusionError::Execution)?;
         let result = if self.cont {
             crate::percentile::percentile_cont(&mut self.values, pct)
         } else {

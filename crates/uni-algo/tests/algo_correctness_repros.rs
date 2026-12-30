@@ -13,6 +13,8 @@
 
 #[path = "common/deep_graphs.rs"]
 mod deep_graphs;
+#[path = "common/multigraph_oracle.rs"]
+mod multigraph_oracle;
 #[path = "common/shortest_path_contracts.rs"]
 mod shortest_path_contracts;
 

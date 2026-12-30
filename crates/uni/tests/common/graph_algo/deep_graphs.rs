@@ -17,7 +17,7 @@ const NATIVE: &str = "{nodeLabels: ['N'], edgeTypes: ['E']}";
 
 /// Runs `CALL uni.algo.<name>` over a 200,000-node chain and checks that it
 /// yields `want` rows.
-async fn deep_chain(name: &str, want: i64) -> Result<()> {
+async fn deep_chain(name: &str, output: &str, want: i64) -> Result<()> {
     const N: usize = 200_000;
     let db = Uni::in_memory().build().await?;
     db.schema()
@@ -39,7 +39,7 @@ async fn deep_chain(name: &str, want: i64) -> Result<()> {
     let result = db
         .session()
         .query_with(&format!(
-            "CALL uni.algo.{name}({NATIVE}, {{}}) RETURN count(*)"
+            "CALL uni.algo.{name}({NATIVE}, {{}}) YIELD {output} RETURN count(*)"
         ))
         .timeout(Duration::from_secs(120))
         .fetch_all()
@@ -49,12 +49,12 @@ async fn deep_chain(name: &str, want: i64) -> Result<()> {
 }
 
 macro_rules! deep_chain_test {
-    ($test:ident, $algo:literal, $rows:literal) => {
+    ($test:ident, $algo:literal, $output:literal, $rows:literal) => {
         /// A long chain does not overflow the stack.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn $test() -> Result<()> {
             if is_child() {
-                return deep_chain($algo, $rows).await;
+                return deep_chain($algo, $output, $rows).await;
             }
             let end = run_in_child(
                 concat!("graph_algo::deep_graphs::", stringify!($test)),
@@ -67,12 +67,13 @@ macro_rules! deep_chain_test {
     };
 }
 
-deep_chain_test!(deep_chain_scc, "scc", 200_000);
-deep_chain_test!(deep_chain_has_cycle, "hasCycle", 1);
-deep_chain_test!(deep_chain_bridges, "bridges", 199_999);
+deep_chain_test!(deep_chain_scc, "scc", "nodeId", 200_000);
+deep_chain_test!(deep_chain_has_cycle, "hasCycle", "hasCycle", 1);
+deep_chain_test!(deep_chain_bridges, "bridges", "source", 199_999);
 deep_chain_test!(
     deep_chain_articulation_points,
     "articulationPoints",
+    "node",
     199_998
 );
-deep_chain_test!(deep_chain_wcc, "wcc", 200_000);
+deep_chain_test!(deep_chain_wcc, "wcc", "nodeId", 200_000);

@@ -1,6 +1,35 @@
 # Troubleshooting Guide
 
-This guide covers common issues, error messages, and their solutions when working with Uni.
+Common problems, the messages they come with, and what to do. [Errors](errors.md) lists
+every error with its Python class and whether it is worth a retry.
+
+<!-- doc-run: cypher -->
+<!-- doc-run: setup
+import uni_db
+
+db = uni_db.Uni.in_memory()
+(
+    db.schema()
+    .label("Paper")
+    .property_nullable("title", "string")
+    .property_nullable("venue", "string")
+    .property_nullable("year", "int32")
+    .property_nullable("embedding", "vector:768")
+    .index("year", "btree")
+    .index("title", "fulltext")
+    .done()
+    .edge_type("CITES", ["Paper"], ["Paper"])
+    .done()
+    .apply()
+)
+with db.session().tx() as tx:
+    tx.execute("CREATE VECTOR INDEX paper_embeddings FOR (p:Paper) ON p.embedding OPTIONS {type: 'flat'}")
+    tx.execute(
+        "CREATE (:Paper {title: 'Attention', venue: 'NeurIPS', year: 2023})"
+        "-[:CITES]->(:Paper {title: 'My Paper', venue: 'ICML', year: 2017})"
+    )
+    tx.commit()
+-->
 
 ## Quick Diagnostics
 
@@ -28,7 +57,7 @@ RUST_LOG=uni_db=debug,uni_store=debug,uni_query=debug uni query "RETURN 1" --pat
 
 **Symptom:**
 ```
-error: package `uni-db v0.1.0` cannot be built because it requires rustc 1.97 or newer
+error: package `uni-db` cannot be built because it requires rustc 1.97 or newer
 ```
 
 **Solution:**
@@ -77,65 +106,82 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release
 
 ### Storage Issues
 
-#### Cannot Open Storage
+#### Cannot Open the Store
+
+`Uni::open` and `uni query --path` create a store where there is none, so a mistyped
+path gives an empty database, not an error. `Uni::open_existing` refuses one:
 
 **Symptom:**
 ```
-Error: Failed to open storage at ./storage: No such file or directory
+Database not found: ./storage
 ```
 
-**Solution:**
-```bash
-# Check path exists
-ls -la ./storage
+**Solution:** Check the path. A store is a directory that holds `catalog/` and `storage/`.
 
-# Create storage (embedded mode)
-uni query "RETURN 1" --path ./storage
+**Symptom:**
 ```
+The store at ./storage is open for writing elsewhere (pid 4711 on myhost). Close that handle, open this one read-only, or wait for its lease to expire.
+```
+
+**Solution:** One handle can write at a time. Close the other one, or open this one
+read-only:
 
 ```rust
-// Or create programmatically
-let db = Uni::open("./storage").build().await?;
+let db = Uni::open("./storage").read_only().build().await?;
 ```
 
-#### Corrupted Storage
+#### Damaged Files
 
-**Symptom:**
+**Symptom:** The open fails and names a file, for example:
 ```
-Error: Invalid manifest at version 42: CRC mismatch
+`catalog/latest` names the manifest `catalog/manifests/20ff20d7-….json`, which cannot be loaded. … Restore the store's files from a backup; the reason: the store's file `catalog/manifests/20ff20d7-….json` is damaged: …
 ```
 
-**Solution:**
-```bash
-# Restore from snapshot (recommended)
-uni snapshot --path ./storage list
-uni snapshot --path ./storage restore <snapshot_id>
+**Solution:** Restore the store from a backup
+([Restore a backup](../guides/operations.md#restore-a-backup-into-service)). Restoring a
+snapshot does not help: it needs a store that opens, and a snapshot is kept in the same
+files. Do not delete the named file. The database does not fall back to an older state by
+itself, since commits would then be missing without a sign; the message lists the
+manifests that can still be read.
 
-# Or via Cypher
-uni query "CALL uni.admin.snapshot.list()" --path ./storage
-uni query "CALL uni.admin.snapshot.restore('<snapshot_id>')" --path ./storage
-
-# If no snapshot exists, re-import or rebuild the database
-```
+Without a backup, build the store again from its source data.
 
 #### Out of Disk Space
 
-**Symptom:**
-```
-Error: Failed to write to storage: No space left on device
-```
+**Symptom:** An `Io` or `Storage` error that ends in `No space left on device`.
 
 **Solution:**
 ```bash
 # Check disk usage
 df -h ./storage
 
-# Compact storage
+# Remove what later writes replaced. A compaction needs free space to work in
 uni query "CALL uni.admin.compact()" --path ./storage
-
-# Move storage to a larger disk (stop any running processes first)
-mv ./storage /larger-disk/storage
 ```
+
+If that is not enough, move the store to a larger disk as described next.
+
+#### Moving a Store
+
+Close every handle, then move the directory. **A fork finds the files it inherited at the
+path the store had when the fork was made**, so leave a symbolic link there:
+
+```bash
+mv /srv/data/storage /larger-disk/storage
+ln -s /larger-disk/storage /srv/data/storage
+```
+
+Without the link the main graph reads as before, but reading a fork fails:
+
+**Symptom:**
+```
+Fork 'f1' is moved (tables edges, vertices, …): the directory it was made in does not exist. The store was moved or renamed: move it back, or leave a symbolic link at its old path
+```
+
+**Solution:** Add the link now; that repairs the forks. `uni fork check --path <store>`,
+`Uni::check_forks` or `db.check_forks()` in Python say `sound` afterwards. If the old path
+cannot be kept, promote what you need from the forks and drop them *before* the move. See
+[Moving a store that has forks](../guides/operations.md#moving-a-store-that-has-forks).
 
 ---
 
@@ -145,13 +191,20 @@ mv ./storage /larger-disk/storage
 
 **Symptom:**
 ```
-Error: Parse error at line 1, column 15: unexpected token
+Parse error: UnexpectedSyntax:  --> 1:36
+  |
+1 | MATCH (p:Paper) WHERE p.title = My Paper RETURN p
+  |                                    ^---
 ```
+
+`1:36` is the line and column at which the statement stops making sense. The mistake is
+there or just before it.
 
 **Common Causes:**
 
 1. **Missing quotes around strings:**
    <!-- doc-check: skip reason="deliberate wrong-way example: the first line is the syntax error being explained" -->
+   <!-- doc-run: skip reason="deliberate wrong-way example" -->
    ```cypher
    // Wrong
    MATCH (p:Paper) WHERE p.title = My Paper RETURN p
@@ -162,6 +215,7 @@ Error: Parse error at line 1, column 15: unexpected token
 
 2. **Wrong comparison operator:**
    <!-- doc-check: skip reason="deliberate wrong-way example: the first line is the syntax error being explained" -->
+   <!-- doc-run: skip reason="deliberate wrong-way example" -->
    ```cypher
    // Wrong (SQL style)
    MATCH (p:Paper) WHERE p.year == 2023 RETURN p
@@ -170,13 +224,15 @@ Error: Parse error at line 1, column 15: unexpected token
    MATCH (p:Paper) WHERE p.year = 2023 RETURN p
    ```
 
-3. **Missing relationship direction:**
+3. **A statement that returns and writes nothing:**
+   <!-- doc-check: skip reason="deliberate wrong-way example: a MATCH alone is refused" -->
+   <!-- doc-run: skip reason="deliberate wrong-way example: a MATCH alone is refused" -->
    ```cypher
    // Wrong
-   MATCH (a)-[r]-(b)  // Ambiguous in some contexts
-
-   // Better (explicit direction)
    MATCH (a)-[r]->(b)
+
+   // Correct
+   MATCH (a)-[r]->(b) RETURN a, b
    ```
 
 #### Semantic Errors
@@ -200,18 +256,16 @@ often nothing, and warns when a known name differs only in case:
 `result.warnings` holds ``There is no label `paper`; did you mean `Paper`?`` (code
 `name_in_other_case` in Python, `QueryWarning::NameInOtherCase` in Rust).
 
-**Symptom:**
-```
-Property 'year' not found on node with label 'Paper'
-```
+**Symptom:** A property you expect is `null` in every row.
 
-**Solution:**
+**Solution:** Reading a property that does not exist is no error, it gives `null`. Compare
+the spelling with the properties the label has:
+
 ```bash
-# List properties for label
 uni query "CALL uni.schema.labelInfo('Paper')" --path ./storage
 
-# Add property to schema if needed
-uni query "ALTER LABEL Paper ADD PROPERTY year INT32" --path ./storage
+# Declare it if it is missing
+uni query "ALTER LABEL Paper ADD PROPERTY citations INT32" --path ./storage
 ```
 
 #### Query Timeout
@@ -258,7 +312,7 @@ Operation timed out after 30000ms
 
 **Symptom:**
 ```
-Error: Query execution failed: Out of memory
+Query exceeded memory limit of 1073741824 bytes: Resources exhausted: Failed to allocate additional …
 ```
 
 **Solutions:**
@@ -309,7 +363,7 @@ Error: Query execution failed: Out of memory
 1. **Embedding model mismatch:** Ensure the same embedding model is used for indexing and querying.
    - Auto-embedding routes through any provider in the catalog. `local/candle` (BERT-style) and `local/onnx` (FastEmbed-compatible alias strings via the unified ONNX Embed task) are the two local backends. Remote APIs (OpenAI, Gemini, Vertex, Voyage, Cohere) are supported through their respective `provider-*` features.
 
-2. **Dimension mismatch:** since 2.5.0 this surfaces as an error, not as poor results — a query vector whose length differs from the declared column dimension fails with "vector dimension mismatch" (previously it silently returned 0 rows), and wrong-length writes fail with a `TypeError`.
+2. **Dimension mismatch:** this is an error, not a poor result: a query vector whose length differs from the declared column dimension fails with `vector dimension mismatch: query vector has 2 dimensions but 'Paper.embedding' is declared VECTOR(768)`, and a write of a wrong length with a `Type` error.
    ```bash
    # Check schema dimensions
    uni query "CALL uni.schema.labelInfo('Paper')" --path ./storage
@@ -326,9 +380,11 @@ Error: Query execution failed: Out of memory
    # or
    uni query "CALL uni.schema.indexes()" --path ./storage
    ```
-   If you need a different **distance metric**, drop and recreate the index with `OPTIONS { metric: ... }` (`cosine` is the default; `l2`, `dot`, `l1`, `hamming` and `jaccard` are also accepted), or through the Rust/Python schema builders:
+   If you need a different **distance metric**, drop and recreate the index with `OPTIONS { metric: ... }` (`cosine` is the default; `l2`, `dot` and `l1` are also accepted), or through the Rust/Python schema builders. An index cannot use `hamming` or `jaccard`; `VECTOR_DISTANCE(a, b, 'hamming')` computes them row by row:
    ```cypher
    DROP INDEX paper_embeddings
+   ```
+   ```cypher
    CREATE VECTOR INDEX paper_embeddings FOR (p:Paper) ON p.embedding
    OPTIONS { type: 'hnsw_sq', metric: 'l2' }
    ```
@@ -393,18 +449,16 @@ uni query "EXPLAIN MATCH (p:Paper) WHERE p.year > 2020 RETURN p" --path ./storag
 
 #### Index Build Fails
 
-**Symptom:**
-```
-Error: Failed to build vector index: out of memory
-```
+**Symptom:** `CREATE INDEX` returns an error of the build, or `SHOW INDEXES` shows a
+`state` other than `ONLINE`. Queries still answer correctly: they read the rows instead.
 
 **Solutions:**
 
-1. **Use IVF_PQ or Flat instead of HNSW:**
+1. **Use `ivf_pq` or `flat` instead of HNSW if memory is short:**
    ```cypher
-   // The indexed property is declared as VECTOR(N)
-   CREATE LABEL Paper (title STRING, embedding VECTOR(768))
-
+   DROP INDEX paper_embeddings
+   ```
+   ```cypher
    CREATE VECTOR INDEX paper_embeddings
    FOR (p:Paper) ON p.embedding
    OPTIONS { type: 'ivf_pq' }  // Less memory
@@ -422,39 +476,24 @@ Error: Failed to build vector index: out of memory
 
 The CLI importer expects the **Semantic Scholar demo format** (`vid`, `src_vid`, `dst_vid`).
 
-#### Missing Required Fields
+#### Missing Fields
 
 **Symptom:**
 ```
-Error: Missing vid/src_vid/dst_vid
+Missing vid
 ```
+or `Missing src_vid`, `Missing dst_vid`.
 
-**Solution:** Ensure your JSONL includes:
-- Papers: `vid`, `title`, `year`, `citation_count`, `embedding`
-- Citations: `src_vid`, `dst_vid`
+**Solution:** A record has no such field, or it is not a non-negative integer. Every line
+of the papers file needs `vid`, `title`, `year` and `citation_count`, and may have
+`embedding`. Every line of the citations file needs `src_vid` and `dst_vid`, which are
+`vid`s of papers.
 
-#### Invalid VID References
+#### Embeddings of Another Length
 
-**Symptom:**
-```
-Error: Missing src_vid or dst_vid
-```
-
-**Solution:** Ensure citations reference existing paper VIDs.
-
-#### Embedding Dimension Mismatch
-
-**Symptom:**
-```
-Error: Vector dimension mismatch: expected 768, got 384
-```
-
-**Solution:**
-```bash
-# Check schema
-uni query "CALL uni.schema.labelInfo('Paper')" --path ./storage
-```
-If you need a different dimension, create a new label/property and re-import.
+The importer declares `embedding` as `VECTOR(768)` and stops at an embedding of another
+length. For other data declare your own schema and load it with the
+[bulk writer](../guides/data-ingestion.md).
 
 ---
 
@@ -468,6 +507,7 @@ If you need a different dimension, create a new label/property and re-import.
 ```bash
 uni query "PROFILE MATCH (p:Paper)-[:CITES]->(c) RETURN COUNT(c)" --path ./storage
 ```
+[Query Profiling](#query-profiling) shows how to get the time of each operator.
 
 **Solutions:**
 
@@ -512,7 +552,7 @@ uni query "PROFILE MATCH (p:Paper)-[:CITES]->(c) RETURN COUNT(c)" --path ./stora
 #### A Path Query Times Out or Exhausts Memory
 
 **Symptom:** `MATCH p = (a)-[:R*]->(b) RETURN p` (or `count(p)`) fails with a
-timeout or a `ResourcesExhausted` error, while the same pattern returning
+`Timeout` or a `MemoryLimitExceeded` error, while the same pattern returning
 endpoints succeeds.
 
 **Cause:** This is path *expansion*, not the graph search. Over a cyclic graph
@@ -540,7 +580,8 @@ target.
 
 **Symptom:** Process using more memory than expected.
 
-**Diagnosis:** Use OS-level tools (`top`, `htop`) and `PROFILE` output.
+**Diagnosis:** Use OS-level tools (`top`, `htop`) and the peak memory of a
+[profile](#query-profiling).
 
 **Solutions:**
 
@@ -583,23 +624,49 @@ target.
 | `StoreLocked` | Another handle holds the store open for writing (an OS lock locally, a lease on an object store); the error names the holder | Close it, open this handle `read_only()`, or wait for its lease to lapse (`ttl` plus `clock_skew` after its last renewal: 35 s by default) |
 | `WriterFenced` | This handle lost the store: its lease was taken over or could not be renewed, it was closed, it is read-only, or it met a table version another writer committed | Reopen; the WAL keeps this handle's unflushed commits |
 | `StaleWal` | A hybrid store's local WAL belongs to an earlier writer (another host, or a copy of this directory, has opened the store since) | Open with `set_aside_stale_wal()` to move it to `wal_set_aside/`, or open on the host that wrote last |
-| `ReadOnly` | Write attempted on a read-only database | Open in write mode or avoid writes |
-| `Storage` | Underlying storage failure | Check storage config/permissions |
+| The first open after an upgrade to 7.1.0 takes longer | The open mends what earlier releases may have left wrong: rows of nodes under labels they no longer have, inverted and sparse indexes of a database that had forks, bulk-loaded nodes that promoting from a fork did not find | Nothing. It is done once, and logged. It is done again if an older release writes to the database in between |
+| `label tables hold live rows that the table of all vertices does not explain` | That open found rows it could not judge and left them | Compare `MATCH (n:Label) RETURN count(n)` with `MATCH (n) WHERE 'Label' IN labels(n) RETURN count(n)`. If they differ, report it |
+| `Internal`: `corrupt WAL segment '...' with N later segment(s) present` | A segment before the end of the log is damaged. (A damaged last segment is a write cut off by a crash; the open moves it to `wal_set_aside/` by itself) | Move the named file out of the log and keep it, then open. Commits are lost only if that segment held any that were acknowledged |
+| `Internal`: `the store's file '...' is empty` or `is damaged` | A small file of the store was cut or emptied, by a power loss or a copy that broke off | Restore the named file from a backup. `_system/declared_plugins.json` can be removed instead if the database has no declared functions or triggers |
+| `ReadOnly` | Write attempted on a read-only handle, or a writing statement in `query` | Open for writing; run writes in a transaction |
+| `Storage` | A stored file is damaged or cannot be written | Read the message: it names the file |
 | `Io` | OS I/O error (e.g., disk full) | Fix disk/permissions |
-| `NotFound` | Database path does not exist | Create the DB or fix the path |
+| `NotFound` | `open_existing` found no database | Fix the path |
+
+### Write Conflicts
+
+The first five apply nothing and are worth a retry of the whole transaction
+([Retrying](errors.md#retrying)).
+
+| Error | Cause | Solution |
+|-------|-------|----------|
+| `SerializationConflict` (Python `UniTransactionConflictError`) | Another transaction changed what this one read or wrote | Retry |
+| `ConstraintConflict` | Another transaction committed the same unique key first | Retry; it then finds the other row |
+| `LockTimeout` | A `FOR UPDATE` lock was held by another transaction for too long | Retry; keep transactions short |
+| `CommitTimeout` | The commit waited too long for its turn | Retry; fewer writers at a time |
+| `StoreRestored` | A snapshot was restored, or a property renamed or dropped, while the transaction ran | Retry |
+| `TransactionRollbackOnly` | An earlier statement of the transaction failed | Roll back and start again |
+
+### Fork Errors
+
+| Error | Cause | Solution |
+|-------|-------|----------|
+| `ForkDamaged` | Files the fork reads are not there | [Moving a Store](#moving-a-store) if the state is `moved`; otherwise restore the files |
+| `ForkTagged` | A tagged fork cannot be dropped | `untag_fork`, then drop |
+| `ForkInUse`, `ForkInflightTx` | A session or transaction uses the fork | End it, then drop |
+| `ForkHasChildren` | Forks were made from this one | Drop them first, or `drop_fork_cascade` |
 
 ### Query / Schema Errors
 
 | Error | Cause | Solution |
 |-------|-------|----------|
-| `Parse` | Invalid Cypher syntax | Fix query syntax |
+| `Parse` | Invalid Cypher | Fix the statement at the place the message shows |
+| `ParameterMissing` | The statement uses a parameter without a value | Pass it |
 | `Schema` | Invalid schema definition | Fix schema input |
-| `LabelNotFound` | Label not in schema | Check schema or create label |
-| `EdgeTypeNotFound` | Edge type not in schema | Check schema or create edge type |
-| `PropertyNotFound` | Property not in schema | Check schema or fix query |
-| `Type` | Incompatible types (e.g., vector dims mismatch) | Fix query or data types |
-| `InvalidArgument` | Invalid procedure argument | Fix argument values |
-| `IndexNotFound` | Index does not exist | Create index first |
+| `LabelNotFound` | Label not in schema | Check the spelling or create the label |
+| `EdgeTypeNotFound` | Edge type not in schema | Check the spelling or create the edge type |
+| `Type` | Incompatible types (e.g., a vector of another length) | Fix query or data types |
+| `InvalidArgument` | Unknown or invalid argument or option | Fix the one the message names |
 | `Constraint` | Constraint violation | Fix data or drop constraint |
 | `Timeout` | Query exceeded time limit | Optimize query or increase timeout |
 | `MemoryLimitExceeded` | Memory limit exceeded | Reduce result size or increase limit |
@@ -625,16 +692,36 @@ RUST_LOG=uni_db=debug,uni_store=debug,uni_query=debug,lance=info uni query "..."
 
 ### Query Profiling
 
-```bash
-# Get execution profile
-uni query "PROFILE MATCH (p:Paper) WHERE p.year > 2020 RETURN COUNT(p)" --path ./storage
+On the command line, `PROFILE` before a statement prints its rows, the plan, the total time
+and the peak memory:
 
-# Output shows:
-# - Time per operator
-# - Rows processed
-# - Index usage
-# - Memory usage
+```bash
+uni query "PROFILE MATCH (p:Paper) WHERE p.year > 2020 RETURN COUNT(p)" --path ./storage
 ```
+
+`PROFILE` is a word of the command line, not of the language. For the time and rows of
+each operator use the API:
+
+=== "Rust"
+    ```rust
+    let (rows, profile) = session
+        .query_with("MATCH (p:Paper) WHERE p.year > 2020 RETURN count(p)")
+        .profile()
+        .await?;
+    for operator in &profile.runtime_stats {
+        println!("{} {:?} {:?}", operator.operator, operator.actual_rows, operator.time_ms);
+    }
+    ```
+
+=== "Python"
+    ```python
+    session = db.session()
+    rows, profile = session.query_with(
+        "MATCH (p:Paper) WHERE p.year > 2020 RETURN count(p)"
+    ).profile()
+    for operator in profile.operators:
+        print(operator)
+    ```
 
 ### Storage Inspection
 

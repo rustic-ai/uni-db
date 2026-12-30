@@ -2,7 +2,7 @@
 
 Uni provides native vector search over embedding properties with 8 single-vector ANN index algorithms (Flat, IVF-Flat/SQ/PQ/RQ, HNSW-Flat/SQ/PQ) featuring scalar, product, and RaBitQ quantization — plus MUVERA for multi-vector (ColBERT / late-interaction) columns. The default algorithm is IVF-PQ with cosine distance. Use it for semantic search, RAG, and similarity-based retrieval.
 
-!!! tip "IVF-PQ refines by default (since 3.5); override or opt out explicitly"
+!!! tip "IVF-PQ refines by default (since 4.0); override or opt out explicitly"
 
     The default algorithm is IVF-PQ, which stores lossy compressed codes.
     Ranking on those approximate distances alone caps recall at roughly **0.56**

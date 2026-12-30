@@ -623,6 +623,29 @@ def test_abduce_names_the_required_properties_of_an_added_edge():
     assert found["modification"]["properties"] == {"c": None}
 
 
+def test_abduce_names_the_bound_that_cut_it():
+    """Of 6 x 6 possible edges the default bounds let 10 through."""
+    db = uni_db.Uni.in_memory()
+    db.schema().label("A").done().label("B").done().edge_type(
+        "E", ["A"], ["B"]
+    ).done().apply()
+    session = db.session()
+    with session.tx() as tx:
+        tx.execute("UNWIND range(1, 6) AS i CREATE (:A), (:B)")
+        tx.commit()
+    program = "CREATE RULE linked AS MATCH (a:A)-[:E]->(b:B) YIELD KEY a, KEY b\nABDUCE linked"
+
+    cut = session.locy(program)
+    assert len(cut.command_results[0].modifications) == 10
+    for option in ("max_abduce_candidates", "max_abduce_results"):
+        assert any(option in text for text in cut.notices), cut.notices
+
+    bounds = {"max_abduce_candidates": 36, "max_abduce_results": 36}
+    whole = session.locy_with(program).with_config(bounds).run()
+    assert len(whole.command_results[0].modifications) == 36
+    assert whole.notices == []
+
+
 def test_abduce_return_raises_parse_error(social_db_populated):
     """ABDUCE returns candidate modifications, not rows: a RETURN clause is
     refused at parse time with a message that says what to use instead."""

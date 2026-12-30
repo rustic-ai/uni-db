@@ -113,9 +113,6 @@ impl StorageBackend for NonStagingBackend {
             .optimize_table(table_name, version_retention)
             .await
     }
-    async fn recover_staging(&self, table_name: &str) -> Result<()> {
-        self.inner.recover_staging(table_name).await
-    }
     fn base_uri(&self) -> &str {
         self.inner.base_uri()
     }

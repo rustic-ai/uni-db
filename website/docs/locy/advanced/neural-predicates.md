@@ -54,7 +54,7 @@ At invocation time the runtime:
 1. Builds one `ClassifyInput` per matching row, where the input dict is keyed by the model's `INPUT` binding name and the value is the evaluated argument expression at the call site (so `failure_likelihood(a.score)` produces `{"a": <a.score value>}`).
 2. Batches all input rows and calls `classifier.classify(&batch).await` once.
 3. Wires the returned probability into the rule's `YIELD` (or `ALONG`, or `FOLD`).
-4. When `LocyConfig.classifier_provenance_store` is set (a Python dict passed to `with_config` sets one), records the raw probability, calibrated probability and confidence band per `(model_name, input_hash)`, for `EXPLAIN` to look up later. An output served from the memoization cache still reports the classifier's raw probability: the cache keeps it beside the final value.
+4. Records the raw probability, calibrated probability and confidence band per `(model_name, input_hash)`, for `EXPLAIN` to look up later: in `LocyConfig.classifier_provenance_store` when it is set, else in a store of the run. An output served from the memoization cache still reports the classifier's raw probability: the cache keeps it beside the final value.
 
 ## Feature Sources
 
@@ -156,8 +156,31 @@ A `CREATE MODEL` declaration registers the **name** with the compiler, but the r
 
     import uni_db
 
+    db = uni_db.Uni.temporary()
+    session = db.session()
+    with session.tx() as tx:
+        tx.execute("""
+        UNWIND range(1, 40) AS i
+        CREATE (:Asset {name: 'asset-' + i, score: i / 40.0, actually_failed: i % 4 = 0 OR i > 25})
+        """)
+        tx.commit()
+
+    program = """
+    CREATE MODEL failure_likelihood AS
+      INPUT (score)
+      FEATURES a.score
+      OUTPUT PROB risk
+      USING xervo('classify/failure-likelihood')
+
+    CREATE RULE at_risk AS
+      MATCH (a:Asset)
+      YIELD KEY a, failure_likelihood(a.score) AS risk
+
+    QUERY at_risk RETURN a.name AS name, risk ORDER BY risk DESC LIMIT 3
+    """
+
     def my_scorer(inputs: list[dict[str, Any]]) -> list[float]:
-        return [0.7 for _ in inputs]
+        return [row["score"] ** 2 for row in inputs]
 
     config = uni_db.LocyConfig()
     config.register_classifier("failure_likelihood", my_scorer)
@@ -165,6 +188,7 @@ A `CREATE MODEL` declaration registers the **name** with the compiler, but the r
     # session.locy_with(...).with_config({"classifier_registry": {"failure_likelihood": my_scorer}}).run()
 
     result = session.locy_with(program).with_config(config).run()
+    print(result.rows())
     ```
 
 === "Rust"
@@ -244,21 +268,47 @@ The classifier is called with one dict per row, keyed by the model's `INPUT` bin
 
 === "Python"
 
+    <!-- doc-check: skip reason="the programs are joined from two pieces" -->
     ```python
+    model = """
+    CREATE MODEL failure_likelihood AS
+      INPUT (score)
+      FEATURES a.score
+      OUTPUT PROB risk
+      USING xervo('classify/failure-likelihood')
+    """
+
     # 1. Fit: run CALIBRATE with the bare classifier (declare no CALIBRATION,
     #    or CALIBRATION none, in this program).
+    calibrate_program = model + """
+    CALIBRATE failure_likelihood
+      ON MATCH (a:Asset)
+      TARGET a.actually_failed
+      METHOD platt_scaling
+    """
     config = uni_db.LocyConfig()
-    config.register_classifier("failure_likelihood", predict)
+    config.register_classifier("failure_likelihood", my_scorer)
     result = session.locy_with(calibrate_program).with_config(config).run()
     fit = next(c for c in result.command_results
                if isinstance(c, dict) and c.get("type") == "calibrate")
 
-    # 2. Serve: register the classifier wrapped with the fitted calibrator.
+    # 2. Serve: register the classifier wrapped with the fitted calibrator,
+    #    and declare its method so that a run without it fails.
+    calibrated_program = model + """
+      CALIBRATION platt_scaling
+
+    CREATE RULE at_risk AS
+      MATCH (a:Asset)
+      YIELD KEY a, failure_likelihood(a.score) AS risk
+
+    QUERY at_risk RETURN a.name AS name, risk ORDER BY risk DESC LIMIT 3
+    """
     config = uni_db.LocyConfig()
-    config.register_classifier("failure_likelihood", predict, calibrator=fit["calibrator"])
+    config.register_classifier("failure_likelihood", my_scorer, calibrator=fit["calibrator"])
     # The dict form takes the same pair:
-    #   with_config({"classifier_registry": {"failure_likelihood": (predict, fit["calibrator"])}})
-    result = session.locy_with(rules_declaring_calibration_platt).with_config(config).run()
+    #   with_config({"classifier_registry": {"failure_likelihood": (my_scorer, fit["calibrator"])}})
+    result = session.locy_with(calibrated_program).with_config(config).run()
+    print(result.rows())
     ```
 
 === "Rust"
@@ -322,7 +372,7 @@ A `ConfidenceBand` has three fields:
 
 In Python each record is a dict with the same five keys; `confidence_band` is `None` or a dict with `lower`, `upper`, `source` (`'conformal'`, `'ensemble_variance'` or `'credal'`) and `source_params` (for example `{'alpha': 0.1}`).
 
-The record does not carry the feature values, the model's `VERSION` or its xervo alias. EXPLAIN reads each record from the provenance store that the evaluation filled; every run has one (the caller's `classifier_provenance_store`, or one the run creates), and every row the evaluation scored is recorded in it. EXPLAIN never calls the classifier again: a missing record is an internal error, not a silently incomplete explanation.
+The record does not carry the feature values or the xervo alias. EXPLAIN reads each record from the provenance store that the evaluation filled; every run has one (the caller's `classifier_provenance_store`, or one the run creates), and every row the evaluation scored is recorded in it. EXPLAIN never calls the classifier again: a missing record is an internal error, not a silently incomplete explanation.
 
 ## Semiring Choice
 
@@ -330,7 +380,7 @@ The semiring controls how probabilities compose through `MNOR`, `MPROD`, and sha
 
 - **`AddMultProb` (default)** — independence-mode noisy-OR for `MNOR` and product for `MPROD`. Byte-identical to the pre-neural Locy. Use unless you have a reason to opt out.
 - **`MaxMinProb` (Viterbi / fuzzy-truth)** — `MNOR` becomes max, `MPROD` becomes min. Useful when probabilities aren't actually probabilities (e.g. fuzzy-set memberships) and you want monotone composition without the independence assumption. Emits a `FuzzyNotProbabilistic` warning on any rule that also declares `PROB`, since you opted out of probability semantics.
-- **`BddExact`** — computes each `MNOR`/`MPROD` group exactly, by weighted model counting over the whole group, instead of under the independence assumption.
+- **`BddExact`** — computes each `MNOR`/`MPROD` group exactly, by weighted model counting over the whole group, instead of under the independence assumption. It is the same as `exact_probability = true`, and a group with more than `max_bdd_variables` variables falls back to the independence value with a `BddLimitExceeded` warning. See [Shared-Proof Detection and Exact Mode](probabilistic-logic.md#shared-proof-detection-and-exact-mode).
 - **`TopKProofs { k }`** — evaluates each `MNOR` fact over its `k` most probable rows (proofs), exactly: each proof is its own event AND the facts it references, so proofs sharing an edge count it once. With `k` at least a fact's number of rows the value is the possible-worlds probability. Pick this when shared proofs are a real concern and you want to bound the work per fact.
 
 Set via `LocyConfig.semiring` (Rust: `SemiringKind::AddMultProb`, `SemiringKind::MaxMinProb`, `SemiringKind::BddExact`, `SemiringKind::TopKProofs { k: 8 }`). From Python pass `"add_mult_prob"`, `"max_min_prob"` or `"bdd_exact"` as a string, or the dict `{"top_k_proofs": 8}`: `with_config({"semiring": {"top_k_proofs": 8}})`.
@@ -387,7 +437,7 @@ Fields on `LocyConfig` that govern neural predicates:
 | `classifier_registry` | `{}` | Map from `CREATE MODEL` name to `Arc<dyn NeuralClassifier>`. Populate before running. |
 | `classifier_cache` | `None` | Shared memoization cache across queries. `None` builds a fresh cache per query. Entries are keyed by model, calibrator fingerprint and input, so re-registering a model with another calibrator never serves a stale value. |
 | `classifier_cache_max` | `100_000` | Max entries in the per-query cache before eviction. |
-| `classifier_provenance_store` | `None` (a Python dict config sets one) | Where per-invocation provenance lands for EXPLAIN. With `None`, EXPLAIN calls the classifier again to rebuild each record. |
+| `classifier_provenance_store` | `None` | Where the record of each invocation is kept for EXPLAIN. With `None`, the run keeps them in a store of its own; pass one to read the records after the run. EXPLAIN never calls the classifier again. |
 | `semiring` | `AddMultProb` | Active semiring; see "Semiring Choice" above. |
 | `top_k_proofs` | `0` | Keep at most this many recorded derivations per fact for `EXPLAIN RULE` provenance, the most probable first (`0` keeps all). Independent of the `TopKProofs { k }` semiring, which carries its own `k`. |
 | `neural_predicates_preview` | `true` | Compile-time toggle for `CREATE MODEL` acceptance. |

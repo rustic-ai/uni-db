@@ -96,12 +96,10 @@ fn classify_phase(
     expected_phase: ErrorPhase,
     detail_code: Option<&str>,
 ) -> ErrorPhase {
-    // `_cypher_in` argument checks are compile-time validations in schema mode.
+    // The checks of what is right of `IN` are compile-time validations in schema mode.
     if expected_phase == ErrorPhase::CompileTime
         && detail_code == Some("InvalidArgumentType")
-        && error
-            .to_string()
-            .contains("_cypher_in(): second argument must be a list")
+        && error.to_string().contains("IN takes a list")
     {
         return ErrorPhase::CompileTime;
     }
@@ -487,8 +485,8 @@ mod tests {
     #[test]
     fn test_compile_phase_override_for_cypher_in_invalid_argument_type() {
         let err = UniError::Type {
-            expected: "_cypher_in(): second argument must be a list".to_string(),
-            actual: "String".to_string(),
+            expected: "TypeError: InvalidArgumentType - IN takes a list, got string".to_string(),
+            actual: String::new(),
         };
         assert_eq!(
             classify_phase(&err, ErrorPhase::CompileTime, Some("InvalidArgumentType")),

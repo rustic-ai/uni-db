@@ -230,7 +230,7 @@ impl BulkVisibilityGate {
     /// epoch means no publish began in between, since every publish hides its
     /// version before its first table and shows it after its last.
     pub async fn wait_open(&self, timeout: Duration) -> Option<u64> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = tokio::time::Instant::now() + uni_common::deadline::bounded_wait(timeout);
         loop {
             let notified = self.opened.notified();
             tokio::pin!(notified);

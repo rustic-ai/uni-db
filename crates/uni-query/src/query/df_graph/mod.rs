@@ -147,7 +147,7 @@ pub use procedure_call::GraphProcedureCallExec;
 pub use read_set_exec::ReadSetRecordingExec;
 pub use scan::GraphScanExec;
 pub use shortest_path::GraphShortestPathExec;
-pub use traverse::{GraphTraverseExec, GraphTraverseMainExec};
+pub use traverse::{GraphTraverseExec, GraphTraverseMainExec, VirtualEdges};
 pub use unwind::GraphUnwindExec;
 pub use vector_knn::GraphVectorKnnExec;
 
@@ -228,6 +228,18 @@ fn effective_deadline(deadline: Option<Instant>, credit: &AtomicU64) -> Option<I
     }
 }
 
+/// The warnings of one statement, as everything that runs in it collects them.
+pub(crate) type SharedWarnings = Arc<Mutex<Vec<QueryWarning>>>;
+
+/// Adds `warning` to `warnings`, unless it is there already.
+pub(crate) fn push_warning(warnings: &SharedWarnings, warning: QueryWarning) {
+    if let Ok(mut warnings) = warnings.lock()
+        && !warnings.contains(&warning)
+    {
+        warnings.push(warning);
+    }
+}
+
 /// Shared context for graph operators.
 ///
 /// Provides access to graph-specific resources needed during query execution:
@@ -305,7 +317,7 @@ pub struct GraphExecutionContext {
     xervo_runtime: Option<Arc<ModelRuntime>>,
 
     /// Runtime warnings collected during query execution.
-    warnings: Arc<Mutex<Vec<QueryWarning>>>,
+    warnings: SharedWarnings,
 
     /// Leases on the adjacency CSRs this query warmed, one per
     /// `(edge_type, direction)`.
@@ -837,11 +849,13 @@ impl GraphExecutionContext {
     /// once per outer row and shares this collector, and the same truncation
     /// reported a thousand times says nothing the first report did not.
     pub fn push_warning(&self, warning: QueryWarning) {
-        if let Ok(mut w) = self.warnings.lock()
-            && !w.contains(&warning)
-        {
-            w.push(warning);
-        }
+        push_warning(&self.warnings, warning);
+    }
+
+    /// The collector behind [`Self::push_warning`], for what outlives this
+    /// context.
+    pub(crate) fn warnings(&self) -> &SharedWarnings {
+        &self.warnings
     }
 
     /// Warns when `schema` has the label `name` only in another case.

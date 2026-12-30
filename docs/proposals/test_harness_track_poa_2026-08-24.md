@@ -1,7 +1,8 @@
 # Test Harness Track — Plan of Action
 
+> **State on 2026-12-29:** Carried out in 4.0.0; what is left is in `test_harness_track_e_poa_2026-08-25.md`.
+
 **Date:** 2026-08-24
-**Status:** Plan of action
 **Supersedes the status blocks in:**
 `docs/proposals/test_harness_and_benchmarks_2026-08-11.md` (rev 3) and
 `docs/proposals/test_harness_implementation_plan_2026-08-12.md`

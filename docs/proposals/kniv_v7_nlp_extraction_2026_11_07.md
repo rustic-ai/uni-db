@@ -1,5 +1,7 @@
 # Proposal: text-to-graph extraction with kniv v7 (`uni.nlp.*`)
 
+> **State on 2026-12-29:** Phases 1 to 3 and 2b shipped in 5.1.0. Phases 4 (a Locy operator) and 5 (extraction on write) are open.
+
 Status: **Phases 1–3 and 2b implemented** (rev. 7); phases 4–5 proposed.
 Date: 2026-11-07 (rev. 2, 3 and 4: 2026-11-08; rev. 5: 2026-11-08; rev. 6, 7 and 8: 2026-11-09)
 

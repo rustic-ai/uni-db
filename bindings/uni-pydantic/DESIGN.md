@@ -36,6 +36,12 @@ uni_db bindings) and focuses on additive schema sync.
   - `register`, `sync_schema`, `add`, `add_all`, `commit`, `delete`, `refresh`.
   - `begin()` and context-managed `transaction()` using `uni_db.Transaction`.
 - `commit()` writes pending inserts/updates/deletes and calls `db.flush()`.
+- `_core.py` alone owns what a session knows of an entity (unsaved, pending,
+  clean, changed, to be deleted). `UniSession` and `AsyncUniSession` share it and
+  add only the database calls. A commit takes the pending work out, writes it, and
+  then settles it or puts it back; no user code runs in between, and all `after_*`
+  hooks run after it is settled. `check_source_patterns.py` (rule `ogm-state`)
+  keeps other files from changing that state.
 
 ### Query DSL
 
@@ -97,6 +103,7 @@ uni-pydantic/
 ├── pyproject.toml
 ├── src/uni_pydantic/
 │   ├── __init__.py
+│   ├── _core.py
 │   ├── base.py
 │   ├── exceptions.py
 │   ├── fields.py

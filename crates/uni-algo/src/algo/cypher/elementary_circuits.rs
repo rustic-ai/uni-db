@@ -4,10 +4,11 @@
 //! uni.algo.elementaryCircuits procedure implementation.
 
 use crate::algo::algorithms::{Algorithm, ElementaryCircuits, ElementaryCircuitsConfig};
-use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter, opt_u64};
+use crate::algo::procedure_template::{GenericAlgoProcedure, GraphAlgoAdapter, req_u64};
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::Result;
 use serde_json::{Value, json};
+use uni_common::options::{OptionError, OptionErrorKind};
 
 pub struct ElementaryCircuitsAdapter;
 
@@ -16,7 +17,11 @@ impl GraphAlgoAdapter for ElementaryCircuitsAdapter {
     type Algo = ElementaryCircuits;
 
     fn specific_args() -> Vec<(&'static str, ValueType, Option<Value>)> {
-        vec![("limit", ValueType::Int, Some(json!(1000)))]
+        vec![
+            ("limit", ValueType::Int, Some(json!(1000))),
+            ("minLength", ValueType::Int, Some(json!(1))),
+            ("maxLength", ValueType::Int, Some(json!(10))),
+        ]
     }
 
     fn yields() -> Vec<(&'static str, ValueType)> {
@@ -24,10 +29,29 @@ impl GraphAlgoAdapter for ElementaryCircuitsAdapter {
     }
 
     fn to_config(args: Vec<Value>) -> Result<ElementaryCircuitsConfig> {
-        Ok(ElementaryCircuitsConfig {
-            limit: opt_u64(&args, 0, Self::NAME, "limit")?.unwrap_or(1000) as usize,
-            ..Default::default()
-        })
+        let count = |i: usize, name: &str| -> Result<usize> {
+            let value = req_u64(&args, i, Self::NAME, name)?;
+            // More than the platform can count bounds nothing.
+            Ok(usize::try_from(value).unwrap_or(usize::MAX))
+        };
+        let config = ElementaryCircuitsConfig {
+            limit: count(0, "limit")?,
+            min_length: count(1, "minLength")?,
+            max_length: count(2, "maxLength")?,
+        };
+        if config.min_length > config.max_length {
+            return Err(OptionError::new(
+                Self::NAME,
+                Some("minLength"),
+                OptionErrorKind::OutOfRange,
+                format!(
+                    "option 'minLength' must be at most 'maxLength' ({}), got {}",
+                    config.max_length, config.min_length
+                ),
+            )
+            .into());
+        }
+        Ok(config)
     }
 
     fn map_result(result: <Self::Algo as Algorithm>::Result) -> Result<Vec<AlgoResultRow>> {

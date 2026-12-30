@@ -10,6 +10,7 @@ use crate::algo::procedure_template::{
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::Result;
 use serde_json::{Value, json};
+use uni_common::options::{OptionError, OptionErrorKind};
 
 pub struct BetweennessAdapter;
 
@@ -29,9 +30,20 @@ impl GraphAlgoAdapter for BetweennessAdapter {
     }
 
     fn to_config(args: Vec<Value>) -> Result<BetweennessConfig> {
+        let sampling_size = opt_u64(&args, 1, Self::NAME, "samplingSize")?;
+        if sampling_size == Some(0) {
+            // No source node: every score was 0.
+            return Err(OptionError::new(
+                Self::NAME,
+                Some("samplingSize"),
+                OptionErrorKind::OutOfRange,
+                "option 'samplingSize' must be at least 1, or null for every node; got 0",
+            )
+            .into());
+        }
         Ok(BetweennessConfig {
             normalize: args[0].as_bool().unwrap_or(true),
-            sampling_size: opt_u64(&args, 1, Self::NAME, "samplingSize")?.map(|v| v as usize),
+            sampling_size: sampling_size.map(|v| v as usize),
         })
     }
 

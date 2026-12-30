@@ -283,7 +283,8 @@ async fn run_with_stream_timeout<F: std::future::Future>(
             .map_err(|_| StreamExpired::Idle);
     };
     let start = tokio::time::Instant::now();
-    let cap = start + timeout.saturating_mul(STREAM_TIMEOUT_CAP_FACTOR);
+    let cap = start
+        + uni_common::deadline::bounded_wait(timeout.saturating_mul(STREAM_TIMEOUT_CAP_FACTOR));
     let tick = (timeout / 4).max(std::time::Duration::from_millis(10));
     let mut seen = progress.commit_count();
     let mut idle_since = start;
@@ -711,7 +712,8 @@ impl FlushCoordinator {
             if now < last {
                 // Progress (or the first count): the wait starts over.
                 last = now;
-                deadline = tokio::time::Instant::now() + stall_timeout;
+                deadline =
+                    tokio::time::Instant::now() + uni_common::deadline::bounded_wait(stall_timeout);
             } else if tokio::time::Instant::now() >= deadline {
                 return Err("pending flushes made no progress before deadline");
             }

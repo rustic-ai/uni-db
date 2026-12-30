@@ -635,6 +635,10 @@ class UniNode(BaseModel, metaclass=UniModelMeta):
     _uid: str | None = PrivateAttr(default=None)
     _session: UniSession | AsyncUniSession | None = PrivateAttr(default=None)
     _dirty: set[str] = PrivateAttr(default_factory=set)
+    # Changes a running commit writes; `None` while none does.
+    _writing: set[str] | None = PrivateAttr(default=None)
+    # The session or transaction whose commit is to insert this node.
+    _waits_in: Any = PrivateAttr(default=None)
     _is_new: bool = PrivateAttr(default=True)
     _scores: SearchScores | None = PrivateAttr(default=None)
 
@@ -668,7 +672,7 @@ class UniNode(BaseModel, metaclass=UniModelMeta):
     @property
     def is_dirty(self) -> bool:
         """Whether this node has unsaved changes."""
-        return bool(self._dirty)
+        return bool(self._dirty or self._writing)
 
     @property
     def search_scores(self) -> SearchScores | None:
@@ -684,6 +688,38 @@ class UniNode(BaseModel, metaclass=UniModelMeta):
         super().__setattr__(name, value)
         if name in type(self).model_fields and hasattr(self, "_dirty"):
             self._dirty.add(name)
+            if self._session is not None and self._vid is not None:
+                self._session._note_change(self)
+
+    # Pydantic copies the private attributes by reference, or all of them
+    # deeply. A copy needs changes of its own, waits for no commit, and shares
+    # the session, which cannot be copied.
+
+    def __copy__(self) -> Self:
+        copied = super().__copy__()
+        copied._dirty = set(self._dirty)
+        copied._end_write(stored=False)
+        copied._waits_in = None
+        return copied
+
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+        memo = {} if memo is None else memo
+        for shared in (self._session, self._waits_in):
+            memo[id(shared)] = shared
+        copied = super().__deepcopy__(memo)
+        copied._end_write(stored=False)
+        copied._waits_in = None
+        return copied
+
+    def _begin_write(self) -> None:
+        """A commit takes the changes out; later ones are the next commit's."""
+        self._writing, self._dirty = self._dirty, set()
+
+    def _end_write(self, *, stored: bool) -> None:
+        """The commit has ended; what it did not store is unsaved again."""
+        if not stored and self._writing:
+            self._dirty |= self._writing
+        self._writing = None
 
     def _mark_clean(self) -> None:
         """Mark all fields as clean (called after commit)."""
@@ -702,6 +738,7 @@ class UniNode(BaseModel, metaclass=UniModelMeta):
     def _detach_session(self) -> None:
         """Undo ``_attach_session`` (the create it recorded was rolled back)."""
         self._session = None
+        self._waits_in = None
         self._vid = None
         self._uid = None
         self._is_new = True

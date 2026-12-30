@@ -59,15 +59,13 @@ returned to the caller; `elementId(entity)` is its string representation.
 - **MERGE inside FOREACH merges.** `FOREACH (x IN [1, 1] | MERGE (:N {k: x}))`
   creates one node: each iteration's `MERGE` sees the nodes the earlier
   iterations created, and `ON MATCH SET` / `ON CREATE SET` apply as they do
-  outside `FOREACH`. Earlier releases ran a `FOREACH`-body `MERGE` as `CREATE`
-  (two nodes here) and ignored `ON MATCH SET`.
+  outside `FOREACH`.
 - **A write anywhere is a write.** `Session::query` (and `session.query` in
   Python) refuses a statement that writes in any position, not only at top
   level: `MATCH (n) FOREACH (x IN [1] | SET n.p = x)` is refused like
   `MATCH (n) SET n.p = 1`, and so is a write inside a `CALL { }` body or a
   `UNION` arm. Authorization classifies such a statement as a write too, and
-  lists the labels a `CALL { }` or `EXISTS { }` body names. Earlier releases
-  let a `FOREACH` write through `Session::query` and authorized it as `read`.
+  lists the labels a `CALL { }` or `EXISTS { }` body names.
 - **`CALL { }` bodies.** A body may combine statements with `UNION` /
   `UNION ALL` (`CALL { … RETURN 1 AS v UNION ALL … RETURN 2 AS v }`). A body
   that writes runs once per input row, even when rows repeat. A statement may
@@ -86,9 +84,7 @@ returned to the caller; `elementId(entity)` is its string representation.
   behaviour, and so does
   `RETURN n.p` after a plain `SET`, a `FOREACH`, or a `CALL` that returns
   something else. A `CALL` body's own `RETURN` is evaluated in its run (1, then
-  3 above). Earlier releases read each row's copy of `n` as of the `MATCH`:
-  the `CALL` above left `p = 2` and returned 1 and 2, and a `RETURN` after
-  `FOREACH` read the pre-`FOREACH` value.
+  3 above).
 - **Which writes a `SET` item sees.** The plain items of one `SET` clause
   (`n.p = expr`) all read the entity as it was before them:
   `SET n.x = 100, n.y = n.x + 1` on `{x: 10}` gives `y = 11`, and
@@ -97,14 +93,13 @@ returned to the caller; `elementId(entity)` is its string representation.
   before it: `SET n += {x: 100}, n.y = n.x + 1` gives `y = 101`. A later
   `SET` clause sees all of an earlier one's writes
   (`SET n.x = 100 SET n.y = n.x + 1` gives 101). Relationships follow the
-  same rule. Earlier releases did not let a later item see a `+=` item
-  (`y = 11`).
+  same rule.
 - **`WITH DISTINCT … ORDER BY` sorts the projected columns only.** As with
   `RETURN DISTINCT`, an `ORDER BY` after `WITH DISTINCT` may name only what
   the `WITH` projects (or an expression over it):
   `MATCH (n) WITH DISTINCT n.name AS name ORDER BY n.age RETURN name` fails
   with `SyntaxError: UndefinedVariable`, because the
-  deduplicated rows no longer carry `n`. Earlier releases accepted it.
+  deduplicated rows no longer carry `n`.
 - **Recursive queries report budget exhaustion.** `WITH RECURSIVE` has a
   1,000-round iteration budget. If convergence has not been established within
   that budget, the query reports an iteration-limit error instead of returning
@@ -133,9 +128,10 @@ returned to the caller; `elementId(entity)` is its string representation.
   destination labels are enforced when edges are written, including by the
   bulk loader. A pattern that does not label an endpoint is narrowed to them
   only when every stored edge of the type is known to conform: types created
-  by this release are, types in a store written by an earlier one are
+  since 5.0.0 are, types in a store written by an earlier release are
   `unverified` until `CALL uni.admin.verifyEdgeEndpoints()` (or
   `uni.admin.verifyEdgeEndpoints('R')` for one type) finds none violating.
+  Call it with `session.run()`: `session.query()` is read-only and refuses it.
   Unverified, the pattern reads every vertex and matches violating edges --
   correct, but on a large graph `MATCH ()-[r:R]->()` is much slower
   (LDBC SF1 `WORK_AT`: about 6 s unverified, 0.3 s verified). The procedure yields
@@ -159,3 +155,5 @@ When you need recursive rule-based reasoning, hypothetical analysis, or abductiv
 - Start at [Locy Overview](../locy/index.md)
 - Learn syntax in [Locy Language Guide](../locy/language-guide.md)
 - See advanced workflows in [DERIVE / ASSUME / ABDUCE](../locy/advanced/derive-assume-abduce.md)
+
+The [Cypher guide](../guides/cypher-querying.md) covers the whole language, and the reference lists every [function](../reference/functions.md) and [procedure](../reference/procedures.md).

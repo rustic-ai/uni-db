@@ -10,7 +10,7 @@ For the mental model see [Concepts](concepts.md); for the capability boundary se
 
 ## What you need
 
-A guest-authored graph algorithm needs three grants and should declare two slices.
+A guest-authored graph algorithm needs three grants.
 
 | Grant | Why |
 | --- | --- |
@@ -18,14 +18,52 @@ A guest-authored graph algorithm needs three grants and should declare two slice
 | `GraphCompute` | Drive the kernels. |
 | `HostQuery` | Project a graph from the store. Without it you can compute over a graph you were *handed*, but cannot project one yourself. Its `scopes` limit which labels and edge types; under a list, name both `nodeLabels` and `edgeTypes`. |
 
-**Slices** are versioned kernel families, checked at registration. Declaring them buys a clear load-time failure (`0x86A`, naming the slice) instead of a mysterious unknown-kernel error at call time.
+The kernels come in two versioned families, `graph-compute@1` and `graph-arena@1`. Only a native Rust algorithm can [declare which it needs](authoring-rust.md#algorithm-slices); a WASM, Extism, Rhai or Python one uses them without declaring, and an unknown kernel fails when it is called.
 
-| Slice | Provides |
-| --- | --- |
-| `graph-compute@1` | Read-only kernels over a projected graph. |
-| `graph-arena@1` | Mutable structure your algorithm **grows** during the call. |
+A whole algorithm, from the script to the result. It scores every node that can be reached
+from a start node with 1, and all others with 0:
 
-See [Reference → Capability slices](reference.md#capability-slices) for the declaration syntax.
+```python
+from uni_db import Uni
+
+SCRIPT = '''
+fn uni_manifest() {
+    #{
+        id: "ai.example.graph",
+        version: "0.1.0",
+        algorithms: [
+            #{ name: "reachable", args: ["int"], yields: ["nodeId:int", "score:float"] },
+        ],
+    }
+}
+
+fn reachable(gc, start) {
+    let g = gc.graph();
+    let seen = gc.reach_fixpoint(g, [start], "out");   // a list of node ids
+    gc.emit("score", gc.set_to_map(seen, 1.0));
+}
+'''
+
+db = Uni.temporary()
+db.schema().label("Stop").property("name", "string").apply()
+db.schema().edge_type("NEXT", ["Stop"], ["Stop"]).apply()
+
+session = db.session()
+with session.tx() as tx:
+    tx.execute("CREATE (:Stop {name: 'a'})-[:NEXT]->(:Stop {name: 'b'}), (:Stop {name: 'c'})")
+    tx.commit()
+
+db.load_rhai_plugin(SCRIPT, grants=["Algorithm", "GraphCompute", "HostQuery"])
+
+rows = session.query('''
+    MATCH (s:Stop {name: 'a'})
+    CALL ai.example.graph.reachable(id(s), {nodeLabels: ['Stop'], edgeTypes: ['NEXT']})
+    YIELD nodeId, score
+    MATCH (n:Stop) WHERE id(n) = nodeId
+    RETURN n.name AS name, score ORDER BY name
+''')
+assert [(row["name"], row["score"]) for row in rows] == [("a", 1.0), ("b", 1.0), ("c", 0.0)]
+```
 
 ---
 
@@ -140,6 +178,8 @@ let g    = gc.graph();              // the primary projection
 let agg  = gc.graph_named("agg");   // a pre-declared scope
 ```
 
+<!-- doc-run: skip reason="a part of an algorithm" -->
+
 ```python
 g   = gc.graph()                    # the primary projection
 agg = gc.graph_named("agg")         # a pre-declared scope
@@ -242,7 +282,7 @@ Operands are handles (opaque integers) and small scalars. **No vertex data cross
 | `graph` | The bound graph handle (in-process loaders; sandboxed guests get it in their args). |
 | `graph_named(name)` | The handle of a pre-declared [named scope](#more-than-one-graph-named-scopes) (in-process loaders; sandboxed guests get the scope handles in their `graphs` map). |
 | `vertex_count` / `edge_count` | Scalar counts. |
-| `degrees(g, dir)` | `[V]` degree map, `"out"`, `"in"`, or `"both"` (the union of out+in edges). `"both"` requires a projection built with `includeReverse: true` — see [Direction `both`](#direction-both). |
+| `degrees(g, dir)` | `[V]` degree map, `"out"`, `"in"`, or `"both"` (the union of out+in edges). `"in"` and `"both"` require a projection built with `includeReverse: true` — see [Direction `both`](#direction-both). |
 | `vertex_ids(g)` | `[V]` map of each vertex's own slot id — the initializer for label-propagation-style algorithms. |
 | `node_property(g, name)` | `[V]` column materialized from a stored vertex property. |
 | `edge_property(g, name)` / `edge_weights(g)` | `[E]` columns in CSR out-edge order. |
@@ -270,7 +310,7 @@ Operands are handles (opaque integers) and small scalars. **No vertex data cross
 | `scatter(map, frontier, value)` | Write a scalar into the slots a vertex set selects. |
 | `rekey(value, g)` | Move a `[V]` tensor or vertex set into another projection's index space, **verified** — fails unless both projections name the same vertices slot for slot. See [named scopes](#more-than-one-graph-named-scopes). |
 | `map_apply(m, op, a, b)` | Generic map: `recip`, `scale`, `log`, `exp`, `sqrt`, `affine`, `floor`, `mod`, `normalize_l1`, `normalize_l2`. `mod` takes the divisor as the scalar `a`. |
-| `recip` / `scale` / `normalize` | Fixed-form shorthands for the above. |
+| `recip(m)` / `scale(m, a)` / `normalize(m, norm)` | Fixed-form shorthands for the above. `norm` is `"l1"` or `"l2"`. |
 | `reduce_sum` / `reduce_sum_masked` | Deterministic sums (fixed-order, so bitwise-reproducible). |
 | `arg_extreme(m, want_max)` | The extremal `(vertexId, value)`. |
 | `topk(m, k)` | The ranked top-`k` pairs. |
@@ -399,16 +439,16 @@ quietly misleading you.
 
 | Kernel | Returns |
 | --- | --- |
-| `expand(g, frontier, dir, exclude)` | Neighbor expansion, direction-optimized. `dir` is `"out"`, `"in"`, or `"both"`. `exclude` is a vertex set to skip — pass your visited mask to get a BFS step. |
+| `expand(g, frontier, dir, exclude)` | Neighbor expansion, direction-optimized. `dir` is `"out"`, `"in"`, or `"both"`. `exclude` is a vertex set to skip — pass your visited mask to get a BFS step. To skip nothing in Rhai, pass an empty set, `gc.frontier(g, [])`; `0` is refused. |
 | `spmv(g, m, semiring, dir)` | Sparse matrix-vector product over a named semiring: `reachability`, `shortest_path`, `propagate`, `linear_algebra`, `min_max`. `dir` accepts `"both"`; with `"both"` the product is **unweighted** (the reverse CSR carries no weights). |
-| `reach_fixpoint(g, seeds, dir)` | The full reachable set from `seeds` — BFS run to fixpoint in one native `O(V+E)` call, so a guest never hand-writes the frontier loop (and can't accidentally write the `O(V·E)` version). |
+| `reach_fixpoint(g, seeds, dir)` | The full reachable set from `seeds`, a **list of node ids** and not a vertex set — BFS run to fixpoint in one native `O(V+E)` call, so a guest never hand-writes the frontier loop (and can't accidentally write the `O(V·E)` version). |
 | `expand_masked(g, frontier, dir, exclude, edge_mask)` / `spmv_masked(g, vec, semiring, edge_mask)` | The same, restricted to an edge mask — the result equals the kernel run on the subgraph of exactly the masked edges. **Python takes a different order:** `gc.expand_masked(g, frontier, dir, edge_mask, exclude=0)`, with the mask before the optional visited set. Rhai, WASM and Extism use the order shown. |
 | `expand_sampled(g, frontier, dir, exclude, prob, seed, iter)` | Frontier-scoped lazy sampled expansion: draws a Bernoulli only for the **current** frontier's out-edges (vs `sample_edges`, which eagerly draws all `E`). Out-direction only. The efficient percolation / influence-cascade primitive. |
 | `next_bucket(dist, delta, bucket)` | Delta-stepping bucket selection. |
 
 #### Direction `both`
 
-`expand`, `degrees`, and `spmv` accept `dir="both"` — the union of a vertex's out- and in-edges. It is **fail-loud**: `"both"` requires a projection built with `includeReverse: true` (the default for a guest algorithm's projection), and calling it against a projection built with `includeReverse: false` raises a typed error naming `includeReverse`. Build the projection with the reverse adjacency, or use `"out"` / `"in"`. `spmv` with `"both"` is unweighted, because the reverse CSR carries no edge weights.
+`expand`, `degrees`, and `spmv` accept `dir="both"` — the union of a vertex's out- and in-edges. `"in"` and `"both"` are **fail-loud**: they require a projection built with `includeReverse: true` (the default for a guest algorithm's projection), and calling them against a projection built with `includeReverse: false` raises a typed error naming `includeReverse`. Build the projection with the reverse adjacency, or use `"out"`. `spmv` with `"both"` is unweighted, because the reverse CSR carries no edge weights.
 
 ### Edge sets
 
@@ -569,6 +609,8 @@ Batching is *not* semantically free: rollouts in one batch descend against the s
 
 **Non-convergence is a hard error**, never a silent partial result.
 
+Error messages print the code in decimal: `code=2158` is `0x86E`.
+
 | Code | Meaning |
 | --- | --- |
 | `0x860` / `0x861` / `0x863` | Stale handle / wrong kind / wrong session. |
@@ -576,7 +618,10 @@ Batching is *not* semantically free: rollouts in one batch descend against the s
 | `0x864` | Handle-memory or arena capacity exceeded. |
 | `0x865` | Native-work budget exhausted. |
 | `0x866` / `0x867` | Iteration limit / wall-clock deadline. |
-| `0x86A` | A declared capability slice the host does not provide. |
+| `0x868` | A seed id is not a node of the projection. |
+| `0x869` | An emitted column is not declared in `yields`, is missing, or is repeated. |
+| `0x86A` | A slice a native algorithm declares that the host does not provide. |
+| `0x86B` | The session ran out of handle numbers. |
 | `0x86C` | Kernel called without the `GraphCompute` grant. |
 | `0x86E` | Invalid argument, unknown kernel name, or out-of-range slot. |
 
@@ -591,7 +636,7 @@ hint, where the loader has one); codes below `0x100` belong to the framework.
 | Loader | How you report a code | Anything else |
 | --- | --- | --- |
 | **WASM Component Model** | Return the `fn-error` record from `invoke-algorithm`. | A reserved code or a trap is `0x06`; exhausted fuel or wall-clock time is `0x04`. |
-| **Extism** | Set an error and return the code (`WithReturnCode::new(e, 0x101)`). | A reserved code, a trap or exhausted fuel is `0x06`. Extism carries no retry hint. |
+| **Extism** | Set an error and return the code (`WithReturnCode::new(e, 0x101)`). | A reserved code or a trap is `0x06`; exhausted fuel, memory or wall-clock time is `0x04`. Extism carries no retry hint. |
 | **Rhai** | `throw #{ code: 0x101, message: "...", retryable: false }` | Any other thrown value or script error is `0x06`; running out of operations is `0x04`. |
 | **Python** | Raise an exception with an integer `code` attribute (and optionally a boolean `retryable`). | Any other exception is `0x06`. |
 
@@ -610,6 +655,8 @@ is reported as `GraphComputeIncomplete` (see above), not as a plugin error.
 | **Rhai** / **PyO3** | Native per-kernel methods on a session object. Handles are plain integers — no marshalling. |
 | **WASM Component Model** | Two imports: `host-graph` (one generic JSON entrypoint carrying the whole catalogue) and `host-arena` (typed functions carrying handles directly, for the hot path). |
 | **Extism** | One host function, `uni_graph_call`, carrying the catalogue as JSON. |
+
+Worked samples: `examples/example-wasm-graph/` (PageRank through `host-graph`) and `examples/example-extism-graph/` (the same through `uni_graph_call`).
 
 A guest built before `host-arena` existed is unaffected by it — the interface is additive, and a component that does not import it links exactly as before.
 
@@ -676,7 +723,9 @@ ones. The absolute ceiling binds above roughly 100k projected elements, so the
 linear term alone is not the whole rule.
 
 A `GraphComputeWork` capability grant **replaces** that default rather than
-raising it — an explicit grant is authoritative in both directions.
+raising it — an explicit grant is authoritative in both directions. It can be made
+only from Rust (`Capability::GraphComputeWork(..)`): the `limits` of the Python load
+methods have no key for it, so a host written in Python runs with the default.
 
 **What each kernel charges:**
 

@@ -12,6 +12,7 @@ generated Cypher left out, a row hydration that warned and dropped the row.
 from __future__ import annotations
 
 import warnings
+from typing import Any, ClassVar
 
 import pytest
 import uni_db
@@ -30,8 +31,10 @@ from uni_pydantic import (
     ValidationError,
     Vector,
     after_create,
+    before_create,
     before_load,
 )
+from uni_pydantic.hooks import get_hooks
 
 
 def _run(db, cypher, params=None):
@@ -292,6 +295,79 @@ class TestHookRefusals:
         session._identity_map.clear()
         session.query(Loaded).all()
         assert calls == ["outer"]
+
+    @pytest.mark.parametrize("method", ["_private", "__mangled", "_Dunder__"])
+    def test_a_hook_runs_whatever_its_name(self, session, method):
+        """The decorator makes a method a hook; its name says nothing."""
+        calls = []
+
+        def stamp(self):
+            calls.append(self.name)
+
+        class Named(UniNode):
+            __label__ = "NamedHook"
+            name: str
+            locals()[method] = before_create(stamp)
+
+        session.register(Named)
+        session.sync_schema()
+        session.add(Named(name="a"))
+        session.commit()
+        assert calls == ["a"]
+
+    @pytest.mark.parametrize("method", ["log", "_log"])
+    def test_a_private_hook_is_refused_as_a_public_one(self, method):
+        def hook(self, *_args):
+            pass
+
+        with pytest.raises(SchemaError, match="hook"):
+
+            class E(UniEdge):
+                w: float = 0.0
+                locals()[method] = after_create(hook)
+
+        with pytest.raises(SchemaError, match="before_load"):
+
+            class N(UniNode):
+                name: str
+                locals()[method] = before_load(hook)
+
+    def test_an_override_without_the_decorator_is_no_hook(self):
+        class Parent(UniNode):
+            name: str
+
+            @before_create
+            def _stamp(self):
+                pass
+
+        class Child(Parent):
+            def _stamp(self):
+                pass
+
+        assert len(get_hooks(Parent, "_uni_before_create")) == 1
+        assert get_hooks(Child, "_uni_before_create") == []
+
+    def test_looking_for_hooks_evaluates_nothing(self):
+        """A property, or an object that answers every name, is no hook."""
+        read = []
+
+        class Anything:
+            def __getattr__(self, name):
+                read.append(name)
+                return True
+
+        class Model(UniNode):
+            name: str
+            helper: ClassVar[Any] = Anything()
+
+            @property
+            def costly(self):
+                read.append("costly")
+                return 1
+
+        read.clear()
+        assert get_hooks(Model, "_uni_before_create") == []
+        assert read == []
 
 
 def test_not_tracked_error_deprecated():

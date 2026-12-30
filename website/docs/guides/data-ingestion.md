@@ -1,5 +1,7 @@
 # Data Ingestion Guide
 
+<!-- doc-run: cypher -->
+
 This guide covers all methods for getting data into Uni, from bulk imports to streaming writes and programmatic access.
 
 ## Overview
@@ -13,7 +15,7 @@ Uni supports multiple ingestion patterns:
 │    BULK IMPORT      │   STREAMING WRITE   │      PROGRAMMATIC API           │
 ├─────────────────────┼─────────────────────┼─────────────────────────────────┤
 │ • JSONL files       │ • Real-time inserts │ • Rust crate API                │
-│ • CLI import        │ • Embedded API      │ • Writer interface              │
+│ • CLI import        │ • Embedded API      │ • BulkWriter, appender          │
 │ • One-time load     │ • Continuous        │ • Fine-grained control          │
 ├─────────────────────┼─────────────────────┼─────────────────────────────────┤
 │ Best for:           │ Best for:           │ Best for:                       │
@@ -133,7 +135,17 @@ The CLI importer **does not** infer or accept a custom schema. For custom schema
 
 ## Streaming Writes (Cypher)
 
-For real-time applications, use CREATE statements.
+For real-time applications, use CREATE statements. The statements below run with `session.run(...)`; `$papers` and the other parameters are the Python variables of the same name.
+
+```python
+import uni_db
+
+db = uni_db.Uni.temporary()  # or Uni.open("./my-graph")
+session = db.session()
+
+papers = [{"id": "p1", "title": "Paper 1", "year": 2023}, {"id": "p2", "title": "Paper 2", "year": 2024}]
+edges = [{"src": "p1", "dst": "p2"}]
+```
 
 ### Creating Vertices
 
@@ -148,9 +160,11 @@ RETURN p
 
 // With external ID
 CREATE (p:Paper {
-  id: 'paper_new_001',
+  id: 'paper_001',
   title: 'New Research'
 })
+
+CREATE (a:Author {id: 'author_001', name: 'Ada'})
 ```
 
 ### Creating Edges
@@ -493,110 +507,23 @@ delivers nothing and leaves the load to the next writable open.
 
 A deferred index is stale until its background rebuild finishes; queries do not use it meanwhile (they scan), so results stay correct.
 
----
-
-### Low-Level Writer API (Advanced)
-
-This is an internal, low-level API. Prefer **BulkWriter** unless you need direct control.
-
-```rust
-use std::path::Path;
-use std::sync::Arc;
-
-use uni_db::core::schema::SchemaManager;
-use uni_db::runtime::writer::Writer;
-use uni_db::storage::manager::StorageManager;
-
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let schema_manager = Arc::new(
-        SchemaManager::load(Path::new("./storage/schema.json")).await?
-    );
-
-    let storage = Arc::new(
-        StorageManager::new("./storage", schema_manager.clone()).await?
-    );
-
-    let mut writer = Writer::new(storage.clone(), schema_manager.clone(), 0).await?;
-    Ok(())
-}
-```
-
-### Insert Vertices
-
-```rust
-use std::collections::HashMap;
-use serde_json::json;
-use uni_db::Value;
-
-// Allocate VID (pure auto-increment; the label is not encoded in the VID)
-let vid = writer.next_vid().await?;
-
-let mut props: HashMap<String, Value> = HashMap::new();
-props.insert("title".to_string(), json!("New Paper").into());
-props.insert("year".to_string(), json!(2024).into());
-
-writer
-    .insert_vertex_with_labels(vid, props, &["Paper".to_string()], None)
-    .await?;
-```
-
-### Insert Edges
-
-```rust
-use std::collections::HashMap;
-use serde_json::json;
-use uni_db::Value;
-
-let edge_type_id = schema_manager.schema().edge_type_id_by_name("CITES").unwrap();
-let eid = writer.next_eid(edge_type_id).await?;
-
-let mut props: HashMap<String, Value> = HashMap::new();
-props.insert("weight".to_string(), json!(0.95).into());
-
-writer
-    .insert_edge(src_vid, dst_vid, edge_type_id, eid, props, Some("CITES".to_string()), None)
-    .await?;
-```
-
-### Batch Inserts (Vertices)
-
-```rust
-use std::collections::HashMap;
-use uni_db::Value;
-
-let vids = writer.allocate_vids(papers.len()).await?;
-let props_batch: Vec<HashMap<String, Value>> = papers
-    .iter()
-    .map(build_properties)
-    .collect();
-
-writer
-    .insert_vertices_batch(vids, props_batch, vec!["Paper".to_string()], None)
-    .await?;
-```
-
-For edge batches, loop over `insert_edge` or use **BulkWriter**.
-
-### Flush to Storage
-
-```rust
-// Manual flush (creates a snapshot)
-writer.flush_to_l1(None).await?;
-```
-
-Auto-flush behavior is controlled via `UniConfig` when constructing a writer with `Writer::new_with_config` (`auto_flush_threshold`, `auto_flush_interval`, `auto_flush_min_mutations`).
+The `Writer` beneath these APIs is internal: used directly it has no write-ahead log and does not take over the versions of an existing store. Use `BulkWriter`, `tx.appender()` or Cypher.
 
 ---
 
 ## Data Transformation
 
-**Note:** Field names depend on ingestion method.  
-- For `uni import`, emit `vid` for papers and `src_vid`/`dst_vid` for citations.  
-- For Cypher/BulkWriter pipelines, you can use your own `id` properties.
+**Note:** Field names depend on the ingestion method.
+
+- `uni import` reads only its [demo format](#input-file-format): `vid`, `title`, `year` and `citation_count` for papers, an `embedding` of 768 floats if there is one, and `src_vid`/`dst_vid` for citations.
+- The files made below carry your own `id`, `src` and `dst`. `uni import` refuses them (`Missing vid`); load them [with Cypher](#loading-a-jsonl-file) or the BulkWriter.
 
 ### Converting CSV to JSONL
 
+<!-- doc-run: setup
+with open("papers.csv", "w") as f:
+    f.write("paper_id,title,year,venue\nc1,First,2020,ICML\nc2,Second,2021,ICLR\n")
+-->
 ```python
 import csv
 import json
@@ -615,8 +542,32 @@ with open('papers.csv', 'r') as csv_file, open('papers.jsonl', 'w') as jsonl_fil
         jsonl_file.write(json.dumps(record) + '\n')
 ```
 
+### Loading a JSONL File
+
+Write the records in batches, one `UNWIND` statement for each:
+
+```python
+import itertools
+import json
+
+with open("papers.jsonl") as lines, session.tx() as tx:
+    records = map(json.loads, lines)
+    while batch := list(itertools.islice(records, 5_000)):
+        tx.execute(
+            "UNWIND $batch AS row "
+            "CREATE (p:Paper {id: row.id, title: row.title, year: row.year, venue: row.venue})",
+            {"batch": batch},
+        )
+    tx.commit()
+```
+
+A file of edges with `src` and `dst` is loaded the same way, with the `MATCH ... CREATE` statement of [Batch Creates](#batch-creates). Index the `id` first: `CREATE INDEX paper_id FOR (p:Paper) ON (p.id)`, on a label that declares it. For millions of rows use the [BulkWriter](#bulk-loading-with-bulkwriter).
+
 ### Adding Embeddings
 
+This model gives 384 floats per text, so the property has to be declared `VECTOR(384)`:
+
+<!-- doc-run: skip reason="needs an embedding model" -->
 ```python
 import json
 from sentence_transformers import SentenceTransformer
@@ -635,6 +586,7 @@ with open('papers_raw.jsonl', 'r') as infile, open('papers.jsonl', 'w') as outfi
 
 ### Extracting from Database
 
+<!-- doc-run: skip reason="needs a PostgreSQL server" -->
 ```python
 import psycopg2
 import json
@@ -667,11 +619,18 @@ format comes from `WITH {format: ...}` or the file extension (`.csv`,
 paths are checked against `UniConfig::file_sandbox` when it is enabled.
 
 ```cypher
-COPY Person TO '/data/people.parquet'
-COPY KNOWS TO '/data/knows.csv' WITH {delimiter: ';'}
-COPY Person FROM '/data/people.parquet'
-COPY KNOWS FROM '/data/knows.csv' WITH {delimiter: ';'}
+CREATE (:Person {name: 'Alice'})-[:KNOWS {since: 2020}]->(:Person {name: 'Bob'})
+
+COPY Person TO 'people.parquet'
+
+COPY KNOWS TO 'knows.csv' WITH {delimiter: ';'}
+
+COPY Person FROM 'people.parquet'
+
+COPY KNOWS FROM 'knows.csv' WITH {delimiter: ';'}
 ```
+
+The last two add copies: the database now holds four people and two `KNOWS` relationships.
 
 **Options.** `WITH {..}` takes:
 
@@ -723,6 +682,11 @@ non-string properties.
 The CLI importer is **one-shot**. For incremental updates, use Cypher or the BulkWriter API.
 
 ### Delta Processing
+
+```python
+new_papers = [{"id": "p2", "title": "Paper 2, revised", "year": 2024}, {"id": "p3", "title": "Paper 3", "year": 2025}]
+new_edges = [{"src": "p3", "dst": "p1"}]
+```
 
 ```cypher
 // Add new vertices
@@ -810,3 +774,4 @@ wait
 - [Schema Design](schema-design.md) — Best practices for schema definition
 - [Vector Search](vector-search.md) — Working with embeddings
 - [Performance Tuning](performance-tuning.md) — Optimization strategies
+- [Operations](operations.md) — Back up the store before a large load

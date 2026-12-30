@@ -624,8 +624,19 @@ pub trait StorageBackend: Send + Sync + 'static {
         version_retention: std::time::Duration,
     ) -> Result<OptimizeReport>;
 
-    /// Recover a table from crash state (incomplete staging writes, etc.).
-    async fn recover_staging(&self, table_name: &str) -> Result<()>;
+    /// Does nothing: no table has had a staging copy since 0.3.0.
+    ///
+    /// The name of such a copy, `{table}_staging`, is that of another label's
+    /// table (`vertices_X_staging` is the table of label `X_staging`), and
+    /// dropping it lost that label's rows.
+    ///
+    /// # Errors
+    ///
+    /// Never.
+    #[deprecated(since = "7.1.0", note = "no table has a staging copy; it does nothing")]
+    async fn recover_staging(&self, _table_name: &str) -> Result<()> {
+        Ok(())
+    }
 
     // ========================
     // Cache Management

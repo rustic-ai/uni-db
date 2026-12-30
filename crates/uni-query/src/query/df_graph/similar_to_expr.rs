@@ -47,6 +47,9 @@ pub(crate) struct SimilarToExecExpr {
     graph_ctx: Arc<GraphExecutionContext>,
     /// What each source reads, one per entry of `source_children`.
     sources: Vec<SourceProperty>,
+    /// The id and label columns of the sources' nodes, for `children()` (see
+    /// `common::columns_read_by_name`).
+    outer_refs: Vec<Arc<dyn PhysicalExpr>>,
 }
 
 /// The property a source of `similar_to` reads, when it reads one.
@@ -71,6 +74,7 @@ impl SimilarToExecExpr {
         options_child: Option<Arc<dyn PhysicalExpr>>,
         graph_ctx: Arc<GraphExecutionContext>,
         sources: Vec<SourceProperty>,
+        outer_refs: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Self {
         debug_assert_eq!(source_children.len(), sources.len(), "one per source");
         Self {
@@ -79,6 +83,7 @@ impl SimilarToExecExpr {
             options_child,
             graph_ctx,
             sources,
+            outer_refs,
         }
     }
 }
@@ -467,6 +472,7 @@ impl PhysicalExpr for SimilarToExecExpr {
             .iter()
             .chain(&self.query_children)
             .chain(self.options_child.iter())
+            .chain(&self.outer_refs)
             .collect()
     }
 
@@ -477,14 +483,12 @@ impl PhysicalExpr for SimilarToExecExpr {
         let ns = self.source_children.len();
         let nq = self.query_children.len();
         let has_opts = self.options_child.is_some();
-        let expected = ns + nq + if has_opts { 1 } else { 0 };
-        if children.len() != expected {
-            return Err(datafusion::error::DataFusionError::Plan(format!(
-                "SimilarToExecExpr expected {} children, got {}",
-                expected,
-                children.len()
-            )));
-        }
+        let own = ns + nq + usize::from(has_opts);
+        super::common::check_child_count(
+            "SimilarToExecExpr",
+            own + self.outer_refs.len(),
+            children.len(),
+        )?;
         let source_children = children[..ns].to_vec();
         let query_children = children[ns..ns + nq].to_vec();
         let options_child = if has_opts {
@@ -498,6 +502,7 @@ impl PhysicalExpr for SimilarToExecExpr {
             options_child,
             self.graph_ctx.clone(),
             self.sources.clone(),
+            children[own..].to_vec(),
         )))
     }
 
@@ -535,9 +540,9 @@ fn determine_scoring_mode(source: &Value, query: &Value) -> Result<ScoringMode, 
             Err("FTS source cannot be scored against a vector query".to_string())
         }
         _ => Err(format!(
-            "unsupported source/query type combination: {:?} vs {:?}",
-            std::mem::discriminant(source),
-            std::mem::discriminant(query)
+            "unsupported source/query type combination: {} vs {}",
+            source.type_name(),
+            query.type_name()
         )),
     }
 }

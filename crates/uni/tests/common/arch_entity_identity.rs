@@ -26,24 +26,15 @@ use std::path::{Path, PathBuf};
 /// Files still permitted to read an entity id out of a map by hand, how many
 /// times each does, and **why that use is not identity extraction**. Every entry
 /// here was audited; none is a leftover. Lower a number only by removing a use.
-///
-/// `crates/uni-common/src/value.rs` is absent deliberately: it *is* the
-/// accessor, and is excluded by the walk below rather than budgeted here.
 fn budget() -> BTreeMap<&'static str, usize> {
     BTreeMap::from([
-        // `is_node_map` / `is_edge_map` dispatch discriminators. Their leniency
-        // is deliberate and paired with `normalize_property_value`, so that user
-        // data merely *containing* `_vid` is not converted into a node.
+        // The accessor: `vertex_id_field` and `edge_id_field`, one read each.
+        ("crates/uni-common/src/value.rs", 2),
+        // Two assertions of its unit tests about a user's `_vid` and `_eid`.
         (
             "crates/uni-query/src/query/executor/result_normalizer.rs",
             2,
         ),
-        // A presence-and-nullness probe for an all-null OPTIONAL MATCH struct,
-        // not an id read. `entity_ref` returns `None` both for "key absent" and
-        // "key present but null", collapsing the distinction this depends on —
-        // `properties(n)` on an unmatched OPTIONAL MATCH would return `{}`
-        // instead of null.
-        ("crates/uni-query-functions/src/df_udfs.rs", 2),
     ])
 }
 
@@ -58,17 +49,11 @@ fn budget() -> BTreeMap<&'static str, usize> {
 /// belong here.
 fn shape_budget() -> BTreeMap<&'static str, usize> {
     BTreeMap::from([
-        // `is_node_map` / `is_edge_map` and the map -> native conversion they
-        // guard. Reading the keys *is* the conversion.
-        (
-            "crates/uni-query/src/query/executor/result_normalizer.rs",
-            4,
-        ),
+        // The accessor: `vertex_id_field`, `entity_labels`, `canonical_entity`
+        // and the explicit conversion of a caller's map to a `Node`.
+        ("crates/uni-common/src/value.rs", 4),
         // Locy's row decoder converting its own map vocabulary to native.
         ("crates/uni-query/src/query/df_graph/locy_eval.rs", 3),
-        // `labels()`'s map arm, which must accept a `_labels`-only map that
-        // carries no id at all — wider than `entity_labels` allows.
-        ("crates/uni-query-functions/src/df_udfs.rs", 1),
     ])
 }
 
@@ -142,10 +127,6 @@ fn no_new_site_hand_rolls_entity_identity() {
         // Only `src`, not tests: a test may construct either encoding on
         // purpose, which is the point of several of them.
         if !rel.contains("/src/") {
-            continue;
-        }
-        // The accessor itself.
-        if rel == "crates/uni-common/src/value.rs" {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(file) else {

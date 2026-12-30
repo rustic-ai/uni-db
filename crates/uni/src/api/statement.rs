@@ -24,7 +24,9 @@
 //! An option therefore works at every entry point or at none. What a session
 //! or transaction does around a statement stays with it: authorization, then
 //! the hooks ([`crate::api::statement_hooks`]), then the row locks, inside the
-//! gate of the transaction ([`crate::api::tx_gate`]).
+//! gate of the transaction ([`crate::api::tx_gate`]). Its parameters come from
+//! [`SessionParams::bind`] before any of them: hooks, locks and the statement
+//! see the same.
 
 // Rust guideline compliant
 
@@ -98,6 +100,79 @@ impl TxView {
     pub(crate) fn state_seen(&self) -> Option<SeenState> {
         self.l0.read().state_seen.clone()
     }
+}
+
+/// The parameters of a session, which its statements read as `$session.<key>`.
+///
+/// Clones share the values. Every statement a session or one of its
+/// transactions runs for a caller, prepared ones and Locy programs included,
+/// takes its parameters from [`Self::bind`] when it starts, so all of them see
+/// what is set at that moment.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SessionParams(Arc<std::sync::RwLock<HashMap<String, Value>>>);
+
+impl SessionParams {
+    pub(crate) fn new(values: HashMap<String, Value>) -> Self {
+        Self(Arc::new(std::sync::RwLock::new(values)))
+    }
+
+    /// The store itself, which the session's facade reads and writes.
+    pub(crate) fn store(&self) -> &Arc<std::sync::RwLock<HashMap<String, Value>>> {
+        &self.0
+    }
+
+    /// A store of its own that starts with the values of this one.
+    pub(crate) fn copied(&self) -> Self {
+        Self::new(self.0.read().unwrap().clone())
+    }
+
+    /// `own`, what the caller bound to one statement, with these as `session`.
+    ///
+    /// A map the caller bound as `session` wins key by key. Every value is as
+    /// a caller may bind it: a node, relationship or path is the map of its
+    /// fields ([`Value::detached`]).
+    ///
+    /// # Errors
+    ///
+    /// [`UniError::InvalidArgument`] when the caller bound `session` to a value
+    /// that is no map and the session has parameters: one of the two would be
+    /// lost. Also for a value nested too deeply, which is refused before
+    /// [`Value::detached`] walks it.
+    pub(crate) fn bind(&self, own: HashMap<String, Value>) -> Result<HashMap<String, Value>> {
+        uni_common::params::check_param_depth(&own)?;
+        let mut bound = detached_params(own);
+        let values = self.0.read().unwrap();
+        if values.is_empty() {
+            return Ok(bound);
+        }
+        uni_common::params::check_param_depth(
+            values
+                .iter()
+                .map(|(key, value)| (format!("session.{key}"), value)),
+        )?;
+        let mut session = detached_params(values.clone());
+        match bound.remove("session") {
+            Some(Value::Map(of_caller)) => session.extend(of_caller),
+            Some(_) => {
+                return Err(UniError::InvalidArgument {
+                    arg: "session".to_owned(),
+                    message: "the session has parameters, which a statement reads as \
+                              $session.<key>; bind a map as `session` to replace some of \
+                              them, or use another name for this parameter"
+                        .to_owned(),
+                });
+            }
+            None => {}
+        }
+        bound.insert("session".to_owned(), Value::Map(session));
+        Ok(bound)
+    }
+}
+
+/// `params` as a caller may bind them: a node, relationship or path among
+/// them is the map of its fields ([`Value::detached`]).
+pub(crate) fn detached_params(params: HashMap<String, Value>) -> HashMap<String, Value> {
+    params.into_iter().map(|(k, v)| (k, v.detached())).collect()
 }
 
 /// The plan cache a statement uses, and the counters of its hits.
@@ -503,9 +578,20 @@ impl UniInner {
             }
             None => None,
         };
-        let env = pinned.as_deref().unwrap_or(self).statement_env(run);
+        let mut env = pinned.as_deref().unwrap_or(self).statement_env(run);
 
         let began = Instant::now();
+        let types = self.new_types_read_back(&ast, &env.schema);
+        if !types.is_empty() {
+            // The plan is dropped: it only finds what the planner refuses,
+            // before the names enter the catalog.
+            env.planner()
+                .plan_statement(ast.clone())
+                .map_err(|e| into_query_error(e, run.cypher))?;
+            self.name_types(&types)
+                .map_err(|e| into_query_error(e, run.cypher))?;
+            env = self.statement_env(run);
+        }
         // A plan of a snapshot is not the statement's plan. Nor is a deep plan
         // kept: the cache drops an entry on whatever stack the statement that
         // evicts it has.
@@ -517,7 +603,7 @@ impl UniInner {
             Some((cache, names)) => self.plan_and_cache(ast, run, &env, cache, names)?,
             None => env
                 .planner()
-                .plan(ast)
+                .plan_statement(ast)
                 .map_err(|e| into_query_error(e, run.cypher))?,
         };
         let plan = env.finish(plan);
@@ -553,7 +639,7 @@ impl UniInner {
         let planner = env.planner();
         let plan = Arc::new(
             planner
-                .plan(ast)
+                .plan_statement(ast)
                 .map_err(|e| into_query_error(e, run.cypher))?,
         );
         if let Ok(mut plans) = cache.plans.lock() {
@@ -577,6 +663,36 @@ impl UniInner {
         Ok(Arc::unwrap_or_clone(plan))
     }
 
+    /// The relationship types `ast` writes and may read again that `schema`
+    /// does not know yet.
+    ///
+    /// A plan names the types a pattern without one walks, so a pattern behind
+    /// the write of a new type is planned only once the type has its id (see
+    /// [`Self::name_types`]). It found nothing in its own statement otherwise.
+    pub(crate) fn new_types_read_back(
+        &self,
+        ast: &Query,
+        schema: &uni_common::core::schema::Schema,
+    ) -> Vec<String> {
+        let mut types = uni_cypher::visit::types_written_and_read(ast);
+        types.retain(|name| schema.edge_type_id_unified(name).is_none());
+        types
+    }
+
+    /// Gives each of `types` its id, as the first edge of the type would.
+    ///
+    /// The names stay provisional until such an edge is committed.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a name that no relationship type can have.
+    pub(crate) fn name_types(&self, types: &[String]) -> anyhow::Result<()> {
+        for name in types {
+            self.schema.edge_type_id_for_write(name)?;
+        }
+        Ok(())
+    }
+
     /// The planning environment of `run` on this instance.
     fn statement_env(&self, run: &StatementRun<'_>) -> Arc<PlannerEnv> {
         let mut env = self.planner_env(
@@ -597,7 +713,7 @@ impl UniInner {
         // Finished, so the output shows the operators the executor picks.
         let plan = env.finish(
             env.planner()
-                .plan(ast)
+                .plan_statement(ast)
                 .map_err(|e| into_query_error(e, run.cypher))?,
         );
         // Refuse what running the statement would refuse at planning (an
@@ -757,7 +873,7 @@ impl UniInner {
     ) -> Result<QueryResult> {
         enforce_memory_limit(&rows, run.max_memory(&self.config))?;
         let columns = columns_for_results(&rows, order)?;
-        let rows = rows_for_results(rows, &columns, true);
+        let rows = rows_for_results(rows, &columns, true)?;
         let metrics = QueryMetrics {
             parse_time: front.parse,
             plan_time: front.plan,

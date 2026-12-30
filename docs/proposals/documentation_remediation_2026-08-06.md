@@ -1,5 +1,7 @@
 # Documentation remediation — audit findings and sequenced execution plan
 
+> **State on 2026-12-29:** Shipped in 3.3.0.
+
 > **Status: RESOLVED — historical snapshot as of 2026-08-06.**
 > The findings below describe the tree *at that date*. Remediation is complete; see
 > `documentation_remediation_plan_2026-08-07.md` §6 for the per-workstream landing

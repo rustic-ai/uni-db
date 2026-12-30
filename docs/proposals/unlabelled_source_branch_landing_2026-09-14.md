@@ -1,5 +1,7 @@
 # Landing plan — `fix/unlabelled-source-narrowing`, 2026-09-14
 
+> **State on 2026-12-29:** Landed; shipped in 4.0.0.
+
 Nine commits, three of them engineering. **Not ready to move to `main` yet.**
 The gates that have run are green; the two that bear most directly on the change
 have not run at all. This says what is verified, what is not, and in what order

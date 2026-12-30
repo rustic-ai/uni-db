@@ -1,6 +1,8 @@
 # Plugin Compute ABI — closing the third-party graph-compute gap
 
-**Status:** Design proposal (not implemented). **Date:** 2026-07-13.
+> **State on 2026-12-29:** Phases 0 to 4 shipped in 3.0.1.
+
+**Date:** 2026-07-13.
 **Supersedes/extends:** `docs/proposals/graphcompute_plugin_api_2026-07-10.md` (the GraphCompute v1 proposal).
 **Relationship:** GraphCompute v1 shipped in 3.0.0. This proposal keeps its coarse-kernel core intact,
 extends it additively (Mode A), draws the DataFusion-reuse boundary explicitly, and *deliberately

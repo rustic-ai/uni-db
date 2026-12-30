@@ -405,6 +405,13 @@ class _RecordingDbSession:
                 return _RecordingWriter(self._builder.build(), owner)
 
         class _Tx:
+            def __enter__(self):
+                tx.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                return tx.__exit__(*exc)
+
             def bulk_writer(self):
                 return _Builder(tx.bulk_writer())
 
@@ -437,6 +444,12 @@ class _FailingDbSession:
                 raise error
 
         class _Tx:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
             def bulk_writer(self):
                 class _B:
                     def build(self):
@@ -1281,3 +1294,36 @@ class TestRefusedAssignment:
         (row,) = [r.to_dict() for r in rows]
         assert (row["name"], row["age"]) == ("bea", 30)
         assert "nope" not in row["k"]
+
+
+class ImportedDoc(UniNode):
+    """A model that keeps an imported document as it came."""
+
+    __label__ = "ImportedDoc"
+
+    name: str
+    meta: dict = {}
+
+
+class TestImportedDocuments:
+    """The keys of a document never make it a node or a relationship."""
+
+    @pytest.mark.parametrize(
+        "meta",
+        [
+            {"id": 7, "type": "user", "x": 1},
+            {"_id": 7, "_type": "user", "x": 1},
+            {"_id": "7", "_labels": ["A"], "properties": {"x": 1}},
+            {"eid": 1, "src": 2, "dst": 3, "x": 1},
+        ],
+    )
+    def test_every_document_is_loaded_as_it_was_stored(self, session, meta):
+        session.register(ImportedDoc)
+        session.sync_schema()
+        session.add(ImportedDoc(name="plain", meta={"a": 1}))
+        session.add(ImportedDoc(name="document", meta=meta))
+        session.commit()
+
+        assert session.query(ImportedDoc).count() == 2
+        found = {doc.name: doc.meta for doc in session.query(ImportedDoc).all()}
+        assert found == {"plain": {"a": 1}, "document": meta}

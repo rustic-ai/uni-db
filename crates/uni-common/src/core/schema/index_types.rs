@@ -10,6 +10,14 @@
 
 use super::*;
 
+/// What the names of the storage engine's own indexes start with
+/// (`__lance_frag_reuse`, `__lance_mem_wal`).
+const ENGINE_INDEX_PREFIX: &str = "__lance";
+
+/// The indexes the engine builds in the table of every label, as the storage
+/// engine names them after their columns.
+const DEFAULT_INDEXES: [&str; 3] = ["_vid_idx", "_uid_idx", "ext_id_idx"];
+
 /// Lifecycle status of an index.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum IndexStatus {
@@ -146,6 +154,26 @@ impl IndexDefinition {
             Self::Inverted(c) => vec![&c.property],
             Self::JsonFullText(c) => vec![&c.column],
             Self::Sparse(c) => vec![&c.property],
+        }
+    }
+
+    /// The names of the storage engine's indexes this index is built as, in
+    /// the table of its label.
+    ///
+    /// Its own name for most; one for each part of a keyed scalar index and
+    /// for each property of a full-text index over several. None for an
+    /// inverted or a sparse index, whose postings are a table of their own.
+    #[must_use]
+    pub fn physical_index_names(&self) -> Vec<String> {
+        match self {
+            Self::Scalar(c) => c.physical_index_names(),
+            Self::FullText(c) => c
+                .physical_indexes()
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect(),
+            Self::Inverted(_) | Self::Sparse(_) => Vec::new(),
+            Self::Vector(_) | Self::JsonFullText(_) => vec![self.name().to_string()],
         }
     }
 }
@@ -492,6 +520,31 @@ pub struct FullTextIndexConfig {
     pub with_positions: bool,
     #[serde(default)]
     pub metadata: IndexMetadata,
+}
+
+impl FullTextIndexConfig {
+    /// The storage engine's indexes this index is built as: `(property, name)`.
+    ///
+    /// The storage engine builds a full-text index on exactly one column, so
+    /// an index over several properties is one of its indexes for each, named
+    /// `<index>__<property>`. One over a single property has its own name. A
+    /// property listed twice counts once.
+    #[must_use]
+    pub fn physical_indexes(&self) -> Vec<(&str, String)> {
+        let mut properties: Vec<&str> = Vec::with_capacity(self.properties.len());
+        for property in &self.properties {
+            if !properties.contains(&property.as_str()) {
+                properties.push(property);
+            }
+        }
+        if let [only] = properties.as_slice() {
+            return vec![(*only, self.name.clone())];
+        }
+        properties
+            .into_iter()
+            .map(|property| (property, format!("{}__{property}", self.name)))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1254,9 +1307,29 @@ impl Schema {
     /// the index the name had (and let a refused type in as "recorded"). A
     /// made-up name is enough for that: `idx_A_B_c` is the index on `A(B_c)`
     /// and on `A_B(c)`. The other label is named to those who may read it.
+    ///
+    /// A new index named like one of the storage engine's own is refused too:
+    /// it was read as that index, and every flush of its label failed. One
+    /// already recorded is not, so that a store that holds one still opens.
     #[must_use]
     pub fn index_name_clash(&self, index: &IndexDefinition) -> Option<String> {
-        let existing = self.indexes.iter().find(|i| i.name() == index.name())?;
+        let Some(existing) = self.indexes.iter().find(|i| i.name() == index.name()) else {
+            if index.name().starts_with(ENGINE_INDEX_PREFIX) {
+                return Some(format!(
+                    "'{}' starts with '{ENGINE_INDEX_PREFIX}', as the names of the storage \
+                     engine's own indexes do; choose another name",
+                    index.name()
+                ));
+            }
+            if DEFAULT_INDEXES.contains(&index.name()) {
+                return Some(format!(
+                    "'{}' is the name of an index the engine builds for every label; choose \
+                     another name",
+                    index.name()
+                ));
+            }
+            return self.physical_name_clash(index);
+        };
         let same_kind = std::mem::discriminant(existing) == std::mem::discriminant(index);
         if same_kind
             && existing.label() == index.label()
@@ -1275,6 +1348,171 @@ impl Schema {
             "an index named '{}' already exists on {on}; drop it first or choose another name",
             index.name()
         ))
+    }
+
+    /// Why the new `index` cannot be built beside those recorded on its label:
+    /// one of the storage engine's indexes it is built as has the name of one
+    /// of theirs (`a` on `(b, c)` is built as `a__b` and `a__c`), and the
+    /// storage engine replaces an index by name.
+    fn physical_name_clash(&self, index: &IndexDefinition) -> Option<String> {
+        let mut index = index.clone();
+        if let IndexDefinition::Scalar(config) = &mut index {
+            // Gives it the key that decides its parts; a refusal is reported
+            // where the index is declared.
+            let _ = self.resolve_scalar_index(config);
+        }
+        let names = index.physical_index_names();
+        let beside = self.indexes.iter().filter(|i| i.label() == index.label());
+        for existing in beside {
+            let held = existing.physical_index_names();
+            if let Some(name) = names.iter().find(|name| held.contains(name)) {
+                return Some(format!(
+                    "it is stored under the name '{name}', which index '{}' on {} uses; \
+                     choose another name",
+                    existing.name(),
+                    existing.label()
+                ));
+            }
+        }
+        None
+    }
+
+    /// The index recorded on `label` that the storage engine's index `name`
+    /// belongs to.
+    ///
+    /// A new index is refused a name that another is stored under
+    /// ([`Self::index_name_clash`]), so there is at most one. A catalog of an
+    /// earlier release may hold more: `a` on `(b, c)` beside `a__b`. It then
+    /// belongs to the index that has the name itself, or else to the first.
+    #[must_use]
+    pub fn physical_index_owner(&self, label: &str, name: &str) -> Option<&IndexDefinition> {
+        let mut holders = self.indexes.iter().filter(|index| {
+            index.label() == label && index.physical_index_names().iter().any(|n| n == name)
+        });
+        let first = holders.next()?;
+        if first.name() == name {
+            return Some(first);
+        }
+        holders.find(|index| index.name() == name).or(Some(first))
+    }
+
+    /// Why the new index `index` cannot be declared over the properties of its
+    /// label, or `None`. An index the catalog already records under its name,
+    /// label and properties is never refused: a store that holds one opens,
+    /// and builds it again as it can.
+    ///
+    /// Refused are a second vector index on one property, of which only one
+    /// would ever be searched, and an index that no build can complete: over
+    /// no property, over an undeclared one (a scalar or a JSON full-text
+    /// index), a full-text or JSON full-text index on a type that holds no text
+    /// it indexes, and a `LABEL_LIST` index on anything but a list of flat
+    /// values. What else a scalar index can be on is [`Self::resolve_scalar_index`]'s to say.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use uni_common::core::schema::{IndexDefinition, JsonFtsIndexConfig, Schema};
+    ///
+    /// let index = IndexDefinition::JsonFullText(JsonFtsIndexConfig {
+    ///     name: "docs".into(),
+    ///     label: "Doc".into(),
+    ///     column: "body".into(),
+    ///     paths: vec![],
+    ///     with_positions: false,
+    ///     metadata: Default::default(),
+    /// });
+    /// let refused = Schema::default().new_index_refusal(&index);
+    /// assert!(refused.unwrap().contains("not declared"));
+    /// ```
+    #[must_use]
+    pub fn new_index_refusal(&self, index: &IndexDefinition) -> Option<String> {
+        let recorded = self.indexes.iter().any(|existing| {
+            std::mem::discriminant(existing) == std::mem::discriminant(index)
+                && existing.name() == index.name()
+                && existing.label() == index.label()
+                && existing.properties() == index.properties()
+        });
+        if recorded {
+            return None;
+        }
+        let label = index.label();
+        let declared = self.label_properties(label);
+        let type_of = |property: &str| {
+            declared
+                .and_then(|properties| properties.get(property))
+                .map(|meta| &meta.r#type)
+        };
+        let undeclared = |property: &str| {
+            format!(
+                "property '{property}' is not declared on label '{label}', and an index is built \
+                 on a declared property; declare it first (ALTER LABEL {label} ADD PROPERTY .., \
+                 or the schema builder)"
+            )
+        };
+        match index {
+            IndexDefinition::Vector(config) => {
+                let other = self.declared_vector_index(label, &config.property)?;
+                Some(format!(
+                    "{label}.{} already has the vector index '{}', and a property has at most \
+                     one: only one would be searched. Drop it first to declare another",
+                    config.property, other.name
+                ))
+            }
+            IndexDefinition::FullText(config) => {
+                if config.properties.is_empty() {
+                    return Some("a full-text index names at least one property".to_string());
+                }
+                // Over an undeclared property the index says how its text is
+                // split; it is built once the property is declared.
+                config.properties.iter().find_map(|property| {
+                    let data_type = type_of(property)?;
+                    (!is_text(data_type)).then(|| {
+                        format!(
+                            "a full-text index indexes STRING and LIST<STRING> properties, and \
+                             {label}.{property} is {}; the text in a JSON property is indexed by \
+                             a JSON full-text index",
+                            data_type.repr_name()
+                        )
+                    })
+                })
+            }
+            IndexDefinition::Scalar(config) => {
+                // Several properties are `resolve_scalar_index`'s to refuse.
+                let [property] = config.properties.as_slice() else {
+                    return None;
+                };
+                let is_label_list = matches!(config.index_type, ScalarIndexType::LabelList);
+                let Some(data_type) = type_of(property) else {
+                    // A column every label's table has.
+                    let is_stored = property == "ext_id";
+                    let is_key_path = self.map_path_choice(label, property).is_some();
+                    let is_indexable = !is_label_list && (is_stored || is_key_path);
+                    return (!is_indexable).then(|| undeclared(property));
+                };
+                (is_label_list && !is_flat_list(data_type)).then(|| {
+                    format!(
+                        "a LABEL_LIST index indexes the elements of a list of strings, numbers or \
+                         other flat values, and {label}.{property} is {}",
+                        data_type.repr_name()
+                    )
+                })
+            }
+            IndexDefinition::JsonFullText(config) => {
+                let Some(data_type) = type_of(&config.column) else {
+                    return Some(undeclared(&config.column));
+                };
+                (!may_hold_text(data_type)).then(|| {
+                    format!(
+                        "a JSON full-text index indexes the text in a JSON property, and \
+                         {label}.{} is {}, which holds none",
+                        config.column,
+                        data_type.repr_name()
+                    )
+                })
+            }
+            // Theirs are checked where they are built.
+            IndexDefinition::Inverted(_) | IndexDefinition::Sparse(_) => None,
+        }
     }
 
     /// Whether the caller may be shown `name`, the label or relationship type
@@ -1325,6 +1563,31 @@ impl Schema {
             }
             _ => None,
         })
+    }
+}
+
+/// Whether `data_type` is a list whose elements are stored in a flat column,
+/// which is what a `LABEL_LIST` index can be built on.
+fn is_flat_list(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::List(element) if !element.to_arrow().is_nested())
+}
+
+/// Whether a full-text index can be built on a column of `data_type`.
+fn is_text(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::String => true,
+        DataType::List(element) => matches!(**element, DataType::String),
+        _ => false,
+    }
+}
+
+/// Whether a value of `data_type` may hold text that [`json_fts_text`] finds.
+fn may_hold_text(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::String | DataType::CypherValue => true,
+        DataType::List(element) => may_hold_text(element),
+        DataType::Map(_, value) => may_hold_text(value),
+        _ => false,
     }
 }
 
@@ -1643,6 +1906,27 @@ mod point_and_refusal_tests {
         schema
     }
 
+    /// A new index may not be named like the storage engine's own; one that a
+    /// store holds already is recorded again as it is.
+    #[test]
+    fn the_names_of_the_engines_own_indexes_are_refused_for_new_ones() {
+        let named = |name: &str| ScalarIndexConfig {
+            name: name.to_string(),
+            ..config("w")
+        };
+        let mut schema = Schema::default();
+        for name in ["__lance_frag_reuse", "__lance_mem_wal", "__lance"] {
+            let refused = schema.scalar_index_name_clash(&named(name)).unwrap();
+            assert!(refused.contains(name), "{refused}");
+        }
+        for name in ["__lanc", "lance_mem_wal", "x__lance"] {
+            assert_eq!(schema.scalar_index_name_clash(&named(name)), None);
+        }
+        let held = named("__lance_mem_wal");
+        schema.indexes.push(IndexDefinition::Scalar(held.clone()));
+        assert_eq!(schema.scalar_index_name_clash(&held), None);
+    }
+
     /// The name of an index on a relationship type is taken too.
     #[test]
     fn a_taken_index_name_tells_of_its_type_who_may_read_it() {
@@ -1759,6 +2043,241 @@ mod point_and_refusal_tests {
                 three_d: false
             }
         );
+    }
+
+    fn json_text(name: &str, column: &str) -> IndexDefinition {
+        IndexDefinition::JsonFullText(JsonFtsIndexConfig {
+            name: name.to_string(),
+            label: "Place".to_string(),
+            column: column.to_string(),
+            paths: vec![],
+            with_positions: false,
+            metadata: IndexMetadata::default(),
+        })
+    }
+
+    fn vector(name: &str, property: &str) -> IndexDefinition {
+        IndexDefinition::Vector(VectorIndexConfig {
+            name: name.to_string(),
+            label: "Place".to_string(),
+            property: property.to_string(),
+            index_type: VectorIndexType::Flat,
+            metric: DistanceMetric::Cosine,
+            embedding_config: None,
+            metadata: IndexMetadata::default(),
+            default_refine_factor: None,
+        })
+    }
+
+    fn full_text(name: &str, properties: &[&str]) -> FullTextIndexConfig {
+        FullTextIndexConfig {
+            name: name.to_string(),
+            label: "Place".to_string(),
+            properties: properties.iter().map(ToString::to_string).collect(),
+            tokenizer: TokenizerConfig::Standard,
+            with_positions: false,
+            metadata: IndexMetadata::default(),
+        }
+    }
+
+    /// An index no build could complete is refused while it is new, and kept
+    /// when the catalog records it.
+    #[test]
+    fn an_index_over_a_property_that_cannot_hold_it_is_refused_when_new() {
+        let text = || DataType::List(Box::new(DataType::String));
+        let mut schema = schema_with(&[
+            ("tags", text()),
+            (
+                "embs",
+                DataType::List(Box::new(DataType::Vector { dimensions: 4 })),
+            ),
+            ("name", DataType::String),
+            ("size", DataType::Int64),
+            ("doc", DataType::CypherValue),
+            (
+                "attrs",
+                DataType::Map(Box::new(DataType::String), Box::new(DataType::Int64)),
+            ),
+        ]);
+        let label_list = |property: &str| {
+            IndexDefinition::Scalar(ScalarIndexConfig {
+                index_type: ScalarIndexType::LabelList,
+                ..config(property)
+            })
+        };
+        let scalar = |property: &str| IndexDefinition::Scalar(config(property));
+        for (index, reason) in [
+            (scalar("gone"), "'gone' is not declared"),
+            (scalar("gone.key"), "'gone.key' is not declared"),
+            (label_list("gone"), "'gone' is not declared"),
+            (label_list("ext_id"), "'ext_id' is not declared"),
+            (label_list("name"), "Place.name is STRING"),
+            (label_list("embs"), "Place.embs is"),
+            (json_text("j", "gone"), "'gone' is not declared"),
+            (json_text("j", "size"), "Place.size is INT64"),
+            (json_text("j", "attrs"), "Place.attrs is"),
+            (
+                IndexDefinition::FullText(full_text("f", &[])),
+                "at least one property",
+            ),
+            (
+                IndexDefinition::FullText(full_text("f", &["name", "size"])),
+                "Place.size is INT64",
+            ),
+            (
+                IndexDefinition::FullText(full_text("f", &["doc"])),
+                "JSON full-text index",
+            ),
+        ] {
+            let refused = schema.new_index_refusal(&index).expect("refused");
+            assert!(refused.contains(reason), "{refused}");
+            schema.indexes.push(index.clone());
+            assert_eq!(schema.new_index_refusal(&index), None, "{index:?}");
+            schema.indexes.clear();
+        }
+        for index in [
+            scalar("name"),
+            scalar("ext_id"),
+            scalar("attrs.width"),
+            label_list("tags"),
+            json_text("j", "doc"),
+            json_text("j", "tags"),
+            IndexDefinition::FullText(full_text("f", &["name", "tags", "gone"])),
+        ] {
+            assert_eq!(schema.new_index_refusal(&index), None, "{index:?}");
+        }
+    }
+
+    /// A property has at most one vector index, whatever the second is called.
+    #[test]
+    fn a_second_vector_index_on_a_property_is_refused_when_new() {
+        let vectors = DataType::Vector { dimensions: 4 };
+        let mut schema = schema_with(&[("a", vectors.clone()), ("b", vectors)]);
+        schema.indexes.push(vector("first", "a"));
+        let refused = schema.new_index_refusal(&vector("second", "a")).unwrap();
+        assert!(refused.contains("'first'"), "{refused}");
+        assert_eq!(schema.new_index_refusal(&vector("first", "a")), None);
+        assert_eq!(schema.new_index_refusal(&vector("second", "b")), None);
+        // A store of an earlier release may hold both.
+        schema.indexes.push(vector("second", "a"));
+        for name in ["first", "second"] {
+            assert_eq!(schema.new_index_refusal(&vector(name, "a")), None);
+        }
+    }
+
+    /// The storage engine takes one column for each of its indexes.
+    #[test]
+    fn a_full_text_index_is_built_once_for_each_property() {
+        let one = full_text("f", &["title"]);
+        assert_eq!(one.physical_indexes(), [("title", "f".to_string())]);
+        let twice = full_text("f", &["title", "title"]);
+        assert_eq!(twice.physical_indexes(), [("title", "f".to_string())]);
+        let two = full_text("f", &["title", "body"]);
+        assert_eq!(
+            two.physical_indexes(),
+            [
+                ("title", "f__title".to_string()),
+                ("body", "f__body".to_string())
+            ]
+        );
+
+        // Those names are taken then, on this label.
+        let mut schema = Schema::default();
+        schema.indexes.push(IndexDefinition::FullText(two));
+        let named = |name: &str| ScalarIndexConfig {
+            name: name.to_string(),
+            ..config("w")
+        };
+        let clash = schema.scalar_index_name_clash(&named("f__body")).unwrap();
+        assert!(clash.contains("index 'f' on Place"), "{clash}");
+        assert_eq!(schema.scalar_index_name_clash(&named("f__other")), None);
+        let elsewhere = ScalarIndexConfig {
+            label: "Other".to_string(),
+            ..named("f__body")
+        };
+        assert_eq!(schema.scalar_index_name_clash(&elsewhere), None);
+    }
+
+    /// No two indexes are stored under one name, whichever comes first, and
+    /// however the name can be read: `a__b__c` is `a` on `b__c` and `a__b` on
+    /// `c`.
+    #[test]
+    fn no_two_indexes_are_stored_under_one_name() {
+        let long = "p".repeat(300);
+        let text = |name: &str, on: &[&str]| IndexDefinition::FullText(full_text(name, on));
+        let alone = |name: &str| {
+            IndexDefinition::Scalar(ScalarIndexConfig {
+                name: name.to_string(),
+                ..config("w")
+            })
+        };
+        for (one, other) in [
+            (text("a", &["b", "c"]), alone("a__b")),
+            (text("a", &["b__c", "x"]), text("a__b", &["c", "y"])),
+            (text("a", &["b__c", "x"]), json_text("a__b__c", "doc")),
+            (text("a", &[&long, "x"]), alone(&format!("a__{long}"))),
+        ] {
+            for (first, second) in [(&one, &other), (&other, &one)] {
+                let mut schema = Schema::default();
+                assert_eq!(schema.index_name_clash(first), None, "{first:?}");
+                schema.indexes.push(first.clone());
+                let clash = schema.index_name_clash(second).expect("a clash");
+                assert!(clash.contains(first.name()), "{clash}");
+                assert_eq!(schema.index_name_clash(first), None, "again");
+            }
+        }
+        // Names that differ, if only in case or at the end of a long one.
+        for (one, other) in [
+            (text("a", &["b", "B"]), alone("a__C")),
+            (text("a", &["b", "c"]), alone("A__b")),
+            (text("a", &[&long, "x"]), alone(&format!("a__{long}p"))),
+        ] {
+            let schema = Schema {
+                indexes: vec![one],
+                ..Schema::default()
+            };
+            assert_eq!(schema.index_name_clash(&other), None, "{other:?}");
+        }
+        assert_eq!(
+            text("a", &["b", "B"]).physical_index_names(),
+            ["a__b", "a__B"]
+        );
+    }
+
+    /// The engine's own indexes keep their names; one recorded under such a
+    /// name may be declared again.
+    #[test]
+    fn a_default_index_name_is_refused() {
+        for name in DEFAULT_INDEXES {
+            let index = json_text(name, "doc");
+            let mut schema = Schema::default();
+            let clash = schema.index_name_clash(&index).expect("a clash");
+            assert!(clash.contains(name), "{clash}");
+            schema.indexes.push(index.clone());
+            assert_eq!(schema.index_name_clash(&index), None);
+        }
+    }
+
+    /// A name that an older catalog stores two indexes under belongs to one.
+    #[test]
+    fn a_stored_name_belongs_to_one_index() {
+        let schema = Schema {
+            indexes: vec![
+                IndexDefinition::FullText(full_text("a", &["b__c", "x"])),
+                IndexDefinition::FullText(full_text("a__b", &["c", "x"])),
+                json_text("a__x", "doc"),
+            ],
+            ..Schema::default()
+        };
+        let owner = |name: &str| {
+            let owner = schema.physical_index_owner("Place", name);
+            owner.map(IndexDefinition::name)
+        };
+        assert_eq!(owner("a__b__c"), Some("a"));
+        assert_eq!(owner("a__x"), Some("a__x"));
+        assert_eq!(owner("a__b__x"), Some("a__b"));
+        assert_eq!(owner("a"), None);
+        assert!(schema.physical_index_owner("Other", "a__x").is_none());
     }
 
     /// Each refusal names the property and the index kind that fits.

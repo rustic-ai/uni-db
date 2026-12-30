@@ -1,5 +1,7 @@
 # Rust and Python public API parity review
 
+> **State on 2026-12-29:** Shipped in 5.0.0.
+
 The review compares the current Rust public database/session/transaction
 facades, builders, returned data, operational configuration and cloud storage
 configuration with the Python sync/async wrappers, stubs and documentation.

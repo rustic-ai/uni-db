@@ -21,11 +21,17 @@ Construct BTIC values in Cypher with `btic('literal')`:
 
 ```cypher
 RETURN btic('1985')                     // year
+
 RETURN btic('1985-03')                  // month
+
 RETURN btic('1985-03-15')               // day
+
 RETURN btic('1985-03-15T14')            // hour
+
 RETURN btic('1985-03-15T14:30')         // minute
+
 RETURN btic('1985-03-15T14:30:00')      // second
+
 RETURN btic('1985-03-15T14:30:00.123')  // millisecond
 ```
 
@@ -33,8 +39,11 @@ RETURN btic('1985-03-15T14:30:00.123')  // millisecond
 
 ```cypher
 RETURN btic('1985-03/2024-06')    // bounded range (mixed granularities OK)
+
 RETURN btic('2020-03/')            // right-unbounded (ongoing)
+
 RETURN btic('/2024-06')            // left-unbounded (from beginning of time)
+
 RETURN btic('/')                   // fully unbounded (all time)
 ```
 
@@ -42,8 +51,11 @@ RETURN btic('/')                   // fully unbounded (all time)
 
 ```cypher
 RETURN btic('~1985')               // approximate: true value ±1 unit of granularity
+
 RETURN btic('?1985-03')             // uncertain: true value may differ significantly
+
 RETURN btic('??1985')               // unknown: stored value is best guess
+
 RETURN btic('~1985/?2024-06')       // independent certainty per bound
 ```
 
@@ -51,6 +63,7 @@ RETURN btic('~1985/?2024-06')       // independent certainty per bound
 
 ```cypher
 RETURN btic('500 BCE')              // 500 BCE (astronomical year -499)
+
 RETURN btic('~500BCE/44BCE')        // approximate range in antiquity
 ```
 
@@ -60,6 +73,7 @@ Timezones are normalized to UTC milliseconds:
 
 ```cypher
 RETURN btic('1985-03-15T14:30:00Z')       // UTC
+
 RETURN btic('1985-03-15T14:30:00+05:30')  // offset, stored as UTC
 ```
 
@@ -181,10 +195,15 @@ BTIC values support standard comparison operators using packed byte ordering:
 
 ```cypher
 MATCH (n:Event) WHERE n.period < btic('2000') RETURN n     // periods before 2000
+
 MATCH (n:Event) WHERE n.period > btic('1985') RETURN n     // periods after 1985
+
 MATCH (n:Event) WHERE n.period = btic('1990') RETURN n     // exact match
+
 MATCH (n:Event) WHERE n.period <> btic('1990') RETURN n    // not equal
+
 MATCH (n:Event) WHERE n.period <= btic('2000') RETURN n    // less than or equal
+
 MATCH (n:Event) WHERE n.period >= btic('1985') RETURN n    // greater than or equal
 ```
 
@@ -201,7 +220,7 @@ from uni_db import Btic, Value, DataType
 b = Btic("1985")                    # from literal
 b = Btic("1985-03/2024-06")         # range
 b = Btic("~1985")                   # approximate
-b = Btic.from_raw(lo_ms, hi_ms, meta)  # from raw fields
+b = Btic.from_raw(b.lo, b.hi, b.meta)  # from raw fields
 
 # Properties
 b.lo                # int: lower bound in epoch milliseconds
@@ -217,6 +236,7 @@ b.is_unbounded      # bool
 b.is_finite         # bool
 
 # Allen predicates (methods)
+a = Btic("1985-03")
 a.overlaps(b)       # bool
 a.contains(b)       # bool
 a.before(b)         # bool
@@ -224,7 +244,7 @@ a.after(b)          # bool
 a.meets(b)          # bool
 a.adjacent(b)       # bool: meets in either direction
 a.disjoint(b)       # bool
-a.contains_point(ms)  # bool: lo <= ms < hi (epoch milliseconds)
+a.contains_point(489024000000)  # bool: lo <= point < hi (epoch milliseconds)
 
 # Set operations (methods)
 a.intersection(b)   # Btic | None
@@ -247,10 +267,17 @@ dt = DataType.BTIC()
 
 ### Schema and Queries
 
+<!-- doc-run: setup
+from uni_db import Uni
+
+db = Uni.temporary()
+session = db.session()
+-->
 ```python
 # Define BTIC property
 db.schema() \
     .label("Event") \
+        .property("name", DataType.STRING()) \
         .property("when", DataType.BTIC()) \
     .apply()
 

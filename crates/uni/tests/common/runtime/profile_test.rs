@@ -505,8 +505,7 @@ async fn diag_72_set_scales_with_property_count() -> anyhow::Result<()> {
             // Read-back assertion: SET must actually apply. Catches
             // silent-no-op regressions (e.g. structural projection missing
             // → row.get(var) returns None → SET writes nothing while still
-            // reporting rows>0 / time_ms>0). See Fix-3 regression notes
-            // in /home/rohit/.claude/plans/plan-and-implement-a-valiant-flame.md.
+            // reporting rows>0 / time_ms>0).
             let verify = db
                 .session()
                 .query_with(

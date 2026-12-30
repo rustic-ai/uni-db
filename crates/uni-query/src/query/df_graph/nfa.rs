@@ -234,13 +234,17 @@ impl PathNfa {
     /// query stated.
     #[must_use]
     pub fn is_at_hop_limit(&self) -> bool {
-        let per_repetition = self
-            .transitions
+        self.transitions.len() + self.hops_per_repetition() > MAX_NFA_HOPS
+    }
+
+    /// The hops one repetition of the pattern takes: its steps for a quantified
+    /// path pattern, else 1.
+    pub fn hops_per_repetition(&self) -> usize {
+        self.transitions
             .iter()
             .map(|t| t.edge_filter_slot + 1)
             .max()
-            .unwrap_or(1);
-        self.transitions.len() + per_repetition > MAX_NFA_HOPS
+            .unwrap_or(1)
     }
 
     /// Compile a simple VLP pattern into a linear-chain NFA.

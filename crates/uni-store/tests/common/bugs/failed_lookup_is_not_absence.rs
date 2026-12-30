@@ -684,3 +684,25 @@ async fn a_fork_reports_a_failed_read_of_a_primary_snapshot() {
         "a failed read was reported as an absent snapshot: {error:#}"
     );
 }
+
+/// A damaged manifest is left out of the list of snapshots; one whose read
+/// failed may be sound, so the list fails.
+#[tokio::test]
+async fn a_failed_read_of_a_manifest_fails_the_list() {
+    use super::fault_store::FaultKind;
+    use uni_store::snapshot::manager::SnapshotManager;
+
+    let dir = TempDir::new().unwrap();
+    let manifests = dir.path().join("catalog/manifests");
+    std::fs::create_dir_all(&manifests).unwrap();
+    std::fs::write(manifests.join("damaged.json"), b"{ not a manifest").unwrap();
+    let inner: Arc<dyn ObjectStore> =
+        Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+    let fault = Arc::new(FaultStore::new(inner));
+    let snapshots = SnapshotManager::new(fault.clone());
+    assert!(snapshots.sound_snapshots().await.unwrap().is_empty());
+
+    fault.script_gets(&[FaultKind::Transient; 4]);
+    let listed = snapshots.sound_snapshots().await;
+    assert!(listed.is_err(), "{listed:?}");
+}

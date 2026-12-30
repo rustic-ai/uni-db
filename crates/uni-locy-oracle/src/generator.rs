@@ -511,7 +511,7 @@ pub fn random_program_strategy() -> impl Strategy<Value = Generated> {
                 proptest::option::of(any::<bool>()),
                 (any::<[bool; 7]>(), any::<u64>()),
                 (
-                    any::<[bool; 6]>(),
+                    any::<[bool; 7]>(),
                     proptest::option::of(any::<bool>()),
                     any::<u64>(),
                 ),
@@ -537,6 +537,7 @@ pub fn random_program_strategy() -> impl Strategy<Value = Generated> {
                         mutual_fold,
                         mutual_along,
                         rec_negation,
+                        names,
                     ],
                     nonlinear_best,
                     rec_entropy,
@@ -562,6 +563,7 @@ pub fn random_program_strategy() -> impl Strategy<Value = Generated> {
                         mutual_best,
                         mutual_fold,
                         mutual_along,
+                        names,
                         negation: rec_negation,
                         entropy: rec_entropy,
                     },
@@ -936,6 +938,7 @@ pub fn build_random_program(shape: &RandomShape) -> Generated {
                 key_count: 2,
                 criterion: 2,
                 ascending,
+                hidden: false,
             }),
         }]);
     }
@@ -2563,6 +2566,11 @@ pub struct RecursionShape {
     /// `mpa` / `mpb`: a per-path `ALONG` rule and a plain rule reading each
     /// other over the acyclic edges.
     pub mutual_along: bool,
+    /// `nea` / `pic`: `BEST BY` where a YIELD column is spelled like the
+    /// criterion but holds another value. `nea`, over two clauses, ranks by an
+    /// `ALONG` value it does not yield; `pic`, recursive, renames the one it
+    /// ranks by and yields another under its name.
+    pub names: bool,
     /// Adds `m IS NOT xcl` (nodes with `id >= cut`) to recursive clauses.
     pub negation: bool,
     /// Seeds the cut of `xcl`.
@@ -2580,6 +2588,7 @@ impl RecursionShape {
             mutual_best: false,
             mutual_fold: false,
             mutual_along: false,
+            names: false,
             negation: false,
             entropy: 0,
         }
@@ -2627,7 +2636,8 @@ fn recursion_families(
         || rec.mutual
         || rec.mutual_best
         || rec.mutual_fold
-        || rec.mutual_along;
+        || rec.mutual_along
+        || rec.names;
     let negation = rec.negation && any_family;
     if negation {
         let cut = 1 + (rec.entropy % n.max(1) as u64) as i64;
@@ -2749,6 +2759,7 @@ fn recursion_families(
                 key_count: 2,
                 criterion: 2,
                 ascending,
+                hidden: false,
             }),
             ..plain_rule(
                 "nlb",
@@ -2937,6 +2948,7 @@ fn recursion_families(
             key_count: 2,
             criterion: 2,
             ascending: true,
+            hidden: false,
         });
         strata.push(vec![
             OracleRule {
@@ -2981,6 +2993,115 @@ fn recursion_families(
                 )
             },
         ]);
+    }
+
+    if rec.names {
+        let mut nearest = Vec::new();
+        // Each node's nearest neighbour, along an edge or against it; the id
+        // decides between equal weights, so that the best row is one row.
+        for (pattern, near, far) in [
+            ("({a}:Node)-[{e}:EDGE]->({b}:Node)", 0, 1),
+            ("({b}:Node)-[{e}:EDGE]->({a}:Node)", 1, 0),
+        ] {
+            stmts.push(clause(
+                "nea",
+                pattern,
+                neg_surface("b"),
+                "ALONG {nea:r} = {e}.w * 10 + {b}.id BEST BY {nea:r} ASC",
+                vec![key_var("a"), item(false, "{b}.id", "w")],
+            ));
+            nearest.push(OracleClause {
+                base: first.to_vec(),
+                var_cols: var_cols(&[("a", near), ("b", far), ("w", 3)]),
+                neg_refs: neg_ir("b"),
+                computed: vec![
+                    Computed {
+                        factor: 10,
+                        ..sum_of("tens", &["w"])
+                    },
+                    sum_of("r", &["tens", "b"]),
+                ],
+                yield_vars: abd("r"),
+                ..OracleClause::default()
+            });
+        }
+        strata.push(vec![OracleRule {
+            best: Some(OracleBest {
+                key_count: 1,
+                criterion: 2,
+                ascending: true,
+                hidden: true,
+            }),
+            ..plain_rule(
+                "nea",
+                &[("a", ColKind::Node), ("w", ColKind::Int)],
+                1,
+                nearest,
+            )
+        }]);
+
+        let yields = || {
+            vec![
+                key_var("a"),
+                key_var("b"),
+                item(false, "{pic:d}", "t"),
+                item(false, "{b}.id", "d"),
+            ]
+        };
+        stmts.push(clause(
+            "pic",
+            "({a}:Node)-[{e}:EDGE]->({b}:Node)",
+            Vec::new(),
+            "ALONG {pic:d} = {e}.w BEST BY {pic:t} ASC",
+            yields(),
+        ));
+        let mut conj = vec![is_ref(&["m"], "pic", Some("b"))];
+        conj.extend(neg_surface("m"));
+        stmts.push(clause(
+            "pic",
+            "({a}:Node)-[{e}:EDGE]->({m}:Node)",
+            conj,
+            "ALONG {pic:d} = prev.{pic:t} + {e}.w BEST BY {pic:t} ASC",
+            yields(),
+        ));
+        let row = || ["a", "b", "t", "b"].map(str::to_string).to_vec();
+        strata.push(vec![OracleRule {
+            best: Some(OracleBest {
+                key_count: 2,
+                criterion: 2,
+                ascending: true,
+                hidden: false,
+            }),
+            ..plain_rule(
+                "pic",
+                &[
+                    ("a", ColKind::Node),
+                    ("b", ColKind::Node),
+                    ("t", ColKind::Int),
+                    ("d", ColKind::Int),
+                ],
+                2,
+                vec![
+                    OracleClause {
+                        base: first.to_vec(),
+                        var_cols: edge_cols("a", "b"),
+                        computed: vec![sum_of("t", &["w"])],
+                        yield_vars: row(),
+                        ..OracleClause::default()
+                    },
+                    OracleClause {
+                        base: first.to_vec(),
+                        var_cols: edge_cols("a", "m"),
+                        pos_refs: vec![isref("pic", &["m"], Some("b"))],
+                        neg_refs: neg_ir("m"),
+                        prev_reads: vec![ColumnRead::new("t", "p")],
+                        computed: vec![sum_of("t", &["p", "w"])],
+                        yield_vars: row(),
+                        ..OracleClause::default()
+                    },
+                ],
+            )
+        }]);
     }
 
     if rec.mutual_fold {
@@ -3508,6 +3629,8 @@ mod tests {
         for rule in g.oracle_rules.strata.iter().flatten() {
             let clauses = &surface[rule.name.as_str()];
             assert_eq!(clauses.len(), rule.clauses.len(), "{}", rule.name);
+            // The oracle yields a criterion that is no column, too.
+            let width = |columns| rule.best.map_or(columns, |best| best.width(columns));
             for (s, o) in clauses.iter().zip(&rule.clauses) {
                 let mut pos: Vec<&str> = s
                     .refs()
@@ -3530,7 +3653,8 @@ mod tests {
                     v.sort_unstable();
                 }
                 assert_eq!((pos, neg), (opos, oneg), "{}", rule.name);
-                assert_eq!(s.yields.len(), o.yield_vars.len().max(s.yields.len()));
+                let yields = width(s.yields.len());
+                assert_eq!(yields, o.yield_vars.len().max(yields), "{}", rule.name);
             }
         }
     }

@@ -10,6 +10,7 @@
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::{Algorithm, on_growing_stack};
 use crate::algo::interrupt::checkpoint;
+use crate::algo::projection::Side;
 use std::collections::HashSet;
 use uni_common::core::id::Vid;
 
@@ -59,21 +60,9 @@ impl Algorithm for MaximalCliques {
 
         let mut adj = vec![HashSet::new(); n];
         for u in 0..n {
-            for &v_u32 in graph.out_neighbors(u as u32) {
-                let v = v_u32 as usize;
-                if u != v {
-                    adj[u].insert(v);
-                    adj[v].insert(u);
-                }
-            }
-            if graph.has_reverse() {
-                for &v_u32 in graph.in_neighbors(u as u32) {
-                    let v = v_u32 as usize;
-                    if u != v {
-                        adj[u].insert(v);
-                        adj[v].insert(u);
-                    }
-                }
+            for v in graph.simple_neighbors(u as u32, Side::Both) {
+                adj[u].insert(v as usize);
+                adj[v as usize].insert(u);
             }
         }
 

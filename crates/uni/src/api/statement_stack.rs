@@ -156,22 +156,22 @@ pub(crate) fn run_statement<T>(
     }
 }
 
-/// [`run_statement`] for a Locy program.
+/// [`run_statement`] for a Locy program, with `stack` bytes of stack.
+///
+/// That is what its text needs ([`stack_for_locy`]) or, if more, what the
+/// registered rules need that are merged into it.
 ///
 /// # Errors
 ///
 /// As [`run_statement`].
 pub(crate) fn run_program<T>(
-    program: &str,
+    stack: usize,
     params: &HashMap<String, Value>,
     limits: Arc<StatementLimits>,
     work: impl Future<Output = Result<T>>,
 ) -> impl Future<Output = Result<T>> {
     let checked = check_params(params);
-    let work = on_stack(
-        stack_for_locy(program),
-        Box::pin(Limited::new(work, limits)),
-    );
+    let work = on_stack(stack, Box::pin(Limited::new(work, limits)));
     async move {
         checked?;
         work.await

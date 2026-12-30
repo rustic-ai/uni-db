@@ -183,7 +183,7 @@ pub mod xervo {
 }
 
 pub mod locy {
-    pub use crate::api::impl_locy::LocyEngine;
+    pub use crate::api::impl_locy::{LocyEngine, is_compile_error};
     pub use crate::api::locy_result::{LocyExplainOutput, LocyProfileOutput, LocyResult};
     pub use uni_cypher::locy_ast::LocyProgram;
     pub use uni_cypher::{ParseError, parse_locy};

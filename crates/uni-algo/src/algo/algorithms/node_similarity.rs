@@ -5,9 +5,9 @@
 
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::Algorithm;
+use crate::algo::projection::Side;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use std::sync::Mutex;
 use uni_common::core::id::Vid;
 
 pub struct NodeSimilarity;
@@ -60,84 +60,58 @@ impl Algorithm for NodeSimilarity {
             };
         }
 
-        // We compute similarity based on OUTGOING neighbors.
-        // Two nodes are similar if they point to the same targets.
-        // Intersection is computed by iterating over TARGETS and looking at their INCOMING neighbors.
+        // Two nodes are similar if they point to the same targets. The shared
+        // targets of `u` with every other node are counted by going from each
+        // target of `u` back to the nodes that point to it: O(V * D * D_in).
+        // Both ways are over sets, so that two edges to one target are one.
+        let neighbors_on = |side| -> Vec<Vec<u32>> {
+            (0..n as u32)
+                .into_par_iter()
+                .map(|slot| graph.simple_neighbors(slot, side))
+                .collect()
+        };
+        let targets = neighbors_on(Side::Out);
+        let sources = neighbors_on(Side::In);
 
-        // Map (u, v) -> intersection_count
-        // Using partitioned approach to allow parallelism and reduce contention?
-        // Or just straightforward MapReduce.
-
-        // Naive approach: Map<(u32, u32), u32> can become huge.
-        // Better: Process per-node?
-        // No, processing by target is efficient for intersection.
-
-        // Let's implement a chunked approach or simple parallel accumulation if memory permits.
-        // Given we are in-memory, we assume we can fit `E * avg_degree` roughly?
-        // Let's use a concurrent map (DashMap would be good, but we use Mutex<HashMap> for std).
-
-        // Optimization: iterate source nodes `u`. For each `u`, collect neighbors `N(u)`.
-        // Then for each `n` in `N(u)`, find other `v` in `in_neighbors(n)`.
-        // Accumulate `intersection[v]`.
-        // Compute similarity for `u` vs all `v`. Keep TopK for `u`.
-
-        // This is O(V * D * D_in).
-
-        let mut results = Vec::new();
-        let results_mutex = Mutex::new(&mut results);
-
-        (0..n as u32).into_par_iter().for_each(|u| {
-            let u_out = graph.out_neighbors(u);
-            let degree_u = u_out.len() as f64;
-
-            if degree_u == 0.0 {
-                return;
-            }
-
-            let mut intersections: FxHashMap<u32, u32> = FxHashMap::default();
-
-            for &target in u_out {
-                for &v in graph.in_neighbors(target) {
-                    if v != u {
-                        *intersections.entry(v).or_insert(0) += 1;
+        let rows: Vec<Vec<(Vid, Vid, f64)>> = (0..n as u32)
+            .into_par_iter()
+            .map(|u| {
+                let degree_u = targets[u as usize].len() as f64;
+                let mut intersections: FxHashMap<u32, u32> = FxHashMap::default();
+                for &target in &targets[u as usize] {
+                    for &v in &sources[target as usize] {
+                        if v != u {
+                            *intersections.entry(v).or_insert(0) += 1;
+                        }
                     }
                 }
-            }
 
-            let mut local_results = Vec::new();
-
-            for (v, count) in intersections {
-                let degree_v = graph.out_degree(v) as f64;
-                let overlap = count as f64;
-
-                let score = match config.similarity_metric {
-                    SimilarityMetric::Jaccard => overlap / (degree_u + degree_v - overlap),
-                    SimilarityMetric::Overlap => overlap / f64::min(degree_u, degree_v),
-                    SimilarityMetric::Cosine => overlap / (degree_u * degree_v).sqrt(),
-                };
-
-                if score >= config.similarity_cutoff {
-                    local_results.push((v, score));
-                }
-            }
-
-            // Top K
-            local_results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-            local_results.truncate(config.top_k);
-
-            if !local_results.is_empty() {
-                let mut guard = results_mutex
-                    .lock()
-                    .expect("Results mutex poisoned - a thread panicked while holding it");
-                let u_vid = graph.to_vid(u);
-                for (v, score) in local_results {
-                    guard.push((u_vid, graph.to_vid(v), score));
-                }
-            }
-        });
+                let mut similar: Vec<(u32, f64)> = intersections
+                    .into_iter()
+                    .filter_map(|(v, count)| {
+                        let degree_v = targets[v as usize].len() as f64;
+                        let overlap = f64::from(count);
+                        let score = match config.similarity_metric {
+                            SimilarityMetric::Jaccard => overlap / (degree_u + degree_v - overlap),
+                            SimilarityMetric::Overlap => overlap / f64::min(degree_u, degree_v),
+                            SimilarityMetric::Cosine => overlap / (degree_u * degree_v).sqrt(),
+                        };
+                        (score >= config.similarity_cutoff).then_some((v, score))
+                    })
+                    .collect();
+                // The order of the slots decides between equal scores, so that
+                // the same `top_k` are kept in every run.
+                similar.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                similar.truncate(config.top_k);
+                similar
+                    .into_iter()
+                    .map(|(v, score)| (graph.to_vid(u), graph.to_vid(v), score))
+                    .collect()
+            })
+            .collect();
 
         NodeSimilarityResult {
-            similar_pairs: results,
+            similar_pairs: rows.into_iter().flatten().collect(),
         }
     }
 }

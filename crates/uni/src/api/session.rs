@@ -23,9 +23,9 @@ use crate::api::impl_locy::LocyRuleRegistry;
 use crate::api::impl_query::{CancelScope, ExecuteStartHooks, QueryOverrides};
 use crate::api::locy_result::LocyResult;
 use crate::api::retry::RetryOptions;
-use crate::api::statement::{CacheUse, StatementRun};
+use crate::api::statement::{CacheUse, SessionParams, StatementRun};
 use crate::api::statement_hooks::{Observation, StatementObserver};
-use crate::api::statement_stack::stack_for;
+use crate::api::statement_stack::{stack_for, stack_for_locy};
 use crate::api::transaction::{IsolationLevel, Transaction};
 use uni_common::{Result, UniError, Value};
 use uni_query::{ExecuteResult, ExplainOutput, ProfileOutput, QueryCursor, QueryResult, Row};
@@ -179,7 +179,7 @@ impl SessionCancelHandle {
 /// let session = db.session();
 /// session.params().set("tenant", 42);
 ///
-/// let rows = session.query("MATCH (n) WHERE n.tenant = $tenant RETURN n").await?;
+/// let rows = session.query("MATCH (n) WHERE n.tenant = $session.tenant RETURN n").await?;
 ///
 /// // Transactions for writes
 /// let tx = session.tx().await?;
@@ -199,7 +199,8 @@ pub struct Session {
     /// `tx()` is gated when this is `Some`.
     pub(crate) fork_scope: Option<Arc<uni_store::fork::ForkScope>>,
     id: String,
-    params: Arc<std::sync::RwLock<HashMap<String, Value>>>,
+    /// What its statements, and those of its transactions, read as `$session`.
+    params: SessionParams,
     rule_registry: Arc<std::sync::RwLock<LocyRuleRegistry>>,
     /// Per-session plugin registry — fresh-empty per `Session::new` /
     /// `new_forked`, shared across `Clone` (M8 follow-up F1).
@@ -272,7 +273,7 @@ impl Session {
             original_db: None,
             fork_scope,
             id: Uuid::new_v4().to_string(),
-            params: Arc::new(std::sync::RwLock::new(params)),
+            params: SessionParams::new(params),
             rule_registry: Arc::new(std::sync::RwLock::new(rule_registry)),
             session_plugin_registry: Arc::new(uni_plugin::PluginRegistry::new()),
             active_write_guard: Arc::new(AtomicBool::new(false)),
@@ -526,7 +527,7 @@ impl Session {
             });
         }
         self.authorize(cypher)?;
-        let params = self.merge_params(HashMap::new());
+        let params = self.params.bind(HashMap::new())?;
         let observation = self.observer().start(cypher, QueryType::Cypher, &params)?;
         let run = StatementRun {
             read_only: false,
@@ -775,9 +776,38 @@ impl Session {
     // ── Scoped Parameters ─────────────────────────────────────────────
 
     /// Access the session-scoped parameter store.
+    ///
+    /// Every statement of this session reads a parameter set here as
+    /// `$session.<key>`: queries, cursors, profiles, prepared statements and
+    /// Locy programs, on the session and in its transactions. A statement sees
+    /// the values set when it starts, so a transaction or a prepared statement
+    /// also sees a change made after it was opened or prepared. Fixing the
+    /// values for a transaction is up to the caller: bind them as ordinary
+    /// parameters.
+    ///
+    /// A map bound to one statement as `session` wins over these values, key
+    /// by key. Any other value bound as `session` is refused with
+    /// [`UniError::InvalidArgument`] while the session has parameters.
+    ///
+    /// A clone starts with a copy of the values, a fork with none.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use uni_db::Uni;
+    /// # async fn example(db: &Uni) -> uni_db::Result<()> {
+    /// let session = db.session();
+    /// session.params().set("tenant", "acme");
+    ///
+    /// let tx = session.tx().await?;
+    /// tx.execute("CREATE (:Doc {tenant: $session.tenant})").await?;
+    /// tx.commit().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn params(&self) -> Params<'_> {
         Params {
-            store: &self.params,
+            store: self.params.store(),
         }
     }
 
@@ -790,7 +820,7 @@ impl Session {
     /// changes.
     #[instrument(skip(self), fields(session_id = %self.id))]
     pub async fn query(&self, cypher: &str) -> Result<QueryResult> {
-        let params = self.merge_params(HashMap::new());
+        let params = self.params.bind(HashMap::new())?;
         let observation = self.start_statement(cypher, &params)?;
         let result = self.run_cached(cypher, params).await;
         observation.finish(result)
@@ -930,38 +960,41 @@ impl Session {
         program: &str,
         config: &uni_locy::LocyConfig,
     ) -> Result<uni_locy::CompiledProgram> {
-        let ast = uni_cypher::parse_locy(program).map_err(|e| UniError::Parse {
-            message: format!("LocyParseError: {e}"),
-            position: None,
-            line: None,
-            column: None,
-            context: None,
-        })?;
-        let registry = self.rule_registry.read().unwrap();
-        let external_names: Vec<String> = registry.rules.keys().cloned().collect();
-        let modules = registry.modules.clone();
-        drop(registry);
+        // To parse, compile and drop the syntax tree.
+        uni_query::deep_stack::run(stack_for_locy(program), || {
+            let ast = uni_cypher::parse_locy(program).map_err(|e| UniError::Parse {
+                message: format!("LocyParseError: {e}"),
+                position: None,
+                line: None,
+                column: None,
+                context: None,
+            })?;
+            let registry = self.rule_registry.read().unwrap();
+            let external_names: Vec<String> = registry.rules.keys().cloned().collect();
+            let modules = registry.modules.clone();
+            drop(registry);
 
-        // The oracles read the session's plugin context explicitly rather
-        // than from the task-local: `LocyBuilder::run` installs that scope but
-        // `explain()` compiles outside it, and a task-local would make
-        // `explain()` reject a program `run()` accepts.
-        let plugins = self.plugin_context();
-        let oracle = |name: &str| plugins.locy_monotonicity(name);
-        let direction = |name: &str| plugins.locy_direction(name);
-        let aggregate = |name: &str| plugins.is_plugin_aggregate(name);
-        uni_locy::compile_with_oracles_and_config(
-            &ast,
-            &modules,
-            &external_names,
-            config,
-            &oracle,
-            &direction,
-            &aggregate,
-        )
-        .map_err(|e| UniError::Query {
-            message: format!("LocyCompileError: {e}"),
-            query: None,
+            // The oracles read the session's plugin context explicitly rather
+            // than from the task-local: `LocyBuilder::run` installs that scope but
+            // `explain()` compiles outside it, and a task-local would make
+            // `explain()` reject a program `run()` accepts.
+            let plugins = self.plugin_context();
+            let oracle = |name: &str| plugins.locy_monotonicity(name);
+            let direction = |name: &str| plugins.locy_direction(name);
+            let aggregate = |name: &str| plugins.is_plugin_aggregate(name);
+            uni_locy::compile_with_oracles_and_config(
+                &ast,
+                &modules,
+                &external_names,
+                config,
+                &oracle,
+                &direction,
+                &aggregate,
+            )
+            .map_err(|e| UniError::Query {
+                message: format!("LocyCompileError: {e}"),
+                query: None,
+            })
         })
     }
 
@@ -1403,6 +1436,7 @@ impl Session {
             self.hooks.values().cloned().collect(),
             self.id.clone(),
             Arc::clone(&self.metrics_inner),
+            self.params.clone(),
         )
     }
 
@@ -1577,36 +1611,11 @@ impl Session {
     pub(crate) fn active_write_guard(&self) -> &Arc<AtomicBool> {
         &self.active_write_guard
     }
-
-    /// Merge session params with per-query params (per-query takes precedence).
-    pub(crate) fn merge_params(
-        &self,
-        mut query_params: HashMap<String, Value>,
-    ) -> HashMap<String, Value> {
-        let session_params = self.params.read().unwrap();
-        if !session_params.is_empty() {
-            let session_map: HashMap<String, Value> = session_params.clone();
-            if let Some(Value::Map(existing)) = query_params.get_mut("session") {
-                for (k, v) in session_map {
-                    existing.entry(k).or_insert(v);
-                }
-            } else {
-                query_params.insert("session".to_string(), Value::Map(session_map));
-            }
-        }
-        detached_params(query_params)
-    }
-}
-
-/// `params` as a caller may bind them: a node, relationship or path among
-/// them is the map of its fields ([`Value::detached`]).
-pub(crate) fn detached_params(params: HashMap<String, Value>) -> HashMap<String, Value> {
-    params.into_iter().map(|(k, v)| (k, v.detached())).collect()
 }
 
 /// Facade for session-scoped parameters.
 ///
-/// Obtained via `session.params()`.
+/// Obtained via [`Session::params`], which says who reads them.
 pub struct Params<'a> {
     store: &'a Arc<std::sync::RwLock<HashMap<String, Value>>>,
 }
@@ -1699,7 +1708,7 @@ impl<'a> QueryBuilder<'a> {
     /// Uses the session's transparent plan cache when no custom timeout or
     /// memory limit is set.
     pub async fn fetch_all(self) -> Result<QueryResult> {
-        let params = self.session.merge_params(self.params);
+        let params = self.session.params.bind(self.params)?;
         let observation = self.session.start_statement(&self.cypher, &params)?;
         let has_overrides = self.timeout.is_some()
             || self.max_memory.is_some()
@@ -1727,7 +1736,7 @@ impl<'a> QueryBuilder<'a> {
 
     /// Execute the query and return a cursor for streaming results.
     pub async fn cursor(self) -> Result<QueryCursor> {
-        let params = self.session.merge_params(self.params);
+        let params = self.session.params.bind(self.params)?;
         let observation = self.session.start_statement(&self.cypher, &params)?;
         let run = self.session.statement_run(
             &self.cypher,
@@ -1747,7 +1756,7 @@ impl<'a> QueryBuilder<'a> {
         // A policy sees an `.explain()` under the verbs of the statement, as it
         // does `EXPLAIN …` text. Explaining a write is a read, though: the plan
         // is described and never runs.
-        let params = self.session.merge_params(self.params);
+        let params = self.session.params.bind(self.params)?;
         let observation = self.session.start_statement(&self.cypher, &params)?;
         let run = StatementRun {
             read_only: false,
@@ -1769,7 +1778,7 @@ impl<'a> QueryBuilder<'a> {
     /// `max_memory`, the cancellation token and the session's own
     /// cancellation scope all apply.
     pub async fn profile(self) -> Result<(QueryResult, ProfileOutput)> {
-        let params = self.session.merge_params(self.params);
+        let params = self.session.params.bind(self.params)?;
         let observation = self.session.start_statement(&self.cypher, &params)?;
         let run = self.session.statement_run(
             &self.cypher,
@@ -1828,7 +1837,7 @@ impl Clone for Session {
             original_db: self.original_db.clone(),
             fork_scope: self.fork_scope.clone(),
             id: Uuid::new_v4().to_string(),
-            params: Arc::new(std::sync::RwLock::new(self.params.read().unwrap().clone())),
+            params: self.params.copied(),
             rule_registry: Arc::new(std::sync::RwLock::new(
                 self.rule_registry.read().unwrap().clone(),
             )),

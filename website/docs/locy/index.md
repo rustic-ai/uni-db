@@ -29,9 +29,13 @@ Locy is Uni's logic programming layer: **Logic + Cypher**. It extends OpenCypher
 
 ## Locy vs Plain Cypher
 
-Use plain Cypher when you need direct reads/writes on existing graph state. Use Locy when you need:
+Use plain Cypher when you need direct reads/writes on existing graph state. Its variable-length
+patterns and `shortestPath` answer many path questions, too. Use Locy when you need:
 
-- Recursive closure and fixed-point reasoning.
+- Recursive closure and fixed-point reasoning: a rule that refers to itself, or two that refer to
+  each other, with a condition or an aggregate at every step (ownership above 50 percent, a bill
+  of materials).
+- A named definition that several queries and rules share.
 - Explainable inferred facts.
 - What-if analysis with rollback boundaries.
 - Suggested single edits (one edge or property change, each validated) that satisfy or prevent outcomes.

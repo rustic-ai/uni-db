@@ -2,8 +2,7 @@
 
 This document describes how Uni transforms Cypher queries into optimized physical execution plans. The query planner is responsible for parsing, semantic analysis, optimization, and code generation.
 
-!!! note "Design Model"
-    This document describes the **design model** behind Uni's query planning pipeline. The six-phase flow (parse → rewrite → analyze → plan → optimize → execute) and the optimization principles (predicate pushdown, projection pushdown, limit pushdown, scan-to-index) are accurate. `LogicalPlan` (in `crates/uni-query/src/query/planner.rs`) is real and is shown below as it is; `HybridPhysicalPlanner` (`df_planner.rs`) lowers it to DataFusion `ExecutionPlan`s, which DataFusion executes. Other listings on this page, such as the AST, are abridged illustrations, not literal source code.
+The parser and the AST are in `crates/uni-cypher`, the logical planner in `crates/uni-query/src/query/planner.rs`, and the physical planner, `HybridPhysicalPlanner`, in `df_planner.rs`. DataFusion executes the plan. Listings on this page are abridged: the real types have more variants and fields.
 
 ## Planning Pipeline Overview
 
@@ -12,12 +11,11 @@ flowchart TB
     Query["Cypher Query"]
     Parser["Parser<br/><i>Cypher → AST</i>"]
     Rewriter["Rewriter<br/><i>Function → Predicate<br/>(compile-time optimization)</i>"]
-    Analyzer["Analyzer<br/><i>AST → Logical Plan<br/>(with type resolution)</i>"]
-    Optimizer["Optimizer<br/><i>Logical Plan → Optimized Logical Plan</i>"]
+    Planner["QueryPlanner<br/><i>AST → Logical Plan<br/>(names and types checked,<br/>predicates placed)</i>"]
     PhysicalPlanner["Physical Planner<br/><i>Logical Plan → Physical Plan</i>"]
     Executor["Executor<br/><i>Physical Plan → Results</i>"]
 
-    Query --> Parser --> Rewriter --> Analyzer --> Optimizer --> PhysicalPlanner --> Executor
+    Query --> Parser --> Rewriter --> Planner --> PhysicalPlanner --> Executor
 ```
 
 ---
@@ -32,103 +30,82 @@ Uni's parser is a [pest](https://pest.rs) PEG grammar — `crates/uni-cypher/src
 
 ### AST Structure
 
+The types are in `crates/uni-cypher/src/ast.rs`:
+
 ```rust
-pub enum Statement {
-    /// READ queries
-    Query(QueryStatement),
-
-    /// WRITE queries
-    Create(CreateStatement),
-
-    /// DDL
-    CreateIndex(CreateIndexStatement),
-    DropIndex(String),
-
-    /// Procedures
-    Call(CallStatement),
+pub enum Query {
+    Single(Statement),
+    Union { left: Box<Query>, right: Box<Query>, all: bool },
+    Schema(Box<SchemaCommand>),
+    Explain(Box<Query>),
+    /// VERSION / TIMESTAMP AS OF
+    TimeTravel { query: Box<Query>, spec: TimeTravelSpec },
 }
 
-pub struct QueryStatement {
-    pub match_clause: Option<MatchClause>,
-    pub where_clause: Option<Expression>,
-    pub with_clause: Option<WithClause>,
-    pub return_clause: ReturnClause,
-    pub order_by: Option<Vec<OrderByItem>>,
-    pub skip: Option<Expression>,
-    pub limit: Option<Expression>,
+/// A statement is its clauses in the order they are written.
+pub struct Statement {
+    pub clauses: Vec<Clause>,
+}
+
+pub enum Clause {
+    Match(MatchClause), Create(CreateClause), Merge(MergeClause),
+    With(WithClause), WithRecursive(WithRecursiveClause), Unwind(UnwindClause),
+    Return(ReturnClause), Delete(DeleteClause), Set(SetClause),
+    Remove(RemoveClause), Call(CallClause), Foreach(ForeachClause),
 }
 
 pub struct MatchClause {
-    pub patterns: Vec<Pattern>,
     pub optional: bool,
+    pub pattern: Pattern,
+    pub where_clause: Option<Expr>,
+    pub for_update: bool,
 }
 
 pub struct Pattern {
-    pub elements: Vec<PatternElement>,
-}
-
-pub enum PatternElement {
-    Node(NodePattern),
-    Relationship(RelationshipPattern),
+    pub paths: Vec<PathPattern>,
 }
 
 pub struct NodePattern {
     pub variable: Option<String>,
-    pub labels: Vec<String>,
-    pub properties: Option<HashMap<String, Expression>>,
-}
-
-pub struct RelationshipPattern {
-    pub variable: Option<String>,
-    pub types: Vec<String>,
-    pub direction: Direction,
-    pub properties: Option<HashMap<String, Expression>>,
-    pub length: Option<PathLength>,
+    pub labels: LabelExpr,
+    pub properties: Option<Expr>,
+    pub where_clause: Option<Expr>,
 }
 ```
 
 ### Example Parse
 
+<!-- doc-run: setup
+import uni_db
+
+db = uni_db.Uni.in_memory()
+session = db.session()
+with session.tx() as tx:
+    tx.execute("CREATE (:Paper {title: 'A', year: 2021})-[:CITES]->(:Paper {title: 'B', year: 2019})")
+    tx.commit()
+-->
+<!-- doc-run: cypher -->
 ```cypher
 MATCH (p:Paper)-[:CITES]->(cited:Paper)
 WHERE p.year > 2020
 RETURN p.title, cited.title
 ```
 
-Parses to:
+is a `Statement` of two clauses:
 
 ```
-QueryStatement {
-  match_clause: MatchClause {
-    patterns: [
-      Pattern {
-        elements: [
-          Node { variable: "p", labels: ["Paper"], properties: None },
-          Relationship { variable: None, types: ["CITES"], direction: Outgoing },
-          Node { variable: "cited", labels: ["Paper"], properties: None }
-        ]
-      }
-    ]
-  },
-  where_clause: BinaryOp {
-    left: PropertyAccess { variable: "p", property: "year" },
-    op: GreaterThan,
-    right: Literal(2020)
-  },
-  return_clause: ReturnClause {
-    items: [
-      PropertyAccess { variable: "p", property: "title" },
-      PropertyAccess { variable: "cited", property: "title" }
-    ]
-  }
-}
+Match
+  pattern: (p:Paper)  -[:CITES]->  (cited:Paper)
+  where_clause: BinaryOp { left: Property(Variable("p"), "year"), op: Gt, right: Literal(Integer(2020)) }
+Return
+  items: Property(Variable("p"), "title"), Property(Variable("cited"), "title")
 ```
 
 ---
 
 ## Phase 2: Query Rewriting
 
-Before semantic analysis and logical planning, Uni applies compile-time query rewrites to transform function calls into equivalent predicate expressions. This enables predicate pushdown to storage and eliminates runtime function evaluation overhead.
+Before semantic analysis and logical planning, Uni applies compile-time query rewrites to transform function calls into equivalent predicate expressions.
 
 ### Rewriter Architecture
 
@@ -177,10 +154,7 @@ WHERE e.start <= datetime('2021-06-15')
 RETURN c.name
 ```
 
-The rewritten form enables:
-- Predicate pushdown to Lance/DataFusion
-- Index utilization on `start` and `end` columns
-- Storage-level filtering before materialization
+The comparisons run over whole Arrow columns. On a relationship, as here, a filter above the traversal applies them: relationship predicates are not pushed to storage and relationship properties have no index. On a node they can be pushed into the scan and served by a scalar index.
 
 ### Built-in Rewrites
 
@@ -196,108 +170,9 @@ See [Query Rewriting](query-rewriting.md) for detailed documentation.
 
 ## Phase 3: Semantic Analysis
 
-The analyzer resolves types, validates schemas, and builds a logical plan.
+There is no separate analyzer. `QueryPlanner` walks the clauses in order and keeps the variables in scope, each a `VariableInfo` with its name and kind (node, relationship, path or scalar). While it builds the plan it refuses what cannot run: a name that is not in scope, a name used as two kinds, a wrong number of arguments, an aggregate where none is allowed.
 
-### Scope Management
-
-```rust
-pub struct Analyzer {
-    /// Schema for type resolution
-    schema: Arc<SchemaManager>,
-
-    /// Variable scope stack
-    scopes: Vec<Scope>,
-}
-
-pub struct Scope {
-    /// Variables in scope: name → (type, label/edge_type)
-    variables: HashMap<String, VariableBinding>,
-}
-
-pub struct VariableBinding {
-    /// Variable type (Node, Relationship, Property)
-    var_type: VariableType,
-
-    /// Label ID (for nodes) or edge type ID (for relationships)
-    type_id: Option<TypeId>,
-
-    /// Property schema
-    properties: Option<Arc<PropertySchema>>,
-}
-
-impl Analyzer {
-    fn analyze_node_pattern(&mut self, pattern: &NodePattern) -> Result<LogicalNode> {
-        // Resolve label to schema
-        let label_id = if let Some(label) = pattern.labels.first() {
-            Some(self.schema.get_label_id(label)?)
-        } else {
-            None
-        };
-
-        // Register variable in scope
-        if let Some(var) = &pattern.variable {
-            self.current_scope().bind_variable(
-                var.clone(),
-                VariableBinding {
-                    var_type: VariableType::Node,
-                    type_id: label_id.map(TypeId::Label),
-                    properties: label_id.and_then(|id| self.schema.get_properties(id)),
-                }
-            );
-        }
-
-        Ok(LogicalNode { label_id, variable: pattern.variable.clone() })
-    }
-}
-```
-
-### Type Inference
-
-```rust
-impl Analyzer {
-    fn infer_expression_type(&self, expr: &Expression) -> Result<DataType> {
-        match expr {
-            Expression::Literal(lit) => Ok(lit.data_type()),
-
-            Expression::PropertyAccess { variable, property } => {
-                let binding = self.resolve_variable(variable)?;
-                let prop_schema = binding.properties
-                    .ok_or(UnknownProperty(property.clone()))?;
-                prop_schema.get_type(property)
-                    .ok_or(UnknownProperty(property.clone()))
-            }
-
-            Expression::BinaryOp { left, op, right } => {
-                let left_type = self.infer_expression_type(left)?;
-                let right_type = self.infer_expression_type(right)?;
-
-                match op {
-                    // Comparison operators return boolean
-                    Op::Eq | Op::Lt | Op::Gt | Op::Lte | Op::Gte | Op::Neq => {
-                        Ok(DataType::Boolean)
-                    }
-                    // Arithmetic operators preserve type
-                    Op::Add | Op::Sub | Op::Mul | Op::Div => {
-                        self.common_numeric_type(&left_type, &right_type)
-                    }
-                    // Boolean operators require boolean
-                    Op::And | Op::Or => {
-                        if left_type == DataType::Boolean && right_type == DataType::Boolean {
-                            Ok(DataType::Boolean)
-                        } else {
-                            Err(TypeMismatch("boolean", left_type))
-                        }
-                    }
-                }
-            }
-
-            Expression::FunctionCall { name, args } => {
-                self.infer_function_return_type(name, args)
-            }
-        }
-    }
-}
-```
+Types come from the schema where a property is declared. A property that is not declared has no type until its value is read: it is a Cypher value, and an operator that cannot take it fails for that row.
 
 ---
 
@@ -415,15 +290,6 @@ Limit(10)
 ---
 
 ## Phase 5: Optimization and Physical Planning
-
-!!! warning "This chapter previously described an optimizer that does not exist"
-    Earlier revisions documented `QueryOptimizer`, `OptimizationRule`,
-    `PredicatePushdown`, `ProjectionPushdown`, `ScanToIndex`, `LimitPushdown`,
-    `JoinReorder`, `CostEstimator`, `TableStatistics`, `ColumnStatistics`, a
-    `PhysicalPlan` enum with ten variants, and `PlannerConfig`. **None of those
-    types exists anywhere in the workspace**, and none ever did — they were not
-    a removed design, they were invented. They are deleted here rather than
-    reworded, because an absent chapter is more useful than a fictional one.
 
 Uni does not implement a cost-based optimizer, and it does not run DataFusion's
 optimizer either. The Cypher and Locy front-ends lower into Uni's own logical

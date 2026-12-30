@@ -71,7 +71,7 @@ RETURN node.text, score
 | `nprobes` | all IVF families | How many IVF partitions to probe |
 | `ef_search` | HNSW families | Search beam width |
 
-**Since 3.5 a product-quantized index (IVF-PQ, HNSW-PQ) applies a `refine_factor` by default**, derived
+**Since 4.0 a product-quantized index (IVF-PQ, HNSW-PQ) applies a `refine_factor` by default**, derived
 from its compression ratio (scalar and RaBitQ indexes get none, except in a multi-vector search, which
 refines by 12 over any index type since 7.0); pass one explicitly to tune, or `refine_factor: 1` to
 opt out. The reason it exists: IVF-PQ is the *default* algorithm and stores lossy
@@ -92,7 +92,7 @@ Raising `nprobes` alone does not help — recall is flat from 64 to 128, because
 the ceiling is quantization precision, not search breadth. With the default in
 place that `nprobes=64` cell measures **0.978**.
 
-`sub_vectors` is also dimension-aware since 3.5: it was a fixed 16, which
+`sub_vectors` is also dimension-aware since 4.0: it was a fixed 16, which
 compressed 192x at 768-d and 384x at 1536-d. It now targets ~32x by picking the
 smallest divisor of `dim` at or above `dim/8` (768-d -> 96), and never fewer than
 16 or, if smaller, `dim`. An explicit value that does not divide `dim` is refused.
@@ -218,6 +218,7 @@ A per-row expression for `WHERE`, `RETURN`, `ORDER BY`, and Locy rule bodies. Sc
 | String property (with FTS index) | String literal | **FTS** | BM25 score normalized via `score / (score + fts_k)` |
 | Sparse-vector property | Sparse vector (or `{indices, values}` map) | **Sparse** | Dot product per row (unbounded, not normalized) |
 | `LIST<VECTOR(N)>` property (multi-vector) | List of vectors | **MultiVector** | MaxSim per row: each query vector's best match, summed |
+| Vector literal | Vector literal | **Vector** | One comparison; no index and no property needed |
 
 Metric is resolved from the vector index at compile time. Defaults to cosine if no index found.
 
@@ -437,7 +438,7 @@ RETURN vid, score, vector_score, fts_score, sparse_score
 ORDER BY score DESC
 ```
 
-**Prerequisites:** Hybrid search requires both a vector index (with embedding config) and a fulltext index on the respective properties. The 3-way form additionally needs a sparse index on the `sparse:` property.
+**Prerequisites:** Hybrid search requires both a vector index and a fulltext index on the respective properties. The vector index needs an embedding config only when the procedure is to embed the query text itself; a `query_vector` works without one. The 3-way form additionally needs a sparse index on the `sparse:` property.
 
 ---
 
@@ -609,6 +610,11 @@ db.schema()
 
 ### Python API
 
+<!-- doc-run: setup
+from uni_db import Uni
+
+db = Uni.temporary()
+-->
 ```python
 db.schema() \
     .label("Document") \
@@ -632,7 +638,7 @@ CREATE FULLTEXT INDEX idx_content FOR (a:Article) ON EACH [a.content]
 CREATE FULLTEXT INDEX doc_fts FOR (d:Doc) ON EACH [d.title, d.body]
 ```
 
-Index is built automatically on creation over existing data. No manual `rebuild_indexes()` needed.
+A search of any property of a multi-property index (`uni.fts.query('Doc', 'body', ...)`) uses it. The index is built automatically on creation over existing data. No manual `rebuild_indexes()` needed.
 
 `OPTIONS` (unknown keys are refused; a value of the wrong type, gram bounds without `tokenizer: 'ngram'`, or both spellings of one option is refused too):
 
@@ -718,6 +724,7 @@ let result = xervo.generate("llm/default", &[
 ], GenerationOptions::default()).await?;
 ```
 
+<!-- doc-run: skip reason="needs an embedding model" -->
 ```python
 xervo = db.xervo()
 vectors = xervo.embed("embed/default", ["graph databases", "neural search"])
@@ -862,7 +869,7 @@ Added to the options map (last argument) of any search procedure:
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `reranker` | String | `null` (disabled) | Xervo model alias for the cross-encoder (e.g. `'rerank/minilm'`). Enables reranking when present. |
-| `reranker_property` | String | FTS property (hybrid/FTS) or **required** (vector, and with `reranker: 'maxsim'` everywhere) | Node property whose text is fed as the "document" side of the cross-encoder; under `'maxsim'` the multi-vector property to score. A missing one is refused when the options are read. |
+| `reranker_property` | String | FTS property (hybrid/FTS) or **required** (vector, and with `reranker: 'maxsim'` everywhere) | Node property whose text is fed as the "document" side of the cross-encoder; under `'maxsim'` the declared `LIST<VECTOR(N)>` property to score; any other is refused. A missing one is refused when the options are read. |
 | `reranker_k` | Integer | `k * 3` (at most `max(k, 1000)`) | Number of candidates to over-fetch for reranking. Must be between `k` and `max(k, 1000)`; a value outside is refused. |
 | `reranker_query` | String | Query arg | Override query text for the cross-encoder. **Required** when `uni.vector.query` receives a pre-computed vector (not text). |
 

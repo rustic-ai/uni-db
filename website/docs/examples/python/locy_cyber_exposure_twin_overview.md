@@ -12,11 +12,11 @@ Most teams start with CVSS and layer on manual context: asset owners tag critica
 
 ## With Uni
 
-The notebook computes an exposure score for each finding by combining CVSS base severity, EPSS exploit probability, CISA KEV status, and observed exploit evidence, then layers on a hybrid-retrieval (vector + full-text) evidence boost drawn from advisory and runbook documents. Findings above a critical threshold are flagged, and declarative Locy rules propagate blast risk along asset dependencies (recursive `ALONG` traversal) to find which assets are reachable downstream of each compromised host. For every urgent finding, a `BEST BY` rule selects a single best remediation action, ranked first by residual risk and then by cost and downtime. Every result comes with a full derivation: `EXPLAIN RULE` traces exactly why a blast path or score was produced.
+The notebook computes an exposure score for each finding from CISA KEV status, EPSS exploit probability, and observed exploit evidence (CVSS base severity is stored on each vulnerability but is not part of the score), then layers on a hybrid-retrieval (vector + full-text) evidence boost drawn from advisory and runbook documents. Findings above a critical threshold are flagged, and declarative Locy rules propagate blast risk along asset dependencies (recursive `ALONG` traversal) to find which assets are reachable downstream of each compromised host. For every urgent finding, a `BEST BY` rule selects a single best remediation action, ranked first by residual risk and then by cost and downtime. Every result comes with a full derivation: `EXPLAIN RULE` traces exactly why a blast path or score was produced.
 
 ## What You'll See
 
-- Exposure-ranked vulnerability list that blends CVSS, EPSS, KEV status, exploit evidence, and hybrid-retrieval advisory evidence — not just CVSS
+- Exposure-ranked vulnerability list that blends EPSS, KEV status, exploit evidence, and hybrid-retrieval advisory evidence instead of ranking by CVSS
 - Blast radius per source asset, traced by recursive `ALONG` propagation across dependency edges (paths up to several hops deep)
 - Team-level exposure rollups grouping findings by remediation owner, with average, max, and urgent-finding counts
 - A best-action remediation plan that picks one action per urgent finding by lowest residual risk, then cost and downtime (`BEST BY`)

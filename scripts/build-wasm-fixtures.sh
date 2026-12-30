@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the example wasm plugins used by the e2e tests in
-# `crates/uni-plugin-extism/tests/example_extism_geo_e2e.rs` and
-# `crates/uni-plugin-wasm/tests/example_wasm_geo_e2e.rs`.
+# `crates/uni-plugin-extism/tests/it/example_extism_geo_e2e.rs` and
+# `crates/uni-plugin-wasm/tests/it/example_wasm_geo_e2e.rs`.
 #
 # Both example crates declare their own `[workspace]`, so they're
 # built independently of the outer uni workspace. The output paths
@@ -16,8 +16,8 @@
 #   ./scripts/build-wasm-fixtures.sh
 #
 # After running, you can:
-#   cargo nextest run -p uni-plugin-extism --test example_extism_geo_e2e
-#   cargo nextest run -p uni-plugin-wasm   --test example_wasm_geo_e2e
+#   cargo nextest run -p uni-plugin-extism --test it
+#   cargo nextest run -p uni-plugin-wasm   --test it
 
 set -euo pipefail
 
@@ -165,7 +165,5 @@ echo "    wasm-scratch component size: $(du -h "$WASM_SCRATCH_COMPONENT" | cut -
 echo "    (Mode B-seq mutable scratch graph via the host-graph interface)"
 
 echo "==> Done. Run tests with:"
-echo "    cargo nextest run -p uni-plugin-extism --test example_extism_geo_e2e"
-echo "    cargo nextest run -p uni-plugin-extism --test example_extism_net_e2e"
-echo "    cargo nextest run -p uni-plugin-wasm   --test example_wasm_geo_e2e"
-echo "    cargo nextest run -p uni-plugin-wasm   --test example_wasm_net_e2e"
+echo "    cargo nextest run -p uni-plugin-extism --test it"
+echo "    cargo nextest run -p uni-plugin-wasm   --test it"

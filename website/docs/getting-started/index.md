@@ -14,7 +14,7 @@ Install the Rust crate, Python package, or build the CLI from source.
 <div class="feature-card">
 
 ### [Quick Start](quickstart.md)
-Build a graph, define reasoning rules, and run your first simulation in 5 minutes.
+Build a graph, define reasoning rules, and run your first simulation in 5 minutes, with the Python package alone.
 
 </div>
 
@@ -47,6 +47,12 @@ Rust and Python APIs for building agents with structured memory and reasoning.
     ```bash
     pip install uni-db
     ```
+
+Rust 1.97 or Python 3.12 is the oldest version supported. See [Installation](installation.md) for wheels with GPU support.
+
+## Upgrading
+
+Coming from an earlier release? Read [Upgrading](../guides/upgrading.md) before you open an existing store, and the [release notes](../release-notes.md) for the details.
 
 ## Next Steps
 

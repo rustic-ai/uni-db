@@ -60,6 +60,8 @@ export read by Extism / Component Model.)
 The worked example is `examples/example-pyo3-geo/geo.py`, a great-circle distance
 scalar:
 
+<!-- doc-run: skip reason="a plugin module: the loader gives it `db`" -->
+
 ```python
 import math
 
@@ -117,16 +119,26 @@ carries a key no yield declares is an error, since that is a misspelled yield. S
 
 They arrive as the [types a query returns](../../reference/python-api.md#dates-times-and-durations):
 a `datetime.date`, a `timedelta`, or a subclass that adds the nanoseconds.
-A `"duration"` may have months, and is then a `uni_db.CalendarDuration`. Nothing is
+A `"duration"` may have months, and is then a `uni_db.CalendarDuration`, which has no arithmetic with dates: how long a month is
+depends on the date it is added to. Add it in Cypher (below). Nothing is
 converted between types: a string where a `"date"` is declared, or a `datetime`
 without a zone returned for a `"datetime"`, is a type error (that one is a
 `"localdatetime"`).
 
+<!-- doc-run: skip reason="a part of a plugin module" -->
+
 ```python
+from datetime import timedelta
+
 @db.scalar_fn("due", args=["datetime", "duration"], returns="datetime")
 def due(at, by):
+    if not isinstance(by, timedelta):  # it has months
+        raise ValueError("due() takes a duration without months or years")
     return by + at   # in this order, nanoseconds are kept
 ```
+
+For a duration that may have months, let the query do the arithmetic and hand over the
+result: `my.plugin.remind(n.start + duration('P1M'))`.
 
 The state of an aggregate may hold them too. A Rust host whose interpreter has no
 `uni_db` package gets an error for a value that needs one of its types.
@@ -154,11 +166,25 @@ The state of an aggregate may hold them too. A Rust host whose interpreter has n
 ### From Python
 
 Load the module source on the database (instance-wide) or on a session
-(session-scoped). `load_python_plugin(module_src, module_name, grants=None)`
+(session-scoped). `load_python_plugin(module_src, module_name, grants=None, limits=None)`
 returns a dict with `plugin_id`, `version`, `scalars_registered`,
-`aggregates_registered`, `procedures_registered`, `algorithms_registered`, and
-`denied_capabilities`. Unknown, quota and internal grant names are dropped, not
-rejected.
+`aggregates_registered`, `procedures_registered`, `algorithms_registered`,
+`denied_capabilities` and `limits`. An unknown or internal grant name raises `ValueError`.
+Entries whose surface was not granted are skipped and named in `denied_capabilities`.
+
+The plugin is not saved in the database: load it again each time the database is opened.
+
+<!-- doc-run: setup
+from pathlib import Path
+
+Path("geo.py").write_text('''
+db.set_plugin_id("ai.dragonscale.geo")
+
+@db.scalar_fn("haversine", args=["float"] * 4, returns="float")
+def haversine(lat1, lon1, lat2, lon2):
+    return 0.0
+''')
+-->
 
 ```python
 from uni_db import Uni
@@ -244,8 +270,10 @@ adapters onto the instance's `PluginRegistry` atomically. It returns a
 `LoadOutcome` carrying the resolved `plugin_id`, `version`, and the lists of
 registered scalar / aggregate / procedure / algorithm names. Requires the `pyo3-plugins`
 feature on `uni-db` (and `pyo3` on `uni-plugin-pyo3`). A capability the registrar
-was not given is silently skipped at registration: e.g. without
-`Capability::ScalarFn` the haversine scalar would not register.
+was not given is skipped at registration and listed in `denied_capabilities`: without
+`Capability::ScalarFn` the haversine scalar would not register. A procedure of mode
+`write` without `ProcedureWrites` fails the load with `UniInvalidArgumentError`, as those
+of mode `schema` and `dbms` do without their capability.
 
 To run the worked example:
 

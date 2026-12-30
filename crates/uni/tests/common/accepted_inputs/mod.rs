@@ -13,6 +13,7 @@
 
 mod aggregate_routing_scope;
 mod call_argument_functions;
+mod config_durations;
 mod copy_backup_options;
 mod explain_function_names;
 mod fulltext_tokenizer_options;

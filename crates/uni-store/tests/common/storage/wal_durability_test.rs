@@ -997,6 +997,98 @@ async fn test_wal_corrupt_middle_segment_fails_recovery() {
         msg.contains("refusing to skip"),
         "error must state the policy, got: {msg}"
     );
+    // It is no torn tail, so nothing takes it out of the log.
+    assert_eq!(wal.set_aside_torn_tail().await.unwrap(), None);
+    assert_eq!(segments_in(&store, "wal").await.len(), 4);
+}
+
+/// The file names of the segments in the log at `wal/`.
+async fn segments_in(store: &Arc<dyn ObjectStore>, prefix: &str) -> Vec<String> {
+    use futures::TryStreamExt as _;
+    let mut names: Vec<String> = store
+        .list(Some(&Path::from(prefix)))
+        .map_ok(|meta| meta.location.to_string())
+        .try_collect()
+        .await
+        .unwrap();
+    names.sort();
+    names
+}
+
+/// A torn last segment leaves the log before the next one is written, whether
+/// it was the first of the log or not, and is kept elsewhere. Only the instance
+/// that replayed it moves it, and only once.
+#[tokio::test]
+async fn a_torn_tail_is_set_aside_and_never_ends_up_in_the_middle() {
+    let vertex = |vid: u64| Mutation::InsertVertex {
+        vid: Vid::new(vid),
+        labels: vec!["Person".to_string()],
+        properties: HashMap::new(),
+        created_at: None,
+        updated_at: None,
+    };
+    let vids = |mutations: Vec<Mutation>| -> Vec<u64> {
+        mutations
+            .into_iter()
+            .map(|mutation| match mutation {
+                Mutation::InsertVertex { vid, .. } => vid.as_u64(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    for intact in [0_u64, 1, 3] {
+        let store = create_memory_store();
+        let open = || WriteAheadLog::new(store.clone(), Path::from("wal"));
+        let log = open();
+        log.initialize().await.unwrap();
+        for vid in 1..=intact {
+            log.append(vertex(vid)).unwrap();
+            log.flush().await.unwrap();
+        }
+        assert_eq!(log.replay().await.unwrap().len() as u64, intact);
+        assert_eq!(log.set_aside_torn_tail().await.unwrap(), None);
+
+        let mut expected: Vec<u64> = (1..=intact).collect();
+        for round in [100, 200] {
+            let last = segments_in(&store, "wal").await.pop();
+            let last: u64 = last.map_or(0, |name| name[4..24].parse().unwrap());
+            let torn = format!("{:020}_torn.wal", last + 1);
+            let damaged = Path::from(format!("wal/{torn}"));
+            store
+                .put(&damaged, bytes::Bytes::from_static(b"{\"lsn\":").into())
+                .await
+                .unwrap();
+
+            let log = open();
+            log.initialize().await.unwrap();
+            assert_eq!(vids(log.replay().await.unwrap()), expected);
+            let kept = log
+                .set_aside_torn_tail()
+                .await
+                .unwrap()
+                .expect("a torn tail");
+            assert_eq!(kept.filename(), Some(torn.as_str()));
+            let bytes = store.get(&kept).await.unwrap().bytes().await.unwrap();
+            assert_eq!(&bytes[..], b"{\"lsn\":");
+            assert_eq!(log.set_aside_torn_tail().await.unwrap(), None);
+            assert_eq!(segments_in(&store, "wal").await.len(), expected.len());
+
+            log.append(vertex(round)).unwrap();
+            log.flush().await.unwrap();
+            expected.push(round);
+            let log = open();
+            log.initialize().await.unwrap();
+            assert_eq!(
+                vids(log.replay().await.unwrap()),
+                expected,
+                "after {intact}"
+            );
+        }
+        // A log whose oldest segment is not the first reads as truncated.
+        let oldest = segments_in(&store, "wal").await.remove(0);
+        assert!(oldest.starts_with("wal/00000000000000000001_"), "{oldest}");
+        assert_eq!(segments_in(&store, "wal_set_aside").await.len(), 2);
+    }
 }
 
 #[tokio::test]

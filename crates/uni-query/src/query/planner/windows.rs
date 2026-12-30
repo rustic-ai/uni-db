@@ -312,11 +312,11 @@ impl ClauseWindows {
             },
         );
         let computed: Vec<String> = self.columns(0).collect();
-        let free = expr.free_variables().names;
-        match free
-            .iter()
-            .find(|name| !grouping.columns.contains(name) && !computed.contains(name))
-        {
+        let is_column = |name: &str| {
+            let mut columns = grouping.columns.iter().chain(&computed);
+            columns.any(|column| column == name)
+        };
+        match unbound_name(&expr, is_column) {
             None => Ok(expr),
             Some(name) => Err(anyhow!(
                 "SyntaxError: AmbiguousAggregationExpression - `{name}` is neither a grouping \

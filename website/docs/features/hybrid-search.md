@@ -10,11 +10,57 @@ Uni provides hybrid search that combines vector similarity and full-text search 
 - Pre-filtering applied to both search branches.
 - Individual score transparency when needed.
 
+<!-- doc-run: cypher -->
+<!-- doc-run: setup
+import uni_db
+
+db = uni_db.Uni.in_memory()
+session = db.session()
+-->
+
+## Prerequisites
+
+Hybrid search needs an index for each arm it searches:
+
+1. A **vector index**, with an embedding configuration if the query text is to be embedded for you (`alias` names a model in the [Uni-Xervo catalog](vector-search.md))
+2. A **full-text index** on the text property
+3. For the optional third arm, a **sparse vector index**
+
+The indexes need the label declared first, with each property an index or a filter names. The vector property is a `VECTOR(N)`, with `N` equal to the embedding model's output width (384 here). All examples on this page use this schema:
+
+```cypher
+// Declare the label and its properties
+CREATE LABEL Document (
+    title STRING,
+    content STRING,
+    category STRING,
+    year INT,
+    embedding VECTOR(384),
+    terms SPARSE_VECTOR(30522),      // for the three-way search
+    tokens LIST<VECTOR(96)>          // for MaxSim reranking
+)
+
+// Vector index with auto-embed
+CREATE VECTOR INDEX doc_embed FOR (d:Document) ON (d.embedding)
+OPTIONS {
+    metric: 'cosine',
+    embedding: {alias: 'embed/default', source: ['content']}
+}
+
+// Fulltext index
+CREATE FULLTEXT INDEX doc_fts FOR (d:Document) ON EACH [d.content]
+
+// Sparse index, for the three-way search only
+CREATE VECTOR INDEX doc_terms FOR (d:Document) ON (d.terms)
+OPTIONS {type: 'sparse'}
+```
+
 ## Example
 
-These examples assume the `Document` label and the two indexes from [Prerequisites](#prerequisites).
+These examples assume the `Document` label and the indexes from [Prerequisites](#prerequisites), and a runtime with the model `embed/default`: `null` in place of the query vector asks it to embed the query text.
 
 === "Cypher"
+    <!-- doc-run: skip reason="needs an embedding model" -->
     ```cypher
     // Hybrid search with auto-embedding
     CALL uni.search(
@@ -52,6 +98,7 @@ These examples assume the `Document` label and the two indexes from [Prerequisit
     ```
 
 === "Python"
+    <!-- doc-run: skip reason="needs an embedding model" -->
     ```python
     import uni_db
 
@@ -75,6 +122,7 @@ These examples assume the `Document` label and the two indexes from [Prerequisit
 ## Procedure Signature
 
 <!-- doc-check: skip reason="signature notation, not a query" -->
+<!-- doc-run: skip reason="a signature, not a statement" -->
 ```cypher
 CALL uni.search(label, properties, query_text, query_vector, k [, filter] [, options])
 YIELD vid, score, node [, rerank_score] [, vector_score] [, fts_score] [, sparse_score] [, distance]
@@ -156,6 +204,9 @@ score = alpha × vector_score + (1 - alpha) × fts_score
 
 ### With Pre-Filter
 
+The filter names declared properties of the label only (`category` and `year` here); one on an undeclared property fails.
+
+<!-- doc-run: skip reason="needs an embedding model" -->
 ```cypher
 CALL uni.search(
     'Document',
@@ -169,8 +220,46 @@ YIELD node, score
 RETURN node.title, score
 ```
 
+### With Your Own Vectors
+
+Without an embedding model, pass the query vector and give each node its own: a vector you supply for a node is kept, and no model is asked. This continues the Python example.
+
+```python
+near, far = [1.0] + [0.0] * 383, [0.0] * 383 + [1.0]
+
+with session.tx() as tx:
+    tx.execute(
+        """
+        UNWIND $docs AS d
+        CREATE (:Document {title: d.title, content: d.content, category: 'technology',
+                           year: 2024, embedding: d.embedding, tokens: d.tokens})
+        """,
+        params={"docs": [
+            {"title": "Indexes", "content": "graph database indexes",
+             "embedding": near, "tokens": [[1.0] + [0.0] * 95]},
+            {"title": "Bread", "content": "baking bread at home",
+             "embedding": far, "tokens": [[0.0] * 95 + [1.0]]},
+        ]},
+    )
+    tx.commit()
+
+rows = session.query(
+    """
+    CALL uni.search('Document', {vector: 'embedding', fts: 'content'},
+                    'graph database', $qvec, 10, 'year >= 2023')
+    YIELD node, score, vector_score, fts_score
+    RETURN node.title AS title, score, vector_score, fts_score
+    ORDER BY score DESC
+    """,
+    params={"qvec": near},
+)
+for row in rows:
+    print(row["title"], row["score"])
+```
+
 ### Weighted Fusion (Favor Semantics)
 
+<!-- doc-run: skip reason="needs an embedding model" -->
 ```cypher
 CALL uni.search(
     'Document',
@@ -187,6 +276,7 @@ RETURN node.title, score
 
 ### Score Transparency
 
+<!-- doc-run: skip reason="needs an embedding model" -->
 ```cypher
 CALL uni.search(
     'Document',
@@ -201,12 +291,13 @@ RETURN node.title, score, vector_score, fts_score
 
 ### 3-Way: Dense + FTS + Sparse
 
-`uni.search` can fuse a third arm — **learned-sparse** (SPLADE / BGE-M3 sparse). The sparse arm is **opt-in**: it activates only when you supply **both** a `sparse:` key in the `properties` map **and** an `options.sparse_query`. Supplying just one of the two is a silent no-op.
+`uni.search` can fuse a third arm — **learned-sparse** (SPLADE / BGE-M3 sparse). The sparse arm is **opt-in**: it activates only when you supply **both** a `sparse:` key in the `properties` map **and** an `options.sparse_query`. Either one alone is refused with `UniError::InvalidArgument` (Python `UniInvalidArgumentError`). The property is a `SPARSE_VECTOR` with an index of `type: 'sparse'`, as in [Prerequisites](#prerequisites); without that index the call fails.
 
+<!-- doc-run: skip reason="needs an embedding model" -->
 ```cypher
 CALL uni.search(
     'Document',
-    {vector: 'embedding', fts: 'content', sparse: 'emb'},   // all three arms
+    {vector: 'embedding', fts: 'content', sparse: 'terms'}, // all three arms
     'machine learning optimization',
     null,                                                    // auto-embed dense
     10,
@@ -227,8 +318,8 @@ ORDER BY score DESC
 - `weights` is `[vector, fts, sparse]` for 3-way weighted fusion and requires a `method` that reads it; under RRF (the default) `weights` is refused.
 - The `sparse_score` YIELD column exposes the per-arm sparse dot-product score (higher = more similar).
 
-!!! note "Sparse arm needs both pieces"
-    `sparse: 'emb'` in the `properties` map **and** `options.sparse_query` must both be present; either alone is refused. ANN-tuning knobs (`nprobes`/`refine_factor`/`ef_search`) reach the vector arm.
+!!! note
+    ANN-tuning knobs (`nprobes`/`refine_factor`/`ef_search`) reach the vector arm.
 
 For the headline end-to-end pattern — one BGE-M3 pass filling a dense, sparse, and multi-vector column, then a 3-way search with MaxSim re-rank — see the [BGE-M3 Hybrid Retrieval guide](../guides/bge-m3-hybrid-retrieval.md) and the [Sparse Vector Search guide](../guides/sparse-vectors.md).
 
@@ -236,8 +327,9 @@ For the headline end-to-end pattern — one BGE-M3 pass filling a dense, sparse,
 
 For scoring already-bound nodes (rather than top-K retrieval), use the `similar_to()` expression function. It works in `WHERE`, `RETURN`, `ORDER BY`, and Locy rule bodies:
 
+<!-- doc-run: skip reason="needs an embedding model" -->
 ```cypher
-// Hybrid scoring as an expression (correct way)
+// Hybrid scoring as an expression
 MATCH (d:Document)
 RETURN d.title,
   similar_to([d.embedding, d.content], 'machine learning') AS relevance
@@ -256,25 +348,20 @@ RETURN d.title
 !!! note "No rank fusion in point computation"
     Because `similar_to()` scores one node at a time (no ranked list), the default fusion is `method: 'mean'` (equal weights). `method: 'rrf'` with more than one source is refused, as are `weights` without `method: 'weighted'`. See the [Vector Search guide](../guides/vector-search.md#options) for the option table.
 
-### Correct vs Incorrect Hybrid
+### One Call or Several
 
-Always use a **single** `similar_to` call with multi-source arrays for hybrid search:
+A single `similar_to` call with several sources and the sum of two calls rank nodes the same way, as long as the weights are equal: `similar_to` on a text property already answers with a BM25 score brought into the range 0 to 1 (`score / (score + fts_k)`), and the default fusion is the mean of the sources.
 
+<!-- doc-run: skip reason="needs an embedding model" -->
 ```cypher
-// ✅ CORRECT: single call with fusion and BM25 normalization
+// One call: the mean of the two scores
 MATCH (d:Document)
 RETURN d.title,
   similar_to([d.embedding, d.content], [$qvec, $qtxt]) AS score
 ORDER BY score DESC
-
-// ❌ INCORRECT: naive addition mixes incompatible score scales
-MATCH (d:Document)
-RETURN d.title,
-  (similar_to(d.embedding, $qvec) + similar_to(d.content, $qtxt)) AS score
-ORDER BY score DESC
 ```
 
-Adding two separate `similar_to` calls produces raw score addition without normalization — cosine similarity scores (`[-1, 1]`) and BM25 scores (unbounded) live on different scales. The multi-source form normalizes BM25 via a saturation function (`score / (score + fts_k)`) before fusion.
+Prefer the one call for what it adds: explicit weights (`{method: 'weighted', weights: [0.7, 0.3]}`), a score that stays in the range of its sources, so a threshold in `WHERE` keeps its meaning, and a query text given once.
 
 See the [Vector Search guide](../guides/vector-search.md#similar_to-expression-function) for full documentation.
 
@@ -297,6 +384,7 @@ Retrieval (vector/FTS/hybrid) → Over-fetch reranker_k candidates → Cross-enc
 
 ### Example
 
+<!-- doc-run: skip reason="needs an embedding model" -->
 ```cypher
 CALL uni.search(
     'Document',
@@ -332,6 +420,10 @@ MaxSim = Σ_i max_j  similarity(query_token_i, doc_token_j)
 
 It is fast (pure CPU over pre-stored embeddings) and requires no model runtime — just a multi-vector (`LIST<VECTOR(dim)>`) property and a per-token query. Set `reranker: 'maxsim'` and pass the query tokens via `maxsim_query`:
 
+<!-- doc-run: setup
+dense_query_vector = near
+query_tokens = [[1.0] + [0.0] * 95]
+-->
 ```cypher
 CALL uni.vector.query(
     'Document',
@@ -355,7 +447,7 @@ ORDER BY rerank_score DESC
 MaxSim works identically inside `uni.fts.query` and `uni.search` (re-rank FTS or hybrid candidates by late interaction). The query property storing the tokens must be declared as a multi-vector type — see [Multi-Vector Search](vector-search.md#multi-vector-search-colbert-late-interaction).
 
 !!! note "Reranking does not apply to `similar_to()`"
-    `similar_to()` is a per-row expression with no bounded candidate set. Reranking (cross-encoder or MaxSim) is only effective on small candidate sets, so it is limited to the three search procedures.
+    `similar_to()` is a per-row expression with no bounded candidate set. Reranking (cross-encoder or MaxSim) is only effective on small candidate sets, so it is limited to the four search procedures.
 
 ## Use Cases
 
@@ -372,29 +464,5 @@ Use hybrid search when:
 - Some queries are keyword-specific (product names, codes) while others are conceptual
 - You want robust search without tuning
 - You need to combine the precision of keywords with the recall of semantics
-
-## Prerequisites
-
-Hybrid search requires both:
-
-1. A **vector index** with embedding configuration (`alias` names a model in the Uni-Xervo catalog)
-2. A **fulltext index** on the text property
-
-Both indexes need the label declared first, and the vector index needs its property declared as `VECTOR(N)`, with `N` equal to the embedding model's output width (384 here):
-
-```cypher
-// Declare the label and its properties
-CREATE LABEL Document (title STRING, content STRING, embedding VECTOR(384))
-
-// Vector index with auto-embed
-CREATE VECTOR INDEX doc_embed FOR (d:Document) ON (d.embedding)
-OPTIONS {
-    metric: 'cosine',
-    embedding: {alias: 'embed/default', source: ['content']}
-}
-
-// Fulltext index
-CREATE FULLTEXT INDEX doc_fts FOR (d:Document) ON EACH [d.content]
-```
 
 See also: [Vector Search](vector-search.md) | [Full-Text Search](full-text-json-search.md)

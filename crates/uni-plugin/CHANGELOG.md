@@ -5,6 +5,13 @@ the workspace version unless an entry is annotated otherwise — the
 workspace stays on `1.3.x` while individual crates publish additive
 v1.4 minor bumps when their ABI grows.
 
+## Unreleased — Filters of a catalog's table
+
+- The graph engine calls `CatalogTable::scan` without filters and without a limit, and evaluates
+  every condition itself. The position of a row is part of the id of its node or relationship, so
+  a table that left rows out gave the others wrong ids. A table must return the same rows in the
+  same order in every scan of a statement.
+
 ## Unreleased — Fields nothing read (breaking)
 
 - **Removed** `Semilattice::{idempotent, has_top}`, `FilterApplication::partially_handled` and

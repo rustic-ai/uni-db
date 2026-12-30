@@ -53,7 +53,7 @@ Builder methods:
 | `.max_iterations(n)` | Set recursion iteration cap |
 | `.max_memory(bytes)` | Cap the memory this evaluation may use |
 | `.allow_partial(bool)` | Return the partial `LocyResult` (with its `incomplete` diagnostics) instead of `UniError::LocyIncomplete` when the evaluation exceeds its `timeout` or `max_iterations` |
-| `.with_config(cfg)` | Set full `LocyConfig` options (taken by value) |
+| `.with_config(cfg)` | Set full `LocyConfig` options (taken by value). A setter above wins over the same field, whichever is called first |
 | `.cancellation_token(token)` | Attach a cancellation token; cancelling it aborts the evaluation with `UniError::Cancelled` |
 | `.run()` | Execute and return `LocyResult` |
 | `.explain()` | Compile and return `LocyExplainOutput` without evaluating |
@@ -61,9 +61,12 @@ Builder methods:
 
 ## Config (`LocyConfig`)
 
-Common fields:
+Every field and its default is described in
+[Errors & Limits](../reference/errors-limits.md#operational-limits-via-locyconfig). Common fields:
 
 - `max_iterations`
+- `allow_partial`: return what a limit cut instead of an error
+- `semiring`
 - `timeout` (`Option<Duration>`; `None` = 300s between strata, database `query_timeout` inside operators)
 - `max_explain_depth`
 - `max_slg_depth` (deprecated, no effect; using it is a deprecation warning)
@@ -85,6 +88,8 @@ Common fields:
 - `stats: LocyStats`
 - `command_results: Vec<CommandResult>`
 - `warnings: Vec<RuntimeWarning>`
+- `compile_warnings: Vec<CompilerWarning>`
+- `incomplete`: what a limit cut, under `allow_partial`
 - `approximate_groups: HashMap<String, Vec<String>>`
 - `derived_fact_set: Option<DerivedFactSet>` — opaque fact set for `tx.apply()` materialization: every write of a session-level program (DERIVE output and Cypher writes), in program order
 
@@ -94,9 +99,38 @@ Helpers:
 - `result.columns()`
 - `result.stats()`
 - `result.warnings()`
+- `result.notices()`: texts beside the warnings, such as a bound that cut an `ABDUCE`
 - `result.has_warning(...)`
 - `result.derived_rule(rule_name).await?`
 - `result.iterations()`
+
+## Transactions, Session Values and Prepared Programs
+
+```rust
+// In a transaction: reads its state and writes into it
+let tx = session.tx().await?;
+tx.locy("CREATE RULE l AS MATCH (a:N)-[:E]->(b:N) DERIVE (a)-[:L]->(b) DERIVE l").await?;
+tx.commit().await?;
+
+// Values every program of the session reads as `$session.<key>`, `tx.locy` included
+session.params().set("tenant", "acme");
+
+// Compiled once, run with several parameter sets
+let prepared = session.prepare_locy(program).await?;
+let result = prepared.execute(&[("threshold", 0.5.into())]).await?;
+```
+
+- A program that fails after one of its commands wrote makes the transaction rollback-only:
+  `commit()` returns `UniError::TransactionRollbackOnly`.
+- `session.locy` refuses schema and administrative statements and procedures with external side
+  effects; run those programs with `tx.locy`. See
+  [Rule Semantics](../rule-semantics.md#in-a-session-a-transaction-and-a-scratch-transaction).
+- `tx.locy` and prepared programs do not see `session.params()`; pass a `session` map as a parameter.
+- A prepared program is compiled again when the schema or the plugins have changed, uses the rules
+  registered at the time of the call, and runs with the default `LocyConfig`.
+  `tx.prepare_locy` ties it to one transaction.
+- `db.rules()`, `session.rules()` and `tx.rules()` hold
+  [registered rules](../advanced/modules-priority-query.md#registered-rules).
 
 ## Profile Output (`LocyProfileOutput`)
 
@@ -139,6 +173,8 @@ An ASSUME returns `CommandResult::Assume { results, derived }`: `results` holds 
 row-producing result, depth first.
 
 ```rust
+use uni_db::locy::CommandResult;
+
 let result = session
     .locy("... ASSUME { CREATE (:Marker) } THEN { QUERY linked RETURN a  DERIVE link  QUERY linked RETURN a }")
     .await?;

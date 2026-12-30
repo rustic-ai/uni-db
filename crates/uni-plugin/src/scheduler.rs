@@ -96,12 +96,19 @@ impl SchedulerJobRecord {
 
 /// Host-side scheduler skeleton.
 ///
+/// A job is identified by its name as written ([`QName::same_name`]): one that
+/// was scheduled or restored from text may be split at another dot than its
+/// provider's id.
+///
 /// One per Uni instance. M11 cutover wires `tokio::spawn` driving and
 /// persistence into `uni_system.background_jobs`. Currently the
 /// scheduler is paused — registered jobs are stored but not executed.
 #[derive(Debug)]
 pub struct Scheduler {
     records: Mutex<Vec<SchedulerJobRecord>>,
+    /// Why the last run of a job failed, by the name of the job as written.
+    /// Locked after `records` where both are.
+    last_errors: Mutex<HashMap<String, String>>,
     paused: AtomicBool,
 }
 
@@ -117,6 +124,7 @@ impl Scheduler {
     pub fn new() -> Self {
         Self {
             records: Mutex::new(Vec::new()),
+            last_errors: Mutex::new(HashMap::new()),
             paused: AtomicBool::new(true),
         }
     }
@@ -146,30 +154,45 @@ impl Scheduler {
 
     /// Register a job loaded from a [`SchedulerPersistence`] backend.
     ///
-    /// Its schedule is evaluated from now on, as by
-    /// [`Self::add_scheduled_job`], unless nothing is left of it: a `Once` or
-    /// `Manual` job whose run succeeded ([`SchedulerJobStatus::Idle`]) stays
-    /// listed and does not fire again. One that failed, or that a crash or a
-    /// shutdown interrupted, is still owed its run.
+    /// It keeps its failure count and what is known of its last run, and is
+    /// due when it was due before: a `Periodic` or `Cron` job at the stored
+    /// instant, so one that came due while the database was closed runs once
+    /// at the next tick, or at the next instant from now on if that is earlier
+    /// (the clock was set back) or none was stored. Evaluated from now on
+    /// alone, a job never ran in a database that is open for less than its
+    /// period.
+    ///
+    /// A `Once` or `Manual` job whose run succeeded
+    /// ([`SchedulerJobStatus::Idle`]) stays listed and does not fire again.
+    /// One that failed, or that a crash or a shutdown interrupted, is still
+    /// owed its run.
     pub fn restore_job(&self, record: SchedulerJobRecord) {
-        let done = record.status == SchedulerJobStatus::Idle
-            && matches!(record.schedule, Schedule::Once(_) | Schedule::Manual);
-        if done {
-            self.upsert(SchedulerJobRecord {
-                next_fire_at: None,
-                ..record
-            });
-        } else {
-            self.add_scheduled_job(record.id, record.schedule);
-        }
+        let from_now = record.schedule.next_after(SystemTime::now());
+        let (status, next_fire_at) = match record.schedule {
+            Schedule::Periodic(_) | Schedule::Cron(_) => (
+                SchedulerJobStatus::Pending,
+                // `None` stays none: such a schedule never fires.
+                from_now.map(|next| record.next_fire_at.map_or(next, |due| due.min(next))),
+            ),
+            Schedule::Once(_) | Schedule::Manual if record.status == SchedulerJobStatus::Idle => {
+                (SchedulerJobStatus::Idle, None)
+            }
+            Schedule::Once(_) | Schedule::Manual => (SchedulerJobStatus::Pending, from_now),
+        };
+        self.upsert(SchedulerJobRecord {
+            status,
+            next_fire_at,
+            ..record
+        });
     }
 
     fn upsert(&self, record: SchedulerJobRecord) {
         let mut records = self.records.lock();
-        // Upsert by id: re-registering the same job REPLACES its record rather
+        self.last_errors.lock().remove(&record.id.to_string());
+        // Upsert by name: re-registering the same job REPLACES its record rather
         // than pushing a duplicate. Two records for one id would double-fire, and
         // a single `cancel` would leave the stale copy behind.
-        if let Some(existing) = records.iter_mut().find(|r| r.id == record.id) {
+        if let Some(existing) = records.iter_mut().find(|r| r.id.same_name(&record.id)) {
             *existing = record;
         } else {
             records.push(record);
@@ -181,7 +204,7 @@ impl Scheduler {
     /// Returns `true` if the job was found and cancelled.
     pub fn cancel(&self, id: &QName) -> bool {
         let mut records = self.records.lock();
-        let Some(r) = records.iter_mut().find(|r| &r.id == id) else {
+        let Some(r) = records.iter_mut().find(|r| r.id.same_name(id)) else {
             return false;
         };
         r.status = SchedulerJobStatus::Cancelled;
@@ -193,6 +216,15 @@ impl Scheduler {
     #[must_use]
     pub fn list(&self) -> Vec<SchedulerJobRecord> {
         self.records.lock().clone()
+    }
+
+    /// Why the last run of a job failed.
+    ///
+    /// `None` if it succeeded, if the job has not run since it was scheduled
+    /// or since the database was opened, or if no job matches `id`.
+    #[must_use]
+    pub fn last_error(&self, id: &QName) -> Option<String> {
+        self.last_errors.lock().get(&id.to_string()).cloned()
     }
 
     /// Look up the cancellation token associated with a registered job.
@@ -211,7 +243,7 @@ impl Scheduler {
         self.records
             .lock()
             .iter()
-            .find(|r| &r.id == id)
+            .find(|r| r.id.same_name(id))
             .map(|r| r.cancel.clone())
     }
 
@@ -256,11 +288,43 @@ impl Scheduler {
     /// Honors cancellation: skips jobs whose `cancel` token is
     /// already triggered (filtering them out of the return).
     pub fn tick_at(&self, now: SystemTime) -> Vec<QName> {
+        self.tick_with(now, |_| Some(()))
+            .into_iter()
+            .map(|(id, ())| id)
+            .collect()
+    }
+
+    /// Like [`Self::tick_at`], but starts a due job only if `claim` returns
+    /// what is needed to run it, and returns that along with the id.
+    ///
+    /// A job that is not claimed stays `Pending` and due, so the driver can
+    /// wait for the plugin that provides it. `claim` runs under the
+    /// scheduler's lock and must not call back into it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::SystemTime;
+    /// use uni_plugin::QName;
+    /// use uni_plugin::scheduler::Scheduler;
+    ///
+    /// let scheduler = Scheduler::new();
+    /// scheduler.add_job(QName::new("acme", "sweep"));
+    /// scheduler.resume();
+    /// let now = SystemTime::now() + std::time::Duration::from_secs(1);
+    /// assert!(scheduler.tick_with(now, |_| None::<u8>).is_empty());
+    /// assert_eq!(scheduler.tick_with(now, |_| Some(7)).len(), 1);
+    /// ```
+    pub fn tick_with<T>(
+        &self,
+        now: SystemTime,
+        mut claim: impl FnMut(&QName) -> Option<T>,
+    ) -> Vec<(QName, T)> {
         if self.is_paused() {
             return Vec::new();
         }
         let mut records = self.records.lock();
-        let mut due: Vec<QName> = Vec::new();
+        let mut due = Vec::new();
         for r in records.iter_mut() {
             if !matches!(r.status, SchedulerJobStatus::Pending) {
                 continue;
@@ -276,21 +340,25 @@ impl Scheduler {
                 None => {
                     // No computed fire time. For a `Cron` this means the
                     // expression FAILED TO PARSE (`next_after` logged + returned
-                    // None) — the job must NEVER fire, so skip it rather than
+                    // None), for a `Periodic` that the next instant is beyond
+                    // the clock — the job must NEVER fire, so skip it rather than
                     // falling through and dispatching it once. For an overdue
                     // `Once`/`Manual` (whose single instant is already past)
                     // `next_after` also returns None, but that job SHOULD fire once
                     // — a finished one is later gated out by its non-`Pending`
                     // status, not by `next_fire_at`. So only a fire-time-less Cron
-                    // is skipped.
-                    if matches!(r.schedule, Schedule::Cron(_)) {
+                    // or Periodic is skipped.
+                    if matches!(r.schedule, Schedule::Cron(_) | Schedule::Periodic(_)) {
                         continue;
                     }
                 }
             }
+            let Some(claimed) = claim(&r.id) else {
+                continue;
+            };
             r.status = SchedulerJobStatus::Running;
             r.last_started_at = Some(now);
-            due.push(r.id.clone());
+            due.push((r.id.clone(), claimed));
         }
         due
     }
@@ -350,13 +418,46 @@ impl Scheduler {
     /// `status` to `Running` and stamps `last_started_at`.
     pub fn mark_started(&self, id: &QName) {
         let mut records = self.records.lock();
-        if let Some(r) = records.iter_mut().find(|r| &r.id == id) {
+        if let Some(r) = records.iter_mut().find(|r| r.id.same_name(id)) {
             r.status = SchedulerJobStatus::Running;
             r.last_started_at = Some(SystemTime::now());
         }
     }
 
+    /// Mark a job's run as failed for `reason`, which [`Self::last_error`]
+    /// then returns.
+    ///
+    /// Otherwise the same as [`Self::mark_finished`] without success.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use uni_plugin::QName;
+    /// use uni_plugin::scheduler::Scheduler;
+    ///
+    /// let scheduler = Scheduler::new();
+    /// let job = QName::new("acme", "sweep");
+    /// scheduler.add_job(job.clone());
+    /// scheduler.mark_failed(&job, "no such label");
+    /// assert_eq!(scheduler.last_error(&job).as_deref(), Some("no such label"));
+    /// scheduler.mark_finished(&job, true);
+    /// assert_eq!(scheduler.last_error(&job), None);
+    /// ```
+    pub fn mark_failed(&self, id: &QName, reason: impl Into<String>) {
+        // Before the run is marked finished: who sees it finished finds the
+        // reason. A job that is gone has nothing to report.
+        let known = self.cancel_token_for(id).is_some();
+        if known {
+            let mut last_errors = self.last_errors.lock();
+            last_errors.insert(id.to_string(), reason.into());
+        }
+        self.mark_finished(id, false);
+    }
+
     /// Mark a job's run as finished (success or failure).
+    ///
+    /// A failure without a reason keeps the last one ([`Self::mark_failed`]
+    /// gives one).
     ///
     /// Recomputes `next_fire_at` from the job's [`Schedule`] using
     /// `SystemTime::now()` as the reference point. If the schedule has
@@ -369,7 +470,7 @@ impl Scheduler {
     pub fn mark_finished(&self, id: &QName, success: bool) {
         let now = SystemTime::now();
         let mut records = self.records.lock();
-        let Some(r) = records.iter_mut().find(|r| &r.id == id) else {
+        let Some(r) = records.iter_mut().find(|r| r.id.same_name(id)) else {
             return;
         };
         r.last_finished_at = Some(now);
@@ -400,6 +501,7 @@ impl Scheduler {
 
         if success {
             r.consecutive_failures = 0;
+            self.last_errors.lock().remove(&id.to_string());
         } else {
             r.consecutive_failures = r.consecutive_failures.saturating_add(1);
         }
@@ -477,6 +579,9 @@ pub trait SchedulerPersistence: Send + Sync + std::fmt::Debug {
 
     /// Persist a job's transition into a new run.
     ///
+    /// A job that is not stored, because it was cancelled in the meantime,
+    /// stays so.
+    ///
     /// # Errors
     ///
     /// Returns [`SchedulerPersistenceError`] on backend failure.
@@ -486,7 +591,11 @@ pub trait SchedulerPersistence: Send + Sync + std::fmt::Debug {
         started_at: SystemTime,
     ) -> Result<(), SchedulerPersistenceError>;
 
-    /// Persist the outcome of a finished run.
+    /// Persist the outcome of a finished run: the status, the number of
+    /// failures in a row, and when the job is due next.
+    ///
+    /// A job that is not stored, because it was cancelled while it ran, stays
+    /// so.
     ///
     /// # Errors
     ///
@@ -602,7 +711,9 @@ impl CallerContext {
         Self {
             principal: ctx.principal.map(|p| Arc::new(p.clone())),
             session_registry: ctx.session_registry.clone(),
-            deadline: ctx.deadline.map(|d| std::time::Instant::now() + d),
+            deadline: ctx
+                .deadline
+                .map(|d| std::time::Instant::now() + uni_common::deadline::bounded_wait(d)),
         }
     }
 
@@ -681,6 +792,12 @@ pub trait SchedulerControl: Send + Sync + std::fmt::Debug {
 
     /// Snapshot of every known job.
     fn list(&self) -> Vec<SchedulerJobRecord>;
+
+    /// Why the last run of a job failed, `None` if it did not or if this
+    /// scheduler does not keep it (the default).
+    fn last_error(&self, _id: &QName) -> Option<String> {
+        None
+    }
 
     /// Submit an inline write-mode Cypher body for synchronous
     /// execution. The default impl returns an error so simple

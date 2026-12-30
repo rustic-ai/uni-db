@@ -4,10 +4,13 @@
 //! Bidirectional Dijkstra Algorithm.
 //!
 //! Performs Dijkstra's algorithm from both source and target simultaneously.
-//! Requires `include_reverse` in GraphProjection.
+//! Reads the reverse edges; a projection built without them is searched from the
+//! source alone.
 
 use crate::algo::GraphProjection;
-use crate::algo::algorithms::{Algorithm, NegativeWeightError, require_non_negative_weights};
+use crate::algo::algorithms::{
+    Algorithm, Dijkstra, DijkstraConfig, NegativeWeightError, require_non_negative_weights,
+};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use uni_common::core::id::Vid;
@@ -48,9 +51,17 @@ impl Algorithm for BidirectionalDijkstra {
     fn run(graph: &GraphProjection, config: Self::Config) -> Self::Result {
         require_non_negative_weights(graph)?;
         if !graph.has_reverse() {
-            // Fallback or error? Usually should error if algorithm requires reverse.
-            // But we can just return None or panic.
-            panic!("Bidirectional Dijkstra requires graph projection with reverse edges");
+            // The search from the source alone finds the same distance. Its one
+            // error, a negative weight, was ruled out above.
+            let alone = DijkstraConfig {
+                source: config.source,
+                target: Some(config.target),
+                max_distance: None,
+            };
+            let distance = Dijkstra::run(graph, alone)
+                .ok()
+                .and_then(|found| found.distances.first().map(|&(_, distance)| distance));
+            return Ok(BidirectionalDijkstraResult { distance });
         }
 
         let source_slot = match graph.to_slot(config.source) {
@@ -223,10 +234,31 @@ mod tests {
             out_neighbors,
             in_offsets,
             in_neighbors,
+            reverse_built: true,
             out_weights: None,
             node_properties: Default::default(),
             edge_properties: Default::default(),
             id_map,
+        }
+    }
+
+    /// Without the reverse edges the distance is the same.
+    #[test]
+    fn a_projection_without_reverse_edges_gives_the_same_distances() {
+        let vids: Vec<Vid> = (0..4).map(Vid::from).collect();
+        let edges = [(0, 1), (1, 2), (0, 2)].map(|(a, b)| (Vid::from(a), Vid::from(b)));
+        let one_sided = crate::algo::test_utils::build_test_graph(vids.clone(), edges.to_vec());
+        let both_sided = build_graph_with_reverse(vids, edges.to_vec());
+        assert!(!one_sided.has_reverse() && both_sided.has_reverse());
+        for (target, want) in [(0, Some(0.0)), (1, Some(1.0)), (2, Some(1.0)), (3, None)] {
+            for graph in [&one_sided, &both_sided] {
+                let config = BidirectionalDijkstraConfig {
+                    source: Vid::from(0),
+                    target: Vid::from(target),
+                };
+                let found = BidirectionalDijkstra::run(graph, config).expect("no negative weight");
+                assert_eq!(found.distance, want, "0 -> {target}");
+            }
         }
     }
 

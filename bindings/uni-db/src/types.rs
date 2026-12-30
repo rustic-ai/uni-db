@@ -1186,6 +1186,12 @@ pub struct PyLocyResult {
     /// (or `derived_async()`) first derives them.
     #[pyo3(get)]
     pub warnings: Py<PyAny>,
+    /// What the program has to say about its answer beyond `warnings`, as a
+    /// list of texts: a bound that cut an `ABDUCE`, and the warnings a Cypher
+    /// statement gives. The left-out rules add theirs as they add to
+    /// `warnings`.
+    #[pyo3(get)]
+    pub notices: Py<PyAny>,
     /// Compile-time warnings from rule compilation, as a list of dicts with
     /// `code`, `message` and `rule_name`.
     ///
@@ -1250,7 +1256,7 @@ impl PyLocyResult {
         if let Some(lazy) = self.pending_lazy() {
             // Concurrent callers share one derivation.
             py.detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(lazy.materialize()))
-                .map_err(crate::exceptions::uni_error_to_pyerr)?;
+                .map_err(crate::exceptions::locy_error_to_pyerr)?;
             self.absorb_lazy(py, &lazy)?;
         }
         Ok(self.derived.clone_ref(py))
@@ -1259,15 +1265,15 @@ impl PyLocyResult {
     /// `derived`, awaited: derives the left-out rules on the runtime without
     /// blocking the event loop, then returns the same dict `derived` does.
     fn derived_async<'py>(slf: Py<Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let lazy = slf.borrow(py).pending_lazy();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        let lazy = slf.try_borrow(py)?.pending_lazy();
+        crate::completion::future_into_py(py, async move {
             if let Some(lazy) = &lazy {
                 lazy.materialize()
                     .await
-                    .map_err(crate::exceptions::uni_error_to_pyerr)?;
+                    .map_err(crate::exceptions::locy_error_to_pyerr)?;
             }
             Python::attach(|py| {
-                let this = slf.borrow(py);
+                let this = slf.try_borrow(py)?;
                 if let Some(lazy) = &lazy {
                     this.absorb_lazy(py, lazy)?;
                 }
@@ -1405,6 +1411,12 @@ impl PyLocyResult {
         let list = self.warnings.bind(py);
         for w in warnings {
             list.call_method1("append", (crate::convert::runtime_warning_to_py(py, w)?,))?;
+        }
+        let notices = self.notices.bind(py);
+        for text in lazy.notices() {
+            if !notices.contains(text)? {
+                notices.call_method1("append", (text,))?;
+            }
         }
         Ok(())
     }
@@ -2152,6 +2164,28 @@ pub struct PyDerivedFactSet {
     pub(crate) inner: Option<uni_locy::DerivedFactSet>,
 }
 
+impl PyDerivedFactSet {
+    /// Checks that the facts are still there, without taking them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::take`].
+    pub(crate) fn check(facts: &Bound<'_, Self>) -> PyResult<()> {
+        facts.try_borrow()?.vertex_count().map(drop)
+    }
+
+    /// Takes the facts out, to apply them.
+    ///
+    /// # Errors
+    ///
+    /// Returns `RuntimeError` when they were taken before.
+    pub(crate) fn take(facts: &Bound<'_, Self>) -> PyResult<uni_locy::DerivedFactSet> {
+        facts.try_borrow_mut()?.inner.take().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("DerivedFactSet already consumed")
+        })
+    }
+}
+
 #[pymethods]
 impl PyDerivedFactSet {
     /// Database version at evaluation time.
@@ -2344,7 +2378,7 @@ impl PyPreparedLocy {
             .detach(|| {
                 pyo3_async_runtimes::tokio::get_runtime().block_on(prepared.execute(&param_refs))
             })
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
         crate::convert::locy_result_to_py_class(py, result)
     }
 
@@ -2429,7 +2463,7 @@ impl PyPreparedQueryBinder {
 
     /// Execute with bound parameters.
     fn execute(&self, py: pyo3::Python) -> pyo3::PyResult<PyQueryResult> {
-        let prepared = self.prepared.borrow(py);
+        let prepared = self.prepared.try_borrow(py)?;
         let rust_params: Vec<(String, ::uni_db::Value)> = self
             .params
             .iter()
@@ -2474,7 +2508,7 @@ impl PyPreparedLocyBinder {
 
     /// Execute with bound parameters.
     fn execute(&self, py: pyo3::Python) -> pyo3::PyResult<PyLocyResult> {
-        let prepared = self.prepared.borrow(py);
+        let prepared = self.prepared.try_borrow(py)?;
         let rust_params: Vec<(String, ::uni_db::Value)> = self
             .params
             .iter()
@@ -2493,7 +2527,7 @@ impl PyPreparedLocyBinder {
             .detach(|| {
                 pyo3_async_runtimes::tokio::get_runtime().block_on(handle.execute(&param_refs))
             })
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
         crate::convert::locy_result_to_py_class(py, result)
     }
 }
@@ -2622,18 +2656,19 @@ impl PyDatabaseMetrics {
 
 /// A synchronous iterator over commit notifications.
 ///
-/// Use as a context manager or call `close()` when done.
+/// Use as a context manager or call `close()` when done. `close()` also ends
+/// the wait of a reader in another thread.
 #[pyclass(name = "CommitStream")]
 pub struct PyCommitStream {
-    pub(crate) inner: std::sync::Mutex<Option<::uni_db::CommitStream>>,
-    // `close()` used to block acquiring `inner` while `__next__` held it across
-    // a GIL-releasing `block_on(stream.next())` that parks indefinitely waiting
-    // for a commit — a GIL/mutex deadlock (correctness-scan R13). We now (a) take
-    // the stream out of the mutex for the await so `inner` is never held across
-    // it, and (b) let `close()` actively interrupt an in-flight `next()` via a
-    // wakeup, so a parked reader returns promptly instead of hanging.
-    pub(crate) closed: std::sync::atomic::AtomicBool,
-    pub(crate) close_notify: std::sync::Arc<tokio::sync::Notify>,
+    reader: crate::streams::CommitReader,
+}
+
+impl PyCommitStream {
+    pub(crate) fn new(stream: ::uni_db::CommitStream) -> Self {
+        Self {
+            reader: crate::streams::CommitReader::new(stream),
+        }
+    }
 }
 
 #[pymethods]
@@ -2642,72 +2677,16 @@ impl PyCommitStream {
         slf
     }
 
-    fn __next__(&self, py: Python<'_>) -> pyo3::PyResult<Option<PyCommitNotification>> {
-        use std::sync::atomic::Ordering;
-        // Take the stream out of the mutex so `inner` is NOT held across the
-        // GIL-releasing await (R13). A concurrent `__next__` sees `None` and
-        // stops — single-stream concurrent iteration is unordered anyway.
-        let mut stream = {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-            if self.closed.load(Ordering::SeqCst) {
-                return Ok(None);
-            }
-            match guard.take() {
-                Some(s) => s,
-                None => return Ok(None),
-            }
-        };
-        let notify = std::sync::Arc::clone(&self.close_notify);
-        let closed = &self.closed;
-        // Await the next notification, but race it against `close()`'s wakeup so
-        // a parked reader returns promptly. `stream.next()` (a broadcast recv)
-        // is cancel-safe, so dropping it when `close()` wins loses no message.
-        let notification = py.detach(|| {
-            pyo3_async_runtimes::tokio::get_runtime().block_on(async {
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                // Register the waiter BEFORE re-checking `closed`, so a `close()`
-                // racing between the take above and here cannot be lost.
-                notified.as_mut().enable();
-                if closed.load(Ordering::SeqCst) {
-                    return None;
-                }
-                tokio::select! {
-                    n = stream.next() => n,
-                    _ = notified => None,
-                }
-            })
-        });
-        // Re-lock briefly: put the stream back unless `close()` ran during the
-        // await (then drop it). Either way, surface any item already pulled.
-        {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-            if !self.closed.load(Ordering::SeqCst) {
-                *guard = Some(stream);
-            }
-        }
-        Ok(notification.map(PyCommitNotification::from))
+    fn __next__(&self, py: Python<'_>) -> PyResult<Option<PyCommitNotification>> {
+        let turn = self.reader.turn()?;
+        let next = py
+            .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(self.reader.next(turn)));
+        Ok(next.map(PyCommitNotification::from))
     }
 
     /// Close the stream, releasing resources.
-    fn close(&self) -> pyo3::PyResult<()> {
-        use std::sync::atomic::Ordering;
-        // Signal first (no lock held) so a reader parked in `__next__` wakes
-        // promptly, then take the stream — `inner` is now uncontended (R13).
-        self.closed.store(true, Ordering::SeqCst);
-        self.close_notify.notify_waiters();
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-        guard.take();
-        Ok(())
+    fn close(&self) {
+        self.reader.close();
     }
 
     fn __enter__(slf: pyo3::PyRef<'_, Self>) -> pyo3::PyRef<'_, Self> {
@@ -2720,9 +2699,9 @@ impl PyCommitStream {
         _exc_type: Option<pyo3::Py<pyo3::PyAny>>,
         _exc_val: Option<pyo3::Py<pyo3::PyAny>>,
         _exc_tb: Option<pyo3::Py<pyo3::PyAny>>,
-    ) -> pyo3::PyResult<bool> {
-        self.close()?;
-        Ok(false)
+    ) -> bool {
+        self.close();
+        false
     }
 }
 
@@ -2795,11 +2774,7 @@ impl PyWatchBuilder {
         let builder = self.inner.take().ok_or_else(|| {
             pyo3::exceptions::PyRuntimeError::new_err("WatchBuilder already consumed")
         })?;
-        Ok(PyCommitStream {
-            inner: std::sync::Mutex::new(Some(builder.build())),
-            closed: std::sync::atomic::AtomicBool::new(false),
-            close_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-        })
+        Ok(PyCommitStream::new(builder.build()))
     }
 
     /// Build and return an async CommitStream.
@@ -2807,9 +2782,7 @@ impl PyWatchBuilder {
         let builder = self.inner.take().ok_or_else(|| {
             pyo3::exceptions::PyRuntimeError::new_err("WatchBuilder already consumed")
         })?;
-        Ok(crate::async_api::AsyncCommitStream {
-            inner: std::sync::Arc::new(tokio::sync::Mutex::new(Some(builder.build()))),
-        })
+        Ok(crate::async_api::AsyncCommitStream::new(builder.build()))
     }
 }
 
@@ -2926,7 +2899,7 @@ impl PyModelRuntime {
     #[staticmethod]
     fn from_catalog_str_async<'py>(py: Python<'py>, json: &str) -> PyResult<Bound<'py, PyAny>> {
         let catalog = Self::parse_str(json)?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let inner = ::uni_db::xervo::build_model_runtime(catalog)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)?;
@@ -2938,7 +2911,7 @@ impl PyModelRuntime {
     #[staticmethod]
     fn from_catalog_file_async<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, PyAny>> {
         let catalog = Self::parse_file(path)?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::completion::future_into_py(py, async move {
             let inner = ::uni_db::xervo::build_model_runtime(catalog)
                 .await
                 .map_err(crate::exceptions::uni_error_to_pyerr)?;
@@ -3710,9 +3683,15 @@ impl PyLocyConfig {
     fn max_iterations(&self) -> usize {
         self.inner.max_iterations
     }
+    /// The evaluation budget in seconds, or `None` while it is not set.
     #[getter]
-    fn timeout_secs(&self) -> f64 {
-        self.inner.effective_timeout().as_secs_f64()
+    fn timeout_secs(&self) -> Option<f64> {
+        self.inner.timeout.map(|timeout| timeout.as_secs_f64())
+    }
+    /// Whether an evaluation that stops early returns what it has.
+    #[getter]
+    fn allow_partial(&self) -> bool {
+        self.inner.allow_partial
     }
     #[getter]
     fn max_explain_depth(&self) -> usize {
@@ -3823,9 +3802,12 @@ impl PyLocyConfig {
 
     fn __repr__(&self) -> String {
         format!(
-            "LocyConfig(max_iterations={}, timeout={:.1}s, strict_prob={}, classifiers={})",
+            "LocyConfig(max_iterations={}, timeout={}, strict_prob={}, classifiers={})",
             self.inner.max_iterations,
-            self.inner.effective_timeout().as_secs_f64(),
+            self.inner.timeout.map_or_else(
+                || "None".to_string(),
+                |timeout| format!("{:.1}s", timeout.as_secs_f64())
+            ),
             self.inner.strict_probability_domain,
             self.inner.classifier_registry.len(),
         )
@@ -4182,17 +4164,36 @@ impl PyCalibrator {
 // Hook Context types
 // ============================================================================
 
-/// Context passed to session hooks before/after query execution.
-#[pyclass(name = "HookContext", frozen, get_all, from_py_object)]
+/// What a session's query hooks are told of a statement.
+///
+/// Hooks receive the attributes as the keys of a dict: `params` is among them
+/// before the statement runs, and `outcome` after it.
+#[pyclass(name = "HookContext", frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PyHookContext {
+    #[pyo3(get)]
     pub session_id: String,
+    #[pyo3(get)]
     pub query_text: String,
+    #[pyo3(get)]
     pub query_type: String,
+    pub params: HashMap<String, ::uni_db::Value>,
+    #[pyo3(get)]
+    pub outcome: Option<String>,
 }
 
 #[pymethods]
 impl PyHookContext {
+    /// The parameters of the statement.
+    #[getter]
+    fn params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let params = PyDict::new(py);
+        for (name, value) in &self.params {
+            params.set_item(name, crate::convert::value_to_py(py, value)?)?;
+        }
+        Ok(params)
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "HookContext(session={}, type={})",

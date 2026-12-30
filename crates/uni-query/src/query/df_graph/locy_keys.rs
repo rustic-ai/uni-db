@@ -53,7 +53,9 @@ use uni_common::semantics::{order_key, push_entity_key, push_key, push_text_key}
 use uni_common::value::EntityRef;
 use uni_store::storage::arrow_convert::CRDT;
 
-use crate::query::planner_locy_types::{FOLD_DISCRIMINATOR_COL_PREFIX, LIN_COL_PREFIX};
+use crate::query::planner_locy_types::{
+    DERIV_RANK_COL_PREFIX, FOLD_DISCRIMINATOR_COL_PREFIX, LIN_COL_PREFIX,
+};
 
 /// Above this magnitude neighboring floats are more than 1e-12 apart, so
 /// rounding to 1e-12 could only distort them.
@@ -89,8 +91,12 @@ fn value_is_plain_map(map: &std::collections::HashMap<String, Value>) -> bool {
 }
 
 /// Whether a column of this name holds lineage, whose bytes are not a value.
+///
+/// A hidden BEST BY criterion is a value.
 fn is_lineage(name: &str) -> bool {
-    name.starts_with(LIN_COL_PREFIX) || name.starts_with(FOLD_DISCRIMINATOR_COL_PREFIX)
+    name.starts_with(LIN_COL_PREFIX)
+        || (name.starts_with(FOLD_DISCRIMINATOR_COL_PREFIX)
+            && !name.starts_with(DERIV_RANK_COL_PREFIX))
 }
 
 /// One column, with its type resolved once.

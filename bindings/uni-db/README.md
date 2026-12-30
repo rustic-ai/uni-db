@@ -9,9 +9,18 @@ Part of [The Rustic Initiative](https://www.rustic.ai) by [Dragonscale Industrie
 
 ## Installation
 
+Requires Python 3.12 or newer (on an older Python, `pip` installs 6.0.0).
+
 ```bash
 pip install uni-db
 ```
+
+Wheels with GPU support and a smaller one without Candle are listed under
+[Wheel variants](https://rustic-ai.github.io/uni-db/getting-started/installation/#wheel-variants).
+Coming from an earlier release? Read [Upgrading](https://rustic-ai.github.io/uni-db/guides/upgrading/) before you open an
+existing store.
+
+The Python examples below continue one another, from top to bottom.
 
 ## Quick Start
 
@@ -42,7 +51,7 @@ results = session.query(
     "MATCH (p:Person) WHERE p.age > $min RETURN p.name",
     {"min": 28},
 )
-print(results)  # [{'p.name': 'Alice'}]
+print([row.to_dict() for row in results])  # [{'p.name': 'Alice'}]
 ```
 
 ## Schema Operations
@@ -50,11 +59,14 @@ print(results)  # [{'p.name': 'Alice'}]
 ```python
 # Labels, edge types, properties and indexes are all declared through the
 # schema builder and committed together by a single `.apply()`.
+#
+# `.property()` and `.vector()` declare a REQUIRED value: a write without it
+# fails. `.property_nullable()` declares an optional one.
 db.schema() \
     .label("Person") \
         .property("name", "string") \
         .property_nullable("age", "int64") \
-        .vector("embedding", 384) \
+        .property_nullable("embedding", "vector:384") \
         .index("name", "btree") \
         .index("embedding", {"type": "vector", "metric": "cosine"}) \
         .done() \
@@ -100,13 +112,19 @@ tx.commit()
 db.schema() \
     .label("Document") \
         .property("text", "string") \
+        .property("category", "string") \
         .vector("embedding", 128) \
         .index("embedding", {"type": "vector", "metric": "cosine"}) \
     .apply()
 
+my_embedding = [0.1] * 128  # stand-in for the output of your embedding model
+
 session = db.session()
 tx = session.tx()
-tx.execute("CREATE (d:Document {text: 'hello world', embedding: $v})", {"v": my_embedding})
+tx.execute(
+    "CREATE (d:Document {text: 'hello world', category: 'tech', embedding: $v})",
+    {"v": my_embedding},
+)
 tx.commit()
 db.flush()
 
@@ -139,70 +157,94 @@ results = session.query('''
 ## Async API
 
 ```python
+import asyncio
 from uni_db import AsyncUni
 
-db = await AsyncUni.open("./my_graph")
-# or: db = await AsyncUni.temporary()
+async def main():
+    # or: await AsyncUni.temporary()
+    async with await AsyncUni.open("./my_async_graph") as db:
+        session = db.session()
+        tx = await session.tx()
+        await tx.execute("CREATE (p:Person {name: 'Alice', age: 30})")
+        await tx.commit()
 
-session = db.session()
-tx = await session.tx()
-await tx.execute("CREATE (p:Person {name: 'Alice', age: 30})")
-await tx.commit()
+        results = await session.query("MATCH (p:Person) RETURN p.name AS name")
+        print([row["name"] for row in results])  # ['Alice']
 
-results = await session.query("MATCH (p:Person) RETURN p.name")
-await db.flush()
+asyncio.run(main())
 ```
+
+A store is open for writing in one place at a time: opening `./my_graph` again
+while `db` above holds it raises `UniStoreLockedError`. Call `db.shutdown()` first.
 
 ## Forks
 
 Named, durable, isolated branches of the graph. A fork lets a session
 reason about an alternate version of the database — what-if analysis,
-audit hold, scenario sandboxing — that survives across restarts.
+audits, scenario sandboxing — that survives across restarts.
 
 ```python
 import uni_db
 from datetime import timedelta
 
-db = uni_db.Uni.builder().build()
-db.schema().label("Person").property("name", "string").apply()
+fork_db = uni_db.Uni.temporary()
+fork_db.schema().label("Person").property("name", "string").apply()
 
-primary = db.session()
+primary = fork_db.session()
 
-# Open or create a fork (Phase 2: writable; Phase 3: nestable;
-# Phase 4a: TTL + tags + budget).
+# Open or create a fork. The TTL drops it after an hour.
 fork = primary.fork("scenario_1").ttl(timedelta(hours=1)).build()
 tx = fork.tx()
 tx.execute("CREATE (:Person {name: 'fork-only'})")
 tx.commit()
 
 # Fork sees primary state + its own writes; primary unchanged.
-print(fork.query("MATCH (p:Person) RETURN count(p) AS n"))
+print(fork.query("MATCH (p:Person) RETURN count(p) AS n")[0]["n"])     # 1
+print(primary.query("MATCH (p:Person) RETURN count(p) AS n")[0]["n"])  # 0
 
-# Pin a Lance tag for audit retention; the tag survives the drop.
-db.tag_fork("scenario_1", "audit-2026-q1")
-del fork
-db.drop_fork("scenario_1")
-print(db.list_fork_tags("scenario_1"))  # tag still resolvable
+# A tag names the fork's state at this point and protects the fork: while it
+# has a tag, `drop_fork` raises `UniForkTaggedError` and nothing is removed.
+fork_db.tag_fork("scenario_1", "audit-2026-q1")
+print(fork_db.list_fork_tags("scenario_1"))
+del fork, tx
+
+try:
+    fork_db.drop_fork("scenario_1")
+except uni_db.UniForkTaggedError as e:
+    print(e)
+
+# Give the state up: remove the tag, then drop the fork.
+fork_db.untag_fork("scenario_1", "audit-2026-q1")
+fork_db.drop_fork("scenario_1")
 ```
 
+A tag does not outlive its fork. To keep an audited state, keep the fork and its
+tag for as long as you need it, and give such a fork no TTL.
+
 The async surface mirrors this exactly through `AsyncUni` /
-`AsyncSession`. See `examples/fork_quickstart.py` and
-`examples/fork_audit.py` for runnable demos, and the full
-[Python API reference](../../docs/complete_python_api.md#24-forks-phase-4b)
-for every method, type, and error variant.
+`AsyncSession`. See the
+[examples](https://github.com/rustic-ai/uni-db/tree/main/bindings/uni-db/examples)
+`fork_quickstart.py` and `fork_audit.py` for runnable demos,
+[Forks & Branches](https://rustic-ai.github.io/uni-db/features/forks/) for the
+concepts, and the
+[Python API reference](https://rustic-ai.github.io/uni-db/reference/python-api/)
+for every method, type and error.
 
 ## Query Utilities
 
 ```python
 # Parameterized queries
-results = db.query(
+results = session.query(
     "MATCH (p:Person) WHERE p.name = $name RETURN p",
     {"name": "Alice"},
 )
 
 # Explain / profile
-plan    = db.explain("MATCH (p:Person) RETURN p")
-results, stats = db.profile("MATCH (p:Person) RETURN p")
+plan = session.query_with("MATCH (p:Person) RETURN p").explain()
+print(plan.plan_text)
+
+results, stats = session.query_with("MATCH (p:Person) RETURN p").profile()
+print(stats.total_time_ms)
 ```
 
 ## Development
@@ -218,6 +260,8 @@ uv run pytest            # run tests
 ## Links
 
 - [Documentation](https://rustic-ai.github.io/uni-db)
+- [Upgrading](https://rustic-ai.github.io/uni-db/guides/upgrading/)
+- [Release notes](https://github.com/rustic-ai/uni-db/tree/main/docs/release_notes)
 - [GitHub](https://github.com/rustic-ai/uni-db)
 - [Issues](https://github.com/rustic-ai/uni-db/issues)
 

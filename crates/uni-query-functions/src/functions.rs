@@ -49,6 +49,7 @@ use crate::df_udfs::{get_value_from_array, invoke_cypher_udf, numbers_of};
 use crate::expr_eval::{
     self, ABS_OVERFLOW, eval_abs, eval_length, eval_reverse, eval_sign, to_datafusion_err,
 };
+use crate::row_eval::node;
 
 /// What a function does to its arguments. Null in is null out, unless a kernel
 /// says otherwise.
@@ -120,14 +121,17 @@ enum Returns {
     Any,
 }
 
-/// The clock a function reads when no argument gives a time.
+/// What a function reads beside its arguments.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Clock {
+    /// Nothing.
     None,
     /// One instant for a statement.
     Statement,
     /// Another instant at each call.
     Wall,
+    /// No clock but a random source.
+    Random,
 }
 
 /// A built-in function.
@@ -548,7 +552,8 @@ static FUNCTIONS: &[Function] = &[
         (0, 0),
         |_, _| Ok(Value::Float(rand::random())),
         Batch::Planner,
-        Float
+        Float,
+        Random
     ),
     row!(
         "e",
@@ -818,9 +823,6 @@ fn entity(name: &str, args: &[&Value]) -> Result<Value> {
 
 /// Bits of integers; null of a null.
 fn bitwise(name: &str, args: &[&Value]) -> Result<Value> {
-    if args.iter().any(|arg| arg.is_null()) {
-        return Ok(Value::Null);
-    }
     expr_eval::eval_bitwise_function(name, args)
 }
 
@@ -853,14 +855,8 @@ fn has_label(entity: &Value, label: &Value) -> Result<Value> {
     let label = label
         .as_str()
         .ok_or_else(|| anyhow!("hasLabel() takes the label as a string"))?;
-    Ok(match entity {
-        Value::Null => Value::Null,
-        entity => Value::Bool(
-            entity
-                .entity_labels()
-                .is_some_and(|labels| labels.iter().any(|l| l == label)),
-        ),
-    })
+    // A type known only by its id has no name here.
+    Ok(node::has_labels(entity, &[label.to_owned()], |_| None))
 }
 
 fn vector_distance(args: &[&Value]) -> Result<Value> {
@@ -1625,6 +1621,15 @@ pub fn may_return_list(name: &str) -> bool {
     }
 }
 
+/// Whether every result of the built-in function `name` is a duration or null.
+#[must_use]
+pub fn returns_duration(name: &str) -> bool {
+    find(name).is_some_and(|function| {
+        let name = function.names[0];
+        name == "duration" || name.starts_with("duration.")
+    })
+}
+
 /// Whether the function `name` reads the statement's clock, and so has one
 /// value for a statement when its arguments do.
 #[must_use]
@@ -1635,6 +1640,48 @@ pub fn reads_statement_clock(name: &str) -> bool {
 /// Whether the function `name` has another value at each call of a statement.
 pub(crate) fn reads_wall_clock(name: &str) -> bool {
     reads(name, Clock::Wall)
+}
+
+/// Whether the function `name` draws a random number at each call.
+#[must_use]
+pub fn is_random(name: &str) -> bool {
+    reads(name, Clock::Random)
+}
+
+/// Whether no call of the built-in `name` differs from another of a statement
+/// with equal arguments.
+///
+/// This is the one answer to the question: a plan or a fact that is kept must
+/// not hold the value of a function for which it is false. It is true for a
+/// name that is not built in; whether a plugin's function varies is the
+/// plugin's to say.
+///
+/// # Examples
+///
+/// ```
+/// use uni_query_functions::functions::is_repeatable;
+///
+/// assert!(is_repeatable("datetime") && is_repeatable("abs"));
+/// assert!(!is_repeatable("rand") && !is_repeatable("datetime.realtime"));
+/// ```
+#[must_use]
+pub fn is_repeatable(name: &str) -> bool {
+    !is_random(name) && !reads_wall_clock(name)
+}
+
+/// Whether `name` is a function whose argument is a node or a relationship.
+pub(crate) fn is_of_an_element(name: &str) -> bool {
+    matches!(
+        find(name).map(|function| function.names[0]),
+        Some("id" | "elementid" | "type" | "labels" | "properties" | "startnode" | "endnode")
+    )
+}
+
+/// The names of each built-in function that is no aggregate, for tests that
+/// must miss none.
+#[doc(hidden)]
+pub fn names() -> impl Iterator<Item = &'static [&'static str]> {
+    FUNCTIONS.iter().map(|function| function.names)
 }
 
 fn reads(name: &str, clock: Clock) -> bool {

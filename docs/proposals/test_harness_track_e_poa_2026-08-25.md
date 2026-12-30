@@ -1,7 +1,9 @@
 # Track E — Plan of Action
 
+> **State on 2026-12-29:** E0, E1, E2a and E5 are done (4.0.0). Of E3 (LDBC) the loader and the 14 queries exist; the comparison with reference answers, published figures, the graph algorithms and a nightly lane are open, as are E2b (text retrieval quality) and E4 (serializability checker).
+
 **Date:** 2026-08-25
-**Status:** In progress — E0, E1, E2a and E5 done; **E3 partial** (§3, E3);
+As of 2026-08-27: E0, E1, E2a and E5 done; **E3 partial** (§3, E3);
 E2b and E4 not started. Status re-checked against the tree 2026-08-27.
 **Extends:** `docs/proposals/test_harness_track_poa_2026-08-24.md` §T5
 **Sources the items from:** `docs/proposals/test_harness_and_benchmarks_2026-08-11.md`

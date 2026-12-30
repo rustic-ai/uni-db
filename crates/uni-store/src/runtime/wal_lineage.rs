@@ -153,8 +153,7 @@ pub async fn load_claim(meta: &Arc<dyn ObjectStore>) -> Result<Option<Claim>> {
                 version: got.meta.version.clone(),
             };
             let bytes = got.bytes().await?;
-            let file: ClaimFile =
-                serde_json::from_slice(&bytes).with_context(|| format!("parse {CLAIM_FILE}"))?;
+            let file: ClaimFile = crate::store_utils::parse_stored(&CLAIM_FILE, &bytes)?;
             Ok(Some(Claim {
                 wal_id: file.wal_id,
                 home: file.home,
@@ -243,8 +242,7 @@ pub async fn load(store: &Arc<dyn ObjectStore>) -> Result<Option<String>> {
     match store.get(&Path::from(WAL_ID_FILE)).await {
         Ok(got) => {
             let bytes = got.bytes().await?;
-            let file: WalIdFile =
-                serde_json::from_slice(&bytes).with_context(|| format!("parse {WAL_ID_FILE}"))?;
+            let file: WalIdFile = crate::store_utils::parse_stored(&WAL_ID_FILE, &bytes)?;
             Ok(Some(file.wal_id))
         }
         Err(object_store::Error::NotFound { .. }) => Ok(None),

@@ -1,6 +1,6 @@
 # Uni Rust API Reference
 
-**Crate:** `uni-db` | **Target:** current 7.0.1 source; selected API signatures below
+**Crate:** `uni-db` | **Target:** current 7.1.0 source; selected API signatures below
 
 ---
 
@@ -30,6 +30,8 @@ async fn main() -> uni_db::Result<()> {
     db.shutdown().await
 }
 ```
+
+**`.property(name, type)` and `.vector(name, dims)` declare a required value**: every write that creates the vertex or edge must supply it, or it fails with `UniError::Constraint`. Declare an optional one with `.property_nullable(name, type)`, a vector as `.property_nullable("embedding", DataType::Vector { dimensions: 384 })`. (Cypher DDL is the other way round: optional unless `NOT NULL`.)
 
 ---
 
@@ -403,6 +405,7 @@ pub enum SchemaChange {
     AddProperty { label_or_type, name, data_type: DataType, nullable: bool, description: Option<String> },
     AddIndex(IndexDefinition),
     AddEdgeType { name, from_labels: Vec<String>, to_labels: Vec<String>, description: Option<String> },
+    AddUniqueConstraint { target: ConstraintTarget, properties: Vec<String> },   // applied after the other changes
 }
 ```
 
@@ -439,7 +442,7 @@ impl BulkWriter {
 
 **Gotcha:** `insert_vertices` applies defaults, the declared form (float list -> `Vector`, CRDT validated) and **auto-embedding** as a Cypher `CREATE` does; with an `embedding` index config and no Xervo runtime it errors (supply the vector or configure a runtime). Vector dimensions are checked even with `validate_constraints(false)`. A call refused before it takes its rows has no effect; one that fails while storing them ends the load (`UniError::BulkLoadFailed` from every later call, `commit()` included), as any failed `append` does.
 
-**Gotcha:** BulkWriter rows are staged and become visible only at `commit()`; `abort()` discards everything the load wrote. `load_id()` names the load; after a crash or an ambiguous commit, `db.bulk_load_applied(id)` says whether it was applied.
+**Gotcha:** BulkWriter rows are staged and become visible only at `commit()`; `abort()` discards everything the load wrote. **A load does not belong to its transaction**: `commit()` (or `finish()` of an appender) alone makes it durable and visible; `tx.commit()` adds nothing to it and `tx.rollback()` does not undo it. `load_id()` names the load; after a crash or an ambiguous commit, `db.bulk_load_applied(id)` says whether it was applied.
 
 ### StreamingAppender (`tx.appender(label)`)
 
@@ -797,7 +800,7 @@ All sync types mirror their async counterpart; `async fn` becomes `fn`.
 #[non_exhaustive]
 pub enum UniError {
     // Resource
-    NotFound { path }, LabelNotFound { label }, EdgeTypeNotFound { edge_type },
+    NotFound { path }, LabelNotFound { label, similar }, EdgeTypeNotFound { edge_type, similar },   // similar: Option<String>, the name in another case
     PropertyNotFound { property, entity_type, label }, IndexNotFound { index },
     SnapshotNotFound { snapshot_id },
     // Schema
@@ -872,7 +875,7 @@ println!("Inserted {} vertices in {:?}", stats.vertices_inserted, stats.duration
 
 ### Locy with parameters
 
-Bind parameters on the builder (`$threshold` below). Session parameters set with `session.params().set(..)` are also visible to Locy, as `$session.<key>`; a `session` map bound on the builder wins key by key.
+Bind parameters on the builder (`$threshold` below). Session parameters set with `session.params().set(..)` are visible to every statement and Locy program of the session as `$session.<key>`, in its transactions too; a `session` map bound on the builder wins key by key.
 
 ```rust
 let result = session.locy_with(r#"

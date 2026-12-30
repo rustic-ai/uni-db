@@ -27,17 +27,19 @@
 
 // Rust guideline compliant
 
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::broadcast;
 
+use uni_common::options::{OptionError, OptionErrorKind};
 use uni_plugin::PluginRegistry;
 use uni_plugin::circuit_breaker::{BreakerConfig, CircuitBreaker};
 use uni_plugin::plugin::PluginId;
 use uni_plugin::qname::QName;
 use uni_plugin::scheduler::{MemoryPersistence, Scheduler, SchedulerPersistence};
-use uni_plugin::traits::background::{BackgroundJobProvider, JobContext, JobHost};
+use uni_plugin::traits::background::{BackgroundJobProvider, JobContext, JobHost, Schedule};
 use uni_store::storage::manager::StorageManager;
 
 use crate::host::HostCypherExecutor;
@@ -60,6 +62,9 @@ pub struct SchedulerHost {
     scheduler: Arc<Scheduler>,
     /// Persistence backend for job state.
     persistence: Arc<dyn SchedulerPersistence>,
+    /// Holds the providers a scheduled name must belong to. The registry's own
+    /// `uni.periodic.*` procedures hold this host weakly.
+    registry: Arc<PluginRegistry>,
     /// Per-(plugin, qname) circuit breaker. Background jobs that fail
     /// `failure_threshold` consecutive times trip the breaker and are
     /// skipped on subsequent ticks until `cooldown` elapses (after
@@ -141,6 +146,8 @@ impl uni_plugin::scheduler::SchedulerControl for SchedulerHost {
         id: QName,
         schedule: uni_plugin::traits::background::Schedule,
     ) -> Result<(), uni_plugin::FnError> {
+        self.check_provided(&id)?;
+        check_fires(&schedule)?;
         // Persisted before it is registered, and registered only then: the
         // job would run now and be gone after a restart, though the caller was
         // told it failed. A job scheduled anew keeps its schedule.
@@ -174,6 +181,10 @@ impl uni_plugin::scheduler::SchedulerControl for SchedulerHost {
 
     fn list(&self) -> Vec<uni_plugin::scheduler::SchedulerJobRecord> {
         self.scheduler.list()
+    }
+
+    fn last_error(&self, id: &QName) -> Option<String> {
+        self.scheduler.last_error(id)
     }
 
     fn submit_cypher(
@@ -293,6 +304,30 @@ impl SchedulerHost {
             })
     }
 
+    /// Refuses a job name that no registered provider has.
+    ///
+    /// Only for a job that is being scheduled: a restored one may belong to a
+    /// plugin that is loaded after the open.
+    fn check_provided(&self, id: &QName) -> Result<(), uni_plugin::FnError> {
+        let providers = self.registry.background_jobs();
+        if find_provider(&providers, id).is_some() {
+            return Ok(());
+        }
+        let mut known: Vec<String> = providers
+            .iter()
+            .map(|p| p.definition().id.to_string())
+            .collect();
+        known.sort_unstable();
+        Err(refusal(
+            0xB3B,
+            OptionErrorKind::UnknownValue,
+            format!(
+                "no plugin provides a background job `{id}`; known jobs: [{}]",
+                known.join(", ")
+            ),
+        ))
+    }
+
     /// Construct a scheduler host wired to the supplied
     /// [`PluginRegistry`] and `ShutdownHandle`, spawning the driving
     /// loop on the ambient tokio runtime.
@@ -378,6 +413,7 @@ impl SchedulerHost {
         let host = Arc::new(Self {
             scheduler: Arc::clone(&scheduler),
             persistence: Arc::clone(&persistence),
+            registry: Arc::clone(&registry),
             circuit_breaker: Arc::clone(&circuit_breaker),
             persistence_degraded,
             job_host: job_host.clone(),
@@ -473,6 +509,8 @@ async fn driver_loop(
     tracker: ShutdownHandle,
     tick_interval: Duration,
 ) {
+    // The names already reported as waiting for a plugin.
+    let mut waiting = HashSet::new();
     let mut ticker = tokio::time::interval(tick_interval);
     // Skip the immediate first tick so registration of jobs (which
     // may happen synchronously right after `spawn`) can settle.
@@ -487,6 +525,7 @@ async fn driver_loop(
                     &circuit_breaker,
                     job_host.as_ref(),
                     &tracker,
+                    &mut waiting,
                 );
             }
             _ = shutdown_rx.recv() => {
@@ -506,6 +545,9 @@ async fn driver_loop(
 /// Cypher write through `block_in_place` for each one). Each run task
 /// performs `record_started` → `execute` → `record_finished` in order,
 /// so the backend sees a consistent pair per run.
+///
+/// A due job that no plugin provides stays due: a stored job may belong to a
+/// plugin that is loaded after the open. It is reported once, in `waiting`.
 fn dispatch_one_tick(
     scheduler: &Arc<Scheduler>,
     persistence: &Arc<dyn SchedulerPersistence>,
@@ -513,17 +555,31 @@ fn dispatch_one_tick(
     circuit_breaker: &Arc<CircuitBreaker>,
     job_host: Option<&Arc<SchedulerJobHost>>,
     tracker: &ShutdownHandle,
+    waiting: &mut HashSet<String>,
 ) {
-    let due = scheduler.tick();
-    if due.is_empty() {
-        return;
-    }
     let providers = registry.background_jobs();
+    let mut unprovided = Vec::new();
+    let due = scheduler.tick_with(std::time::SystemTime::now(), |id| {
+        let provider = find_provider(&providers, id);
+        if provider.is_none() {
+            unprovided.push(id.to_string());
+        }
+        provider
+    });
+    for id in unprovided {
+        if !waiting.contains(&id) {
+            tracing::warn!(
+                job = %id,
+                "scheduler: no plugin provides this job; it runs once one does"
+            );
+            waiting.insert(id);
+        }
+    }
     // All background-job invocations are attributed to the "uni"
     // plugin id for breaker bookkeeping; per-job qname distinguishes
     // them so a flapping `ttl_sweep` does not poison `compaction`.
     let plugin_id = PluginId::new("uni");
-    for id in due {
+    for (id, provider) in due {
         // Circuit-breaker gate: if a job has tripped, skip dispatch
         // until the cooldown elapses (half-open lets one through).
         if !circuit_breaker.allow(&plugin_id, &id) {
@@ -545,22 +601,6 @@ fn dispatch_one_tick(
             scheduler.mark_finished(&id, false);
             continue;
         }
-        let Some(provider) = find_provider(&providers, &id) else {
-            tracing::warn!(
-                job = %id,
-                "scheduler: no provider registered; marking finished with failure"
-            );
-            let now = std::time::SystemTime::now();
-            scheduler.mark_finished(&id, false);
-            circuit_breaker.record_failure(&plugin_id, &id);
-            let persistence = Arc::clone(persistence);
-            tracker.track_task(uni_plugin::host::spawn_blocking(move || {
-                if let Err(e) = persistence.record_finished(&id, now, false) {
-                    tracing::warn!(job = %id, error = %e, "scheduler: record_finished failed");
-                }
-            }));
-            continue;
-        };
         let scheduler_clone = Arc::clone(scheduler);
         let persistence_clone = Arc::clone(persistence);
         let breaker_clone = Arc::clone(circuit_breaker);
@@ -643,23 +683,26 @@ async fn run_job(
     // blocking worker (synchronous Rust cannot be preempted), but its
     // result is dropped — the lifecycle records use the "cancelled"
     // outcome so the breaker / persistence stay consistent.
-    let (success, body_running) = tokio::select! {
+    let (failure, body_running) = tokio::select! {
         joined = &mut blocking => {
-            let success = match joined {
+            let failure = match joined {
                 // A job reports its own failure as `Ok(JobOutcome::Failed)`;
                 // counting that as success kept the breaker closed and
                 // recorded `success = true` for a run that did nothing.
                 Ok(Ok(
                     uni_plugin::traits::background::JobOutcome::Done
                     | uni_plugin::traits::background::JobOutcome::DoneAndReschedule(_),
-                )) => true,
+                )) => None,
                 Ok(Ok(failed)) => {
                     tracing::warn!(job = %id, outcome = ?failed, "scheduler: job reported failure");
-                    false
+                    Some(match failed {
+                        uni_plugin::traits::background::JobOutcome::Failed { reason, .. } => reason,
+                        other => format!("{other:?}"),
+                    })
                 }
                 Ok(Err(e)) => {
                     tracing::warn!(job = %id, error = %e, "scheduler: job returned an error");
-                    false
+                    Some(e.to_string())
                 }
                 Err(join_err) => {
                     tracing::warn!(
@@ -667,21 +710,25 @@ async fn run_job(
                         error = %join_err,
                         "scheduler: blocking dispatch join failed"
                     );
-                    false
+                    Some(join_err.to_string())
                 }
             };
-            (success, false)
+            (failure, false)
         }
         () = cancel_for_select.cancelled() => {
             tracing::info!(
                 job = %id,
                 "scheduler: cancellation observed before job completion"
             );
-            (false, true)
+            (Some("cancelled while it ran".to_owned()), true)
         }
     };
     let finished_at = std::time::SystemTime::now();
-    scheduler.mark_finished(&id, success);
+    let success = failure.is_none();
+    match failure {
+        None => scheduler.mark_finished(&id, true),
+        Some(reason) => scheduler.mark_failed(&id, reason),
+    }
     if success {
         breaker.record_success(&plugin_id, &id);
     } else {
@@ -710,9 +757,35 @@ async fn run_job(
     }
 }
 
+/// A refused argument of `uni.periodic.schedule`, or of the Rust call that does
+/// the same. It reaches the caller as `UniError::InvalidArgument`.
+fn refusal(code: u32, kind: OptionErrorKind, detail: String) -> uni_plugin::FnError {
+    let err = OptionError::new("uni.periodic.schedule", None, kind, detail);
+    uni_plugin::FnError::new(code, err.to_string()).with_cause(err)
+}
+
+/// Refuses a repeating schedule that has no next instant, or no distance
+/// between two.
+///
+/// A `Once` in the past is accepted: it runs at once.
+fn check_fires(schedule: &Schedule) -> Result<(), uni_plugin::FnError> {
+    let detail = match schedule {
+        Schedule::Periodic(every) if every.is_zero() => {
+            "the period of a periodic job must be more than zero".to_owned()
+        }
+        Schedule::Periodic(_) | Schedule::Cron(_)
+            if schedule.next_after(std::time::SystemTime::now()).is_none() =>
+        {
+            format!("{schedule:?} never fires")
+        }
+        _ => return Ok(()),
+    };
+    Err(refusal(0xB3C, OptionErrorKind::OutOfRange, detail))
+}
+
 /// Linear search through the registry's background-job providers for
 /// one whose [`JobDefinition::id`](
-/// uni_plugin::traits::background::JobDefinition) matches.
+/// uni_plugin::traits::background::JobDefinition) is written like `id`.
 ///
 /// Provider count is small (single-digit to low-double-digit in
 /// practice — one per registered built-in / user job), so the linear
@@ -723,7 +796,7 @@ fn find_provider(
 ) -> Option<Arc<dyn BackgroundJobProvider>> {
     providers
         .iter()
-        .find(|p| &p.definition().id == id)
+        .find(|p| p.definition().id.same_name(id))
         .map(Arc::clone)
 }
 
@@ -990,6 +1063,65 @@ mod tests {
             attempts.load(Ordering::SeqCst)
         );
         let _ = shutdown.shutdown_async().await;
+    }
+
+    /// The reason of a failed run is kept until a run succeeds, whether the
+    /// job reports the failure or returns an error.
+    #[tokio::test]
+    async fn the_reason_of_a_failed_run_is_kept_until_one_succeeds() {
+        let id = QName::new("test", "reasons");
+        let definition = JobDefinition {
+            id: id.clone(),
+            schedule: Schedule::Manual,
+            concurrency: ConcurrencyLimit::Exclusive,
+            timeout: Duration::from_secs(1),
+            retry: RetryPolicy::Never,
+            docs: "reasons".to_owned(),
+        };
+        let runs = || Arc::new(AtomicU64::new(0));
+        let reports: Arc<dyn BackgroundJobProvider> = Arc::new(ReportsFailureJob {
+            definition: definition.clone(),
+            attempts: runs(),
+        });
+        let fails: Arc<dyn BackgroundJobProvider> = Arc::new(AlwaysFailJob {
+            definition: definition.clone(),
+            attempts: runs(),
+        });
+        let succeeds: Arc<dyn BackgroundJobProvider> = Arc::new(CountingJob {
+            definition,
+            counter: runs(),
+        });
+
+        // No driver: each run is started here and awaited.
+        let scheduler = Arc::new(Scheduler::new());
+        scheduler.add_job(id.clone());
+        assert_eq!(scheduler.last_error(&id), None);
+        for (job, expected) in [
+            (reports, Some("reported failure")),
+            (Arc::clone(&succeeds), None),
+            (fails, Some("always fails")),
+            (succeeds, None),
+        ] {
+            run_job(
+                id.clone(),
+                job,
+                uni_plugin::traits::background::CancellationToken::new(),
+                None,
+                Arc::clone(&scheduler),
+                Arc::new(MemoryPersistence),
+                Arc::new(CircuitBreaker::default()),
+                PluginId::new("uni"),
+            )
+            .await;
+            let reason = scheduler.last_error(&id);
+            match expected {
+                None => assert_eq!(reason, None),
+                Some(text) => {
+                    let reason = reason.expect("a failed run has a reason");
+                    assert!(reason.contains(text), "{reason}");
+                }
+            }
+        }
     }
 
     /// A job host with no Cypher executor wired refuses to run a statement

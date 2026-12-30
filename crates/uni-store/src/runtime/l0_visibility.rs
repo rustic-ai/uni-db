@@ -136,7 +136,7 @@ pub fn collect_l0_edge_sources(
 ) {
     use crate::storage::direction::Direction;
     for edge in l0.graph.edges() {
-        if !edge_types.contains(&edge.edge_type) {
+        if !edge_types.iter().any(|t| l0.is_of_type(edge.edge_type, *t)) {
             continue;
         }
         if matches!(direction, Direction::Outgoing | Direction::Both) {

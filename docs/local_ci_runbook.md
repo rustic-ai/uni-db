@@ -203,7 +203,8 @@ cargo nextest run --workspace --no-fail-fast \
 checks on an up-to-date branch, so they ran against the tree that was merged. To
 reproduce everything you need §2 **and** §3. Nothing here runs on a pull request,
 so a failure shows up only after the merge, and it blocks the release: the
-`Test` check that `release.yml` asks for needs every one of these jobs.
+`Test` check that `release.yml` asks for needs every one of these jobs except
+`perf-gate`, which is left out until `docs/perf/iai-baseline.json` is measured again.
 
 ### Static Guards — run these before every push
 
@@ -391,6 +392,10 @@ comment linking the issue. Do not add `-Zmiri-ignore-leaks`, and do not drop the
 crate from the lane.
 
 ### Perf Gate (instruction counts)
+
+This job fails at present and blocks nothing: its baseline was taken on other
+machines and before 7.0.0 (see `docs/perf/README.md`).
+
 ```bash
 # valgrind is what makes this metric deterministic, and is in no other job.
 # RUNS=5 is measured, not chosen: against a 25-sample cross-runner set the worst
@@ -678,8 +683,11 @@ cargo bench -p uni-db --bench commit_throughput
 ## 4. Not run locally
 
 - **`gate`** (`ci.yml`) — an aggregator that just depends on the jobs above; nothing to execute.
-- **`release-wheels.yml`, `deploy-docs.yml`, `publish-pydantic.yml`** — tag/push-triggered artifact
-  publishing; no local validation value.
+- **`release.yml`, `release-wheels.yml`, `publish-pydantic.yml`** — publish the crates, the wheels and
+  the OGM for a release tag; no local validation value.
+- **`deploy-docs.yml`** — publishes the website when a GitHub release is published, or by hand. A push
+  does not publish it.
+- **`perf-qualify.yml`** — started by hand; measures the perf baseline on the CI machines.
 
 ---
 
@@ -759,7 +767,7 @@ cargo bench -p uni-db --bench commit_throughput
 - **Stale wheels in `bindings/uni-db/dist/` after a version bump** — the notebooks job does
   `uv pip install --force-reinstall dist/*.whl`, and that glob matches *every* wheel ever built
   there. Two versions present makes `uv` refuse with "Requirements contain conflicting URLs for
-  package `uni-db`". `ci.yml` guards against it explicitly (`rm -f dist/*.whl`, ci.yml:297) —
+  package `uni-db`". `ci.yml` guards against it explicitly (`rm -f dist/*.whl` in the step "Build Python wheel (uni-db)") —
   its own comment cites a cached runner or a local replication after a version bump, so this is
   not local-only. The failure is quiet in the worst way: the notebooks that run afterwards use
   whatever `maturin develop` left installed, so the job appears to pass while never exercising

@@ -90,15 +90,49 @@ Registered as algorithm providers rather than in the static catalog above. They 
 | Procedure | Args | Yields |
 |---|---|---|
 | `uni.algo.reachability` | `sourceVid` (Int), optional `{nodeLabels, edgeTypes, reverse}` | `nodeId`, `distance` (Int hops; source at 0) |
-| `uni.algo.sssp` | `sourceVid` (Int), optional `{nodeLabels, edgeTypes, weightProperty}` | `nodeId`, `distance` (Float) |
-| `uni.algo.pagerank` | optional `{nodeLabels, edgeTypes, weightProperty, damping, maxIterations}` | `nodeId`, `rank` |
+| `uni.algo.sssp` | `sourceVid` (Int), optional `{nodeLabels, edgeTypes, weightProperty}` | `nodeId`, `distance` (Float; a node that cannot be reached has a row with `inf`, so filter with `WHERE distance < 1.0 / 0.0`) |
+| `uni.algo.pagerank` | optional `{nodeLabels, edgeTypes, damping, maxIterations}` | `nodeId`, `rank` |
 | `uni.path.expand` | `sourceVid` (Int), optional `{nodeLabels, edgeTypes, direction: 'out'\|'in'\|'both', minLevel, maxLevel}` | `nodeId`, `level` |
 | `uni.algo.gcpagerank` | `sourceVid`, optional `alpha`, `config` | `nodeId`, `score` (personalized PageRank) |
 | `uni.algo.gcwalks` | `sourceVids`, optional `walkLength` (10), `walksPerNode` (1), `p` (1.0), `q` (1.0), `seed` (0), `config` | `walk_id`, `step`, `nodeId` (node2vec / DeepWalk walks) |
 | `uni.algo.gcoverlap` | optional `metric` (`'count'`\|`'jaccard'`\|`'overlap'`\|`'cosine'`\|`'adamic_adar'`), `pairMode` (`'adjacent'`\|`'topk'`), `k`, `config` | `srcId`, `dstId`, `value` (neighbourhood overlap of adjacent pairs) |
 
-`uni.algo.pagerank` (lowercase, vertex-centric program, yields `rank`) is a different procedure from `uni.algo.pageRank` (§4, positional args, yields `score`). Without `nodeLabels` / `edgeTypes` the provider procedures project the whole graph.
+`uni.algo.pagerank` (lowercase, yields `rank`) is a deprecated second spelling of `uni.algo.pageRank` (§4, yields `score`), removed in 8.0.0. Both compute the same measure; this one always runs `maxIterations` updates. Without `nodeLabels` / `edgeTypes` the provider procedures project the whole graph.
 
+<!-- doc-run: setup
+from uni_db import Uni
+
+db = Uni.temporary()
+session = db.session()
+graphs = {
+    "Person": ["KNOWS"], "City": ["ROAD", "ROUTE"], "Device": ["CONNECTED_TO"],
+    "User": ["PURCHASED"], "Account": ["TRANSFERS_TO"], "Router": ["LINK"],
+    "Service": ["DEPENDS_ON"], "N": ["E"],
+}
+for label, types in graphs.items():
+    db.schema().label(label).property("name", "string").apply()
+    for edge_type in types:
+        (db.schema().edge_type(edge_type, [label], [label])
+            .property_nullable("cost", "float").property_nullable("bandwidth", "float").apply())
+ids = {}
+with session.tx() as tx:
+    for label, types in graphs.items():
+        for name in "abc":
+            tx.execute(f"CREATE (:{label} {{name: '{name}'}})")
+        for edge_type in types:
+            for start, end in ("ab", "bc"):
+                tx.execute(
+                    f"MATCH (x:{label} {{name: '{start}'}}), (y:{label} {{name: '{end}'}}) "
+                    f"CREATE (x)-[:{edge_type} {{cost: 1.0, bandwidth: 2.0}}]->(y)")
+    tx.commit()
+for row in session.query("MATCH (n) RETURN labels(n)[0] AS label, n.name AS name, id(n) AS id"):
+    ids[row["label"], row["name"]] = row["id"]
+params = {
+    "startVid": ids["Person", "a"], "startId": ids["City", "a"], "endId": ids["City", "c"],
+    "sourceId": ids["City", "a"], "targetId": ids["City", "c"],
+}
+-->
+<!-- doc-run: cypher -->
 ```cypher
 CALL uni.algo.reachability($startVid, {edgeTypes: ['KNOWS']})
 YIELD nodeId, distance
@@ -114,8 +148,7 @@ ORDER BY distance
 
 All projection-based algorithms share a common first two arguments:
 
-<!-- doc-check: skip reason="signature notation, not a query" -->
-```cypher
+```text
 CALL uni.algo.<name>(
     ['NodeLabel1', 'NodeLabel2'],   // nodeLabels: List (required)
     ['REL_TYPE1', 'REL_TYPE2'],     // relationshipTypes: List (required)
@@ -140,6 +173,8 @@ RETURN nodeId, score
 - A `graphRef` weight (`weightProperty` / `weightColumn`) is the algorithm's weight argument (`capacityProperty` for fordFulkerson / maxFlow). It is refused on an algorithm that reads no edge weights, and when the config gives the weight argument another value. With a Cypher graphRef the weight comes only from `weightColumn`; with a Named one, from the projection.
 - `includeReverse` may only repeat what the algorithm reads (see "Directed vs. Undirected"); a named projection built with `includeReverse: false` is refused by an algorithm that reads in-edges.
 - shortestPath, allSimplePaths and astar refuse a `graphRef` map.
+
+- An answer cut by `limit` / `maxLength`, or a measure whose `maxIterations` ran out before it settled, puts a warning that names the option in `result.warnings`.
 
 ### Execution Modes
 
@@ -225,9 +260,9 @@ Yields:   path (List), cost (Float), rank (Int)
 
 ```
 Args:     startNode (Node), endNode (Node), relationshipTypes (List), maxLength (Int)
-Optional: nodeLabels (List, default: null)
+Optional: nodeLabels (List, default: null), limit (Int, default: 1000)
 Yields:   path (List of node ids)
-Note:     Builds a projection over relationshipTypes; returns at most 1000 paths.
+Note:     Builds a projection over relationshipTypes. Past `limit` paths the statement warns.
 ```
 
 ### uni.algo.allPairsShortestPath
@@ -346,6 +381,8 @@ Optional: resolution (Float, default: 1.0), maxIterations (Int, default: 10),
 Yields:   nodeId (Int), communityId (Int)
 ```
 
+Moves nodes, merges each community into one node and repeats until modularity no longer grows. The result is the same on every run.
+
 ```cypher
 CALL uni.algo.louvain(['Person'], ['KNOWS'])
 YIELD nodeId, communityId
@@ -427,6 +464,8 @@ Args:     nodeLabels (List), relationshipTypes (List)
 Yields:   isBipartite (Bool), partition (Map)
 ```
 
+`partition` is a reserved word: write it in backticks (``YIELD isBipartite, `partition` ``).
+
 ### uni.algo.bridges
 
 ```
@@ -467,7 +506,7 @@ ORDER BY coreNumber DESC
 
 ```
 uni.algo.diameter(nodeLabels, relationshipTypes[, weightProperty])
-Yields:   diameter (Float), path (Path)
+Yields:   diameter (Float), path (Path)     -- path: one shortest path of that length
 
 uni.algo.metrics(nodeLabels, relationshipTypes[, weightProperty])
 Yields:   diameter (Float), radius (Float), center (List), periphery (List)
@@ -487,10 +526,13 @@ Yields:   path (List)
 ### uni.algo.elementaryCircuits / maximalCliques / graphColoring
 
 ```
-uni.algo.elementaryCircuits(nodeLabels, relationshipTypes[, limit = 1000])  YIELD cycle (List)
+uni.algo.elementaryCircuits(nodeLabels, relationshipTypes[, limit = 1000, minLength = 1, maxLength = 10])
+                                                                            YIELD cycle (List)
 uni.algo.maximalCliques(nodeLabels, relationshipTypes[, minSize = 2])       YIELD clique (List)
 uni.algo.graphColoring(nodeLabels, relationshipTypes)                       YIELD nodeId, color
 ```
+
+`elementaryCircuits` counts a self-loop as a circuit of one node. A cut by `limit` or `maxLength` is a warning.
 
 ---
 
@@ -513,6 +555,9 @@ Yields:   maxFlow (Float), flowEdges (Int)
 Note:     Uses Dinic's algorithm. Preferred over fordFulkerson for large networks.
 ```
 
+<!-- doc-run: setup
+params = {"sourceId": ids["Router", "a"], "sinkId": ids["Router", "c"]}
+-->
 ```cypher
 CALL uni.algo.maxFlow(['Router'], ['LINK'], $sourceId, $sinkId, 'bandwidth')
 YIELD maxFlow
@@ -539,7 +584,7 @@ Projection-based algorithms automatically build a CSR from the specified labels 
 |---|---|
 | `nodeLabels` | Filter to nodes with these labels only |
 | `relationshipTypes` | Filter to edges of these types only |
-| `weightProperty` | Edge property to use as weight (dijkstra, bidirectionalDijkstra, bellmanFord, kShortestPaths, allPairsShortestPath, mst, eigenvectorCentrality, katzCentrality, harmonicCentrality, randomWalk, diameter, metrics; `uni.algo.sssp` / `uni.algo.pagerank` take it in their config map) |
+| `weightProperty` | Edge property to use as weight (dijkstra, bidirectionalDijkstra, bellmanFord, kShortestPaths, allPairsShortestPath, mst, eigenvectorCentrality, katzCentrality, harmonicCentrality, randomWalk, diameter, metrics; `uni.algo.sssp` takes it in its config map, `uni.algo.pagerank` takes none) |
 | `capacityProperty` | Edge property for flow capacity (fordFulkerson, maxFlow) |
 | `heuristicProperty` | Node property for A* heuristic |
 
@@ -784,10 +829,22 @@ A guest algorithm's declared manifest `args` are now type- and arity-checked bef
 | `list` / `array` | An array/list argument |
 | `int`, `float`, `string`, `bool`, ... | The corresponding primitive |
 
-A guest declaring `args: ["value"]` can be called with a Cypher list directly — no per-arity codegen:
+A guest declaring `args: ["value"]` can be called with a Cypher list directly (here a list of node ids) — no per-arity codegen:
 
+<!-- doc-run: setup
+db.load_rhai_plugin('''
+fn uni_manifest() {
+    #{ id: "p", version: "0.1.0",
+       algorithms: [#{ name: "spread", args: ["value"], yields: ["nodeId:int", "reached:float"] }] }
+}
+fn spread(gc, seeds) {
+    gc.emit("reached", gc.set_to_map(gc.reach_fixpoint(gc.graph(), seeds, "out"), 1.0));
+}
+''', grants=["Algorithm", "GraphCompute", "HostQuery"])
+seeds = [ids["N", "a"], ids["N", "b"]]
+-->
 ```cypher
-CALL p.spread([1, 2, 3], {nodeLabels: ['N'], edgeTypes: ['E']})
+CALL p.spread($seeds, {nodeLabels: ['N'], edgeTypes: ['E']})
 ```
 
 The trailing projection-config object (`{nodeLabels, edgeTypes, includeReverse, projectAll, ...}`) is an implicit optional last argument on every guest algorithm — it need not be declared in `args`. Its graph-reference keys are read as strictly as a `uni.algo.*` `graphRef`: a mistyped value (`nodeLabels: 7`, a non-string list element, `includeReverse: 'no'`), both `edgeTypes` and its alias `relationshipTypes`, keys of two modes (Native `nodeLabels`/`edgeTypes` beside Cypher `nodeQuery`/`edgeQuery`/`weightColumn` or Named `name`), or a Native-only knob (`nodeProperties`, `edgeProperties`, `projectAll`, `weightProperty`) on a Cypher or Named projection is refused with `UniError::InvalidArgument` (Python `UniInvalidArgumentError`). Keys that are not projection keys belong to the algorithm and are checked by its own signature.

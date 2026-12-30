@@ -1124,8 +1124,8 @@ fn pairs(rows: &[HashMap<String, Value>]) -> Vec<String> {
 
 /// DERIVE inside an ASSUME body derives from the hypothetical graph.
 ///
-/// `lookup_derived_enriched` (the facts DERIVE writes from) re-runs a DERIVE
-/// rule's pattern through the adapter's `locy_l0`, which ASSUME has swapped for
+/// DERIVE evaluates each clause of its rule (`collect_derive_facts`), the
+/// pattern through the adapter's `locy_l0`, which ASSUME has swapped for
 /// its overlay; the open question was whether it instead read the base graph.
 /// Differential: the same rules and DERIVE over the same mutation, once
 /// hypothetically (ASSUME) and once for real (in a transaction, rolled back),

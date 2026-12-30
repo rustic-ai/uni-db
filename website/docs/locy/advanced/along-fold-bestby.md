@@ -17,6 +17,9 @@ ALONG dist = prev.dist + e.weight
 YIELD KEY a, KEY b, dist
 ```
 
+A clause can carry several values, separated by commas (`ALONG cost = e.weight, hops = 1`), and
+each may use any expression, `prev.<field>` included.
+
 Use `prev.<field>` to reference prior recursive step values: it reads the field of
 the fact the clause's self-reference (`mid IS shortest TO b`) matched. `prev` is only
 valid in a clause that references its own rule (or one recursive with it), so a base
@@ -58,6 +61,11 @@ plain column. A plain column has no single value per group, so the compiler
 rejects it. Every non-KEY item of a FOLD clause must be a FOLD output or an
 expression over one (`pct * 100.0 AS percent`).
 
+An output that is not yielded can still be tested (`FOLD n = COUNT(*), s = SUM(r.pct)
+REQUIRE n > 1 YIELD KEY e, s`); the facts do not carry it. A column computed from an
+output has no value until the recursion has ended, so a rule cannot read it in its own
+recursion: compute it in a rule that reads this one.
+
 Likewise, a `QUERY` may only reference columns its rule yields; `QUERY stake
 RETURN e.uid` against a rule that does not yield `e` is a compile error, not a
 column of NULLs.
@@ -80,10 +88,10 @@ other rows count **1**, and the compiler warns about it. Seed with `NULL AS n`
 to make a key present without counting it.
 
 A rule has one FOLD: every clause that folds states the same FOLD names and
-aggregates, post-FOLD `WHERE`, `REQUIRE` and `BEST BY`, and a seeding clause
-states none of them. Clauses differing there are a compile error
-(`ClauseMismatch`), where the rule used to keep the first folding clause's tail
-and silently drop the others'.
+aggregates, post-FOLD `WHERE`, `REQUIRE` and `BEST BY`, and yields the same
+expression under each non-KEY column. A seeding clause states none of the
+former, and seeds the FOLD's output itself, not a column computed from it.
+Anything else is the compile error `ClauseMismatch`.
 
 ### Distinct values
 
@@ -181,9 +189,9 @@ YIELD KEY c, risk
 
 See [Probabilistic Logic](probabilistic-logic.md) for full documentation.
 
-### Multiple FOLD Clauses
+### Several Aggregates
 
-A rule can have multiple `FOLD` clauses to compute several aggregates simultaneously:
+A clause has one `FOLD`, which computes any number of aggregates, separated by commas:
 
 ```locy
 CREATE RULE exposure AS
@@ -226,7 +234,18 @@ YIELD KEY p, n, total
 
 Post-FOLD `WHERE` can reference:
 - **FOLD output columns** (`n`, `total` in the examples above)
-- **KEY columns** (the grouped-by entities)
+- **KEY columns** (the grouped-by entities), and the properties of a node `KEY`. With
+  `YIELD KEY d AS department`, both `d` and `department` name it:
+
+```locy
+CREATE RULE over_budget AS
+MATCH (d:Department)-[:SPENT]->(i:Invoice)
+FOLD total = SUM(i.amount)
+WHERE total > d.budget
+YIELD KEY d, total
+```
+
+`REQUIRE` reads the same columns.
 
 It **cannot** reference pre-aggregation columns that were consumed by FOLD.
 
@@ -255,6 +274,13 @@ Every example above is non-recursive, where post-FOLD `WHERE` behaves exactly li
 
 There the filter is applied **once, to the converged answer** — not per iteration. The self-reference reads the rule's *unfiltered* folded value, so rows the threshold excludes can still derive further rows. They are correctly absent from the output *while having contributed to it*, which is what makes this hard to notice: the answer looks reasonable, and small acyclic examples often agree with the intended reading.
 
+<!-- doc-run: cypher -->
+<!-- doc-run: setup
+import uni_db
+
+db = uni_db.Uni.temporary()
+-->
+
 Take a sanctioned entity `S` that owns 60% of `A` and 11% of `B`, where `B` owns all of `C`:
 
 ```cypher
@@ -282,7 +308,7 @@ YIELD KEY e, agg
 
 This answers `{S, A, C}`. `B`, held at 11%, is filtered out of the result, yet still satisfies `o IS blocked` on the next hop, so everything *it* owns is derived regardless. Moving the aggregate into its own rule and filtering where it is consumed does not help — the filter still sits outside the recursion.
 
-The compiler warns with `HavingInRecursivePath`; it is a compile warning, so check `result.compile_warnings` (Rust: `result.compile_warnings()`), not `result.warnings`.
+The compiler warns with `HavingInRecursivePath`; it is a compile warning, so check `result.compile_warnings` (Rust: `result.compile_warnings()`), not `result.warnings`. In Python its code is `having_in_recursive_path`.
 
 **This is the intended behaviour when the filter selects what you see.** A child that the threshold removes from the answer must still have been visible to its parent while the fixpoint ran — that is what probabilistic rules need, and why this is a warning rather than an error. The two intents are spelled identically, so the compiler cannot tell them apart.
 
@@ -313,7 +339,22 @@ Outside recursion the direction is not policed and `REQUIRE` means exactly what 
 
 ## BEST BY (Witness Selection)
 
-`BEST BY` picks the best candidate row by ordering expression.
+`BEST BY` keeps one row for each `KEY`: the first in the given order.
+
+- Each criterion is an expression over the names of the clause, `ASC` (the default) or `DESC`.
+  Several are compared in turn: `BEST BY cost, hops DESC`.
+- The rule need not yield it: `BEST BY e.weight YIELD KEY a, b` keeps the lightest edge, and the
+  fact does not show the weight.
+- The name of a yielded column, written on its own, is that column. Anything else means what it
+  means in the body: with `b.cost AS cost`, `BEST BY e.cost` ranks by the edge and `BEST BY cost`
+  by the node.
+- The rows of all clauses are ranked together, so every clause states the same `BEST BY`.
+- A `PROB` column is ranked with the probabilities of the referenced facts multiplied in. It can
+  only be ranked by its name, not by an expression that computes with it.
+- Rows equal in all of them are decided by the remaining columns, so the choice is the same on
+  every run. `deterministic_best_by = false` skips that comparison and takes any of them.
+- In a recursive rule the choice is made while the recursion runs: a path that is worse than the
+  one held is not extended.
 
 ```locy
 CREATE RULE cheapest AS
@@ -335,6 +376,8 @@ YIELD KEY a, KEY b, cost
 `BEST BY` picks one witness row; a declared lattice fold aggregates across all of them. Combining the two in one rule is rejected at compile time with `BestByWithMonotonicFold`.
 
 The guard is **syntactic** over the six declared lattice folds (`MSUM`, `MMAX`, `MMIN`, `MCOUNT`, `MNOR`, `MPROD`) and applies to **every** rule, recursive or not. It is deliberately decoupled from the recursion monotonicity check, so `BEST BY` combined with `MAX`, `MIN`, `COUNT` or `COLLECT` is legal even though those aggregates are monotone.
+
+A `FOLD` already leaves one row for each `KEY`, so `BEST BY` has nothing to choose there. Its one effect is in a recursion: `BEST BY m ASC` after `FOLD m = MIN(..)`, or `DESC` after `MAX`, drops the rows that cannot be the result, so that a recursion over a cycle ends.
 
 To get both, compute the aggregate in its own rule and reference it with `IS` from the `BEST BY` rule.
 

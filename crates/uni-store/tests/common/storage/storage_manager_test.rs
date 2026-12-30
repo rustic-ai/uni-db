@@ -31,20 +31,43 @@ async fn setup_storage(path: &std::path::Path) -> (Arc<StorageManager>, Arc<Sche
     (storage, schema_manager)
 }
 
-/// Construction on a clean directory should succeed (exercises recover_all_staging_tables).
+/// Opening a store drops and creates no table. `vertices_Person_staging` is the
+/// table of label `Person_staging`; an open once took it for an unfinished copy
+/// of the table of `Person` and dropped it.
 #[tokio::test]
-async fn test_recover_staging_clean_directory() {
+async fn an_open_leaves_every_table_as_it_is() {
     let dir = tempdir().unwrap();
-    let (storage, _schema) = setup_storage(dir.path()).await;
-
-    // Just verify it didn't panic during construction
-    assert!(
-        storage
-            .schema_manager_arc()
-            .schema()
-            .labels
-            .contains_key("Person")
+    let (storage, schema) = setup_storage(dir.path()).await;
+    assert_eq!(
+        storage.head_backend().table_names().await.unwrap(),
+        Vec::<String>::new(),
+        "an open of an empty directory makes no table"
     );
+    let ids = arrow_array::RecordBatch::try_from_iter([(
+        "_vid",
+        Arc::new(arrow_array::UInt64Array::from(vec![1, 2, 3])) as arrow_array::ArrayRef,
+    )])
+    .unwrap();
+    let tables = ["vertices_Person_staging", "vertices_staging"];
+    for table in tables {
+        storage
+            .head_backend()
+            .create_table(table, vec![ids.clone()])
+            .await
+            .unwrap();
+    }
+    drop(storage);
+
+    let storage = StorageManager::new(dir.path().join("storage").to_str().unwrap(), schema)
+        .await
+        .unwrap();
+    let mut held = storage.head_backend().table_names().await.unwrap();
+    held.sort();
+    assert_eq!(held, tables);
+    for table in tables {
+        let rows = storage.head_backend().count_rows(table, None).await;
+        assert_eq!(rows.unwrap(), 3, "{table}");
+    }
 }
 
 /// Fresh database should report zero compaction state.

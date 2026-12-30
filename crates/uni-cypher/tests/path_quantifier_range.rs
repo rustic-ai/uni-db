@@ -132,3 +132,28 @@ fn relationship_form_variable_length_unaffected() {
         "relationship-form `*..2` must still parse"
     );
 }
+
+#[test]
+fn relationship_bound_beyond_u32_errors() {
+    // `*4294967297` was cut to 32 bits and parsed as `*1`.
+    let mut accepted = Vec::new();
+    for bound in [
+        "4294967296",
+        "4294967297..",
+        "..4294967296",
+        "1..4294967298",
+    ] {
+        let query = format!("MATCH (a)-[r*{bound}]->(b) RETURN a");
+        let outcome = parse_catching_panic(&query).expect("parser must not panic");
+        if outcome.is_ok() {
+            accepted.push(bound);
+        }
+    }
+    assert!(accepted.is_empty(), "accepted: {accepted:?}");
+}
+
+#[test]
+fn relationship_bound_of_u32_max_parses() {
+    // Control: the largest bound that can be held.
+    assert!(parse("MATCH (a)-[r*1..4294967295]->(b) RETURN a").is_ok());
+}

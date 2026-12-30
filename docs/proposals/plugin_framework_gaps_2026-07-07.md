@@ -1,5 +1,7 @@
 # uni-db Plugin Framework — Gaps Review (2026-07-07)
 
+> **State on 2026-12-29:** Shipped in 3.0.0, except what §0.3 leaves open.
+
 **Status:** Findings. Adversarial, code-only audit. **Superseded by §0 (2026-07-09, P0 + P1 subtractive tier), §0.1 (2026-07-10, P2 quick-wins + compute-surface opens, v3.1.0), §0.2 (2026-07-10, P2 M-tier completion, v3.2.0), and §0.3 (2026-07-10, deferred-P2 tranche D1 + D2-uniqueness + D3-fixed-arity, v3.5.0). P0/P1 fully shipped; P2 fully addressed; the tractable deferred-P2 items (D1/D2-uniqueness/D3-fixed-arity) now built, their heavier tails + D4 deferred with rationale.**
 **Method:** 10 parallel code-reading auditors, one per extension domain, each required to verify every claim against three things — the **trait**, its **registrar** method, and its **runtime dispatch/call-site**. Docs, memory, and prior gaps files were explicitly excluded as sources. A surface counts as "delivered" only if the engine actually invokes a registered plugin of that kind at runtime.
 **Motivating question:** Can a third party build a BFS/DFS reachability function as a plugin? (Answer at time of writing: **no** — see §7. **As of 2026-07-09: yes**, through the front door via `AlgorithmProvider` + `GraphView` — see §0.)

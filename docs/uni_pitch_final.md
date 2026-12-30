@@ -91,7 +91,7 @@ In structured, relational domains, "physics" means the rules governing how the w
 
 Locy — Logic + Cypher — encodes this physics as formal, executable rules with recursive evaluation to guaranteed fixed points. Rules are:
 
-**Predefined and versioned.** Authored, reviewed, tested against Uni's TCK (519/519 scenarios passing at 100%), deployed, and updated as the domain evolves.
+**Predefined and versioned.** Authored, reviewed, tested against Uni's TCK (586 scenarios), deployed, and updated as the domain evolves.
 
 **Composable.** The module system (`MODULE acme.compliance; USE acme.common`) lets different teams own different domains of physics. They compose cleanly via stratified evaluation with guaranteed convergence.
 
@@ -115,7 +115,8 @@ The physics is encoded. Now you can *use* it.
 
 ```locy
 ASSUME {
-    DELETE (firewall)-[:PROTECTS]->(server)
+    MATCH (firewall:Firewall)-[r:PROTECTS]->(server:Server)
+    DELETE r
 }
 THEN {
     QUERY reachable_from_internet 

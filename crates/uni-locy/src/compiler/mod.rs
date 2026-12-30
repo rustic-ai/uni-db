@@ -1,6 +1,7 @@
 pub mod dependency;
 pub mod errors;
 pub mod models;
+mod rename;
 mod scope;
 pub mod stratify;
 pub mod typecheck;
@@ -13,11 +14,11 @@ use std::collections::HashMap;
 use uni_cypher::locy_ast::{
     AbduceQuery, DeriveCommand, ExplainRule, GoalQuery, LocyProgram, LocyStatement, RuleDefinition,
 };
+use uni_cypher::visit::unbound_name;
 
 use crate::config::LocyConfig;
 use crate::types::{CompiledAssume, CompiledCommand, CompiledProgram, Stratum};
 use errors::LocyCompileError;
-pub(crate) use scope::free_variables;
 pub use typecheck::{
     AggregateOracle, DirectionOracle, MonotonicityOracle, default_aggregate_oracle,
     default_direction_oracle, default_monotonicity_oracle,
@@ -394,40 +395,38 @@ fn check_query_variables(
     }
     let columns: Vec<String> = rule.yield_schema.iter().map(|c| c.name.clone()).collect();
 
-    fn free_vars(expr: &Expr, out: &mut Vec<String>) {
-        out.extend(scope::free_variables(expr));
-    }
-
-    let mut referenced = Vec::new();
+    let mut referenced: Vec<&Expr> = Vec::new();
     let mut aliases = Vec::new();
     if let Some(w) = &query.where_expr {
-        free_vars(w, &mut referenced);
+        referenced.push(w);
     }
-    let mut order_refs = Vec::new();
+    let mut order_refs: Vec<&Expr> = Vec::new();
     if let Some(rc) = &query.return_clause {
         for item in &rc.items {
             if let ReturnItem::Expr { expr, alias, .. } = item {
-                free_vars(expr, &mut referenced);
+                referenced.push(expr);
                 aliases.extend(alias.iter().cloned());
             }
         }
         for sort in rc.order_by.iter().flatten() {
-            free_vars(&sort.expr, &mut order_refs);
+            order_refs.push(&sort.expr);
         }
     }
 
+    let is_column = |name: &str| columns.iter().any(|column| column == name);
+    let is_alias = |name: &str| aliases.iter().any(|alias| alias == name);
     let unknown = referenced
         .iter()
-        .find(|v| !columns.contains(v))
+        .find_map(|expr| unbound_name(expr, is_column))
         .or_else(|| {
             order_refs
                 .iter()
-                .find(|v| !columns.contains(v) && !aliases.contains(v))
+                .find_map(|expr| unbound_name(expr, |name| is_column(name) || is_alias(name)))
         });
     match unknown {
         Some(variable) => Err(LocyCompileError::UnknownQueryVariable {
             rule: rule_name.to_string(),
-            variable: variable.clone(),
+            variable,
             available: columns,
         }),
         None => Ok(()),
@@ -470,10 +469,7 @@ fn check_command_where(
     };
     available.sort();
     available.dedup();
-    match scope::free_variables(where_expr)
-        .into_iter()
-        .find(|v| !available.contains(v))
-    {
+    match unbound_name(where_expr, |name| available.iter().any(|v| v == name)) {
         Some(variable) => Err(LocyCompileError::UnboundVariable {
             rule: rule_name.to_string(),
             slot: slot.to_string(),

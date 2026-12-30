@@ -34,6 +34,7 @@ use uni_plugin::{FnError, PluginError, PluginRegistrar, QName, SideEffects};
 
 use crate::procedures_plugin::host_args::{arg, arg_with_default, empty_map, naming_arg};
 use crate::projection_store::{ProjectionEntry, ProjectionSourceKind, estimate_bytes, for_storage};
+use crate::query::deep_stack;
 use crate::query::executor::procedure_host::QueryProcedureHost;
 
 // Rust guideline compliant
@@ -196,10 +197,14 @@ fn built_from(host: &QueryProcedureHost, input: &ProjectionInput) -> crate::auth
         } => {
             let judge = host.judge();
             for query in [node_query, edge_query] {
-                match uni_cypher::parse(query) {
-                    Ok(ast) => fields.merge(&judge.fields_of(&ast).or_everything()),
+                let named = deep_stack::run(deep_stack::bytes_for_statement(query), || {
+                    let ast = uni_cypher::parse(query).ok()?;
+                    Some(judge.fields_of(&ast).or_everything())
+                });
+                match named {
+                    Some(named) => fields.merge(&named),
                     // It fails when it runs, and stores nothing.
-                    Err(_) => {
+                    None => {
                         fields.add_any_label();
                         fields.add_any_rel_type();
                     }

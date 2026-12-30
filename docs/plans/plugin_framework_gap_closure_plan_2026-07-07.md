@@ -1,5 +1,8 @@
 # uni-db Plugin Framework — Gap-Closure Phase Plan (2026-07-07)
 
+**Status:** mostly shipped in 3.0.0. What was left is listed, with later findings, in
+`docs/proposals/plugin_framework_gaps_2026-07-07.md`.
+
 **Companion to:** `docs/proposals/plugin_framework_gaps_2026-07-07.md` (the audit + demand calibration).
 **Scope:** a sequenced, demand-calibrated implementation plan to close the *genuine* gaps and align the advertised plugin API with what the engine can actually honor.
 **Not a completeness checklist.** Priorities follow §8c demand, not §2 completeness. Some of the highest-value work is *subtractive* (delete traits that shouldn't exist) and much of the rest is *"ship as built-in/config,"* not *"add a plugin trait."*

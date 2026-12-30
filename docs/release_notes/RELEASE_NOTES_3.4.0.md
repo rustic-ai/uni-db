@@ -32,6 +32,7 @@ MATCH ((a)-[:E]->(b)){2} RETURN a.id
 
 // 3.4.0: write the endpoints explicitly …
 MATCH (s)((a)-[:E]->(b)){2}(e) RETURN s.id, e.id
+
 // … or read the group variable
 MATCH ((a)-[:E]->(b)){2} RETURN [n IN a | n.id]
 ```

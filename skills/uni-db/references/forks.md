@@ -178,6 +178,10 @@ db.drop_fork("scenario")
 
 Typed exceptions carry payload attributes:
 
+<!-- doc-run: setup
+parent = primary.fork("a").build()
+children = [parent.fork(name).build() for name in ("b", "c")]
+-->
 ```python
 try:
     db.drop_fork("a")
@@ -190,6 +194,28 @@ except uni_db.UniForkInUseError as e:
 except uni_db.UniForkBudgetExceededError as e:
     print(e.current, e.max)       # 100 100
 ```
+
+Types returned (attributes are read-only):
+
+| Type | Attributes and methods |
+|---|---|
+| `ForkBuilder` (from `session.fork(name)`) | `.new_()` (must not exist), `.ttl(timedelta)`, `.build()` -> `Session` |
+| `ForkInfo` (`list_forks()`, `fork_info(name)`) | `id: ForkId`, `name`, `parent_fork_id: ForkId \| None`, `parent_snapshot_id`, `created_at: datetime`, `ttl_expires_at: datetime \| None`, `schema_version_at_creation`, `datasets: dict[str, str]`, `status: ForkStatus` |
+| `ForkId` | `str(id)`, `ForkId.parse(text)` |
+| `ForkStatus` | `Pending`, `Active`, `Tombstoned`, `Unknown`; compare with `==` (not an `enum.Enum`) |
+| `ForkCheck` (`check_forks(name=None)`) | `name`, `state` (`"sound"`, `"at_risk"`, `"copied"`, `"moved"`, `"damaged"`; the worst of its tables), `tables: list[ForkTableCheck]` |
+| `ForkTableCheck` | `table`, `state`, `base`, `pinned`, `missing_data`, `missing_deletions`, `missing_indexes: list[str]`, `example: str \| None` |
+| `ForkDiff` (`diff_forks`, `diff_fork_primary`) | `vertices: VertexDiff`, `edges: EdgeDiff`, `is_empty()`, `total_rows()`, `invert()` |
+| `VertexDiff` / `EdgeDiff` | `added`, `deleted` (lists of `DiffVertex` / `DiffEdge`), `changed` (list of `VertexPropertyChange` / `EdgePropertyChange`), `is_empty()`, `total_rows()` |
+| `DiffVertex` | `label`, `uid`, `vid: int \| None`, `properties` |
+| `DiffEdge` | `edge_type`, `edge_uid`, `src_uid`, `dst_uid`, `properties` |
+| `VertexPropertyChange` | `label`, `uid`, `after_uid`, `ext_id: str \| None`, `vid: int \| None`, `changes: list[PropertyChange]` |
+| `EdgePropertyChange` | `edge_type`, `eid`, `src_uid`, `dst_uid`, `after_src_uid`, `after_dst_uid`, `changes: list[PropertyChange]` |
+| `PropertyChange` | `key`, `before`, `after` |
+| `PromotePattern` | `PromotePattern.label(name, where_clause=None)` (the vertex is `n`), `PromotePattern.edge_type(name, where_clause=None)` (the edge is `r`); `kind` |
+| `PromoteOptions` | `PromoteOptions(upsert=False, delete_promotion=False, on_conflict=ConflictPolicy.Skip)`, for `promote_from_fork_with_options(name, patterns, options)` |
+| `ConflictPolicy` | `Skip`, `Overwrite` |
+| `PromoteReport` | `vertices_inserted`, `vertices_updated`, `vertices_skipped_no_op`, `vertices_deleted`, `vertices_skipped_no_ext_id_for_delete`, `vertices_conflicting`, `vertices_skipped_uid_conflict`, `edges_inserted`, `edges_skipped`, `edges_skipped_duplicate`, `edges_skipped_no_endpoint`, `per_pattern_inserted: list[int]` |
 
 See `bindings/uni-db/examples/fork_quickstart.py` and
 `bindings/uni-db/examples/fork_audit.py` for runnable demos. Full
@@ -270,6 +296,15 @@ let report = db.promote_from_fork(
 
 Python:
 
+<!-- doc-run: setup
+from uni_db import DataType
+
+db.schema().edge_type("KNOWS", ["Person"], ["Person"]).property("since", DataType.INT64()).apply()
+staging = primary.fork("staging").build()
+with staging.tx() as tx:
+    tx.execute("CREATE (:Person {name: 'Ada'})-[:KNOWS {since: 2024}]->(:Person {name: 'Bo'})")
+    tx.commit()
+-->
 ```python
 report = db.promote_from_fork(
     "staging",

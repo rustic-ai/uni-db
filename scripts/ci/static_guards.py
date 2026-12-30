@@ -33,6 +33,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
+NOTEBOOK_GENERATORS = sorted(
+    path.relative_to(ROOT).as_posix()
+    for pattern in (
+        "examples/rust/generate_notebooks.py",
+        "bindings/*/examples/generate_notebooks.py",
+        "website/scripts/generate_*notebook*.py",
+    )
+    for path in ROOT.glob(pattern)
+)
+
 # (name, argv, what to do when it fails).
 GUARDS: list[tuple[str, list[str], str]] = [
     # Static check (no compile): every wheel variant must enable the plugin
@@ -50,10 +60,15 @@ GUARDS: list[tuple[str, list[str], str]] = [
         [sys.executable, "scripts/ci/check_version_consistency.py"],
         "derive the version from the workspace Cargo version; never hardcode it",
     ),
-    (
-        "generated Locy notebooks",
-        [sys.executable, "website/scripts/generate_locy_notebooks.py", "--check"],
-        "run `python3 website/scripts/generate_locy_notebooks.py`",
+    # Nearly every notebook comes from a generator. They are found by name, so
+    # an edit of a generated notebook alone fails here, whichever wrote it.
+    *(
+        (
+            f"generated notebooks: {generator}",
+            [sys.executable, generator, "--check"],
+            f"edit the generator, never the notebook, then run `python3 {generator}`",
+        )
+        for generator in NOTEBOOK_GENERATORS
     ),
     # Documented counts must match what source or the filesystem already
     # asserts: plugin surfaces, graph algorithms, both TCK suites' feature
@@ -77,6 +92,13 @@ GUARDS: list[tuple[str, list[str], str]] = [
         "documented Python symbols",
         [sys.executable, "scripts/ci/check_doc_symbols.py"],
         "fix the doc, or add the method to bindings/uni-db/uni_db/__init__.pyi",
+    ),
+    # The pages that list every procedure, function and error are written by
+    # hand, so a new or renamed one has to fail here until its page has it.
+    (
+        "reference pages",
+        [sys.executable, "scripts/ci/check_reference_pages.py"],
+        "correct website/docs/reference/{procedures,functions,errors}.md",
     ),
     # The guards above all compare Python to Python, so a Rust field or error
     # variant that never got bound is invisible to them -- which is how

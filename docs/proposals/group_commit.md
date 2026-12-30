@@ -1,7 +1,7 @@
 # Proposal: Group Commit on the WAL Flush Seam
 
-**Status:** Proposed (bench-first — implementation pending the measured
-headroom below justifying the risk)
+> **State on 2026-12-29:** Not built. Its measurement decided against it on local storage; to be looked at again for a log on an object store.
+
 **Date:** 2026-06-10
 **Driven by:** architecture review 2026-06-10 §2.5 / §9 item 10
 

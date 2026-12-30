@@ -28,6 +28,67 @@ pub(crate) fn normalize_identifier(s: &str) -> String {
     }
 }
 
+/// The text of a parsed part of a statement without its comments.
+///
+/// A comment stands where white space may, so what is around it stays apart: by
+/// the white space beside the comment, or by one space if there is none.
+/// Comment signs inside a string or a quoted name are text.
+fn without_comments(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    // `None` until a comment is met: most texts have none.
+    let mut kept: Option<String> = None;
+    let mut copied = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        // Read as bytes: `at` may stand inside a character, but not where a
+        // byte of ASCII is.
+        let end = match bytes[at] {
+            quote @ (b'\'' | b'"' | b'`') => {
+                let mut end = at + 1;
+                while end < bytes.len() && bytes[end] != quote {
+                    // A quoted name has no `\` escapes.
+                    end += if bytes[end] == b'\\' && quote != b'`' {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                at = end + 1;
+                continue;
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                text[at..].find('\n').map_or(text.len(), |n| at + n)
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                let body = at + 2;
+                text[body..]
+                    .find("*/")
+                    .map_or(text.len(), |n| body + n + "*/".len())
+            }
+            _ => {
+                at += 1;
+                continue;
+            }
+        };
+        let kept = kept.get_or_insert_with(String::new);
+        kept.push_str(&text[copied..at]);
+        let after = &text[end..];
+        let space = after.len() - after.trim_start().len();
+        if !kept.ends_with(char::is_whitespace) {
+            kept.push_str(if space == 0 { " " } else { &after[..space] });
+        }
+        at = end + space;
+        copied = at;
+    }
+    match kept {
+        None => Cow::Borrowed(text),
+        Some(mut kept) => {
+            kept.push_str(&text[copied..]);
+            Cow::Owned(kept)
+        }
+    }
+}
+
 /// The name an identifier pair denotes; see [`normalize_identifier`].
 fn ident(pair: &Pair<Rule>) -> String {
     normalize_identifier(pair.as_str())
@@ -243,13 +304,39 @@ fn build_single_query(pair: Pair<Rule>) -> Result<Query, ParseError> {
     }
 }
 
+/// Builds a single query: a statement, a part of a `UNION` or a subquery's body.
+///
+/// # Errors
+///
+/// Fails for a clause that does not build, and for one behind `RETURN`, which
+/// only ends a query. The grammar takes any order of clauses.
 pub(crate) fn build_statement(pair: Pair<Rule>) -> Result<Statement, ParseError> {
-    let clauses = pair
-        .into_inner()
-        .map(build_clause)
-        .collect::<Result<Vec<_>, _>>()?;
-
+    let mut clauses: Vec<Clause> = Vec::new();
+    for clause in pair.into_inner() {
+        if matches!(clauses.last(), Some(Clause::Return(_))) {
+            return Err(ParseError::new(format!(
+                "SyntaxError: InvalidClauseComposition - {} cannot follow RETURN, which must be \
+                 the last clause of a query; use WITH to pass rows on to another clause",
+                clause_keyword(&clause)
+            )));
+        }
+        clauses.push(build_clause(clause)?);
+    }
     Ok(Statement { clauses })
+}
+
+/// The keyword that `clause` starts with, as messages show it.
+fn clause_keyword(clause: &Pair<Rule>) -> String {
+    let mut words = clause
+        .as_str()
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .map(str::to_ascii_uppercase);
+    let first = words.next().unwrap_or_default();
+    match first.as_str() {
+        "OPTIONAL" => "OPTIONAL MATCH".to_string(),
+        "DETACH" => "DETACH DELETE".to_string(),
+        _ => first,
+    }
 }
 
 pub(crate) fn build_clause(pair: Pair<Rule>) -> Result<Clause, ParseError> {
@@ -1157,7 +1244,9 @@ fn make_function_call(
     let name = extract_dotted_name(base)
         .ok_or_else(|| ParseError::new(format!("Invalid call base: {base:?}")))?;
     Ok(Expr::FunctionCall {
-        name,
+        // Read as a variable first, which has no `.` in a plan. A function's
+        // name keeps its own: `` `a.b.f`(1) `` calls what `a.b.f(1)` calls.
+        name: as_written(&name).into_owned(),
         args,
         distinct,
         window_spec,
@@ -1904,14 +1993,11 @@ fn parse_quantifier_bound(s: &str) -> Result<u32, ParseError> {
 ///
 /// Returns [`ParseError`] when a bound is not a valid non-negative `u32`.
 fn build_path_quantifier(pair: Pair<Rule>) -> Result<Range, ParseError> {
-    let has_comma = pair.as_str().contains(',');
+    let text = without_comments(pair.as_str());
+    let has_comma = text.contains(',');
     // `{` and any leading whitespace are silent in the grammar, so a leading
     // comma in the raw text means the lower bound was omitted (`{,m}`).
-    let empty_lower = pair
-        .as_str()
-        .trim_start_matches('{')
-        .trim_start()
-        .starts_with(',');
+    let empty_lower = text.trim_start_matches('{').trim_start().starts_with(',');
     let mut inner = pair.into_inner().peekable();
 
     let Some(first) = inner.next() else {
@@ -2103,7 +2189,7 @@ fn build_relationship_pattern(pair: Pair<Rule>) -> Result<RelationshipPattern, P
 fn build_single_return_item(pair: Pair<Rule>) -> Result<ReturnItem, ParseError> {
     let mut inner = pair.into_inner();
     let expr_pair = inner.next().unwrap();
-    let source_text = expr_pair.as_str().trim().to_string();
+    let source_text = without_comments(expr_pair.as_str()).trim().to_string();
     let expr = build_expression(expr_pair)?;
     let alias = if inner.next().is_some() {
         // AS keyword consumed; next is the alias identifier
@@ -2198,7 +2284,13 @@ fn parse_range_bound(pair: &Pair<Rule>) -> Result<u32, ParseError> {
             val
         )));
     }
-    Ok(val as u32)
+    // Cut to its low 32 bits, `*4294967296..` matched from length 0 on.
+    u32::try_from(val).map_err(|_| {
+        ParseError::new(format!(
+            "SyntaxError: InvalidRelationshipPattern - Range bound '{val}' is larger than {}",
+            u32::MAX
+        ))
+    })
 }
 
 fn build_range(pair: Pair<Rule>) -> Result<Range, ParseError> {
@@ -3203,6 +3295,94 @@ pub(crate) fn build_string_literal(pair: Pair<Rule>) -> Result<String, ParseErro
         unescape_string(content, quote_char)
     } else {
         Err(ParseError::new("Expected string literal".to_string()))
+    }
+}
+
+#[cfg(test)]
+mod clause_order_tests {
+    use crate::grammar::parse;
+
+    /// `RETURN` ends every single query, wherever that is written.
+    #[test]
+    fn no_clause_follows_return() {
+        for (query, clause) in [
+            (
+                "MATCH (a) RETURN a.i AS x MATCH (b) RETURN b.i AS y",
+                "MATCH",
+            ),
+            (
+                "RETURN 1 AS x optional match (b) RETURN b",
+                "OPTIONAL MATCH",
+            ),
+            ("RETURN 1 AS x RETURN 2 AS y", "RETURN"),
+            ("MATCH (a) RETURN a ORDER BY a.i LIMIT 1 SET a.i = 2", "SET"),
+            ("MATCH (a) RETURN a DETACH DELETE a", "DETACH DELETE"),
+            ("RETURN 1 AS x WITH x RETURN x", "WITH"),
+            (
+                "RETURN 1 AS x UNION RETURN 2 AS x UNWIND [1] AS y",
+                "UNWIND",
+            ),
+            ("EXPLAIN RETURN 1 AS x CREATE (a)", "CREATE"),
+            (
+                "CALL { RETURN 1 AS x MATCH (b) RETURN b } RETURN b",
+                "MATCH",
+            ),
+            (
+                "MATCH (a) WHERE EXISTS { MATCH (b) RETURN b MATCH (c) } RETURN a",
+                "MATCH",
+            ),
+            (
+                "RETURN COUNT { MATCH (b) RETURN b UNWIND [1] AS x } AS n",
+                "UNWIND",
+            ),
+            ("RETURN COLLECT { RETURN 1 AS x MERGE (c) } AS l", "MERGE"),
+        ] {
+            let error = parse(query).expect_err(query).to_string();
+            assert!(
+                error.contains(&format!(
+                    "InvalidClauseComposition - {clause} cannot follow"
+                )),
+                "{query}: {error}"
+            );
+        }
+        for query in [
+            "MATCH (a) RETURN a.i AS x ORDER BY x SKIP 1 LIMIT 2",
+            "MATCH (a) RETURN a.i AS x VERSION AS OF 'v'",
+            "RETURN 1 AS x UNION ALL RETURN 2 AS x",
+            "RETURN COUNT { MATCH (b) RETURN b } AS n",
+        ] {
+            parse(query).expect(query);
+        }
+    }
+}
+
+#[cfg(test)]
+mod comment_tests {
+    use super::without_comments;
+
+    /// A comment goes, what it stood between stays apart, and comment signs in
+    /// strings and quoted names are text.
+    #[test]
+    fn comments_are_taken_out_of_text() {
+        for (text, want) in [
+            ("d.a", "d.a"),
+            ("d.a / d.b", "d.a / d.b"),
+            ("d.a IS NULL   // Columns", "d.a IS NULL   "),
+            ("d.a /* x */ + d.b", "d.a + d.b"),
+            ("d.a/* x */IS NULL", "d.a IS NULL"),
+            ("d.a/* x */ IS NULL", "d.a IS NULL"),
+            ("d.a + // one\n d.b", "d.a + d.b"),
+            ("d.a +// one\n d.b", "d.a +\n d.b"),
+            ("d.a /* 1 */ /* 2 */ // 3\n+ 1", "d.a + 1"),
+            ("'// no' + \"/* no */\"", "'// no' + \"/* no */\""),
+            (r"'it\'s // no' // yes", r"'it\'s // no' "),
+            ("n.`a // b` // c", "n.`a // b` "),
+            (r"n.`a\` // c", r"n.`a\` "),
+            ("'é' /* é */ + 'é'", "'é' + 'é'"),
+            ("a /* 'x */ + b", "a + b"),
+        ] {
+            assert_eq!(without_comments(text), want, "{text:?}");
+        }
     }
 }
 

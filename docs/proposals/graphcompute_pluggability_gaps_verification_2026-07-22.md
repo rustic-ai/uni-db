@@ -1,7 +1,9 @@
 # GraphCompute Pluggability Gaps — Source Verification
 
+> **State on 2026-12-29:** The gaps it confirms were closed in 3.2.0.
+
 **Date:** 2026-07-22
-**Status:** Verification report (no code changes; closure plan proposed, not scheduled)
+Verification report; it changes no code.
 **Source of claims:** `uniscape/packages/uniscape-mcts/docs/UNIDB_PLUGGABILITY_GAPS.md` —
 a field report of 12 gaps hit while building `uniscape-mcts` (arena / kernel MCTS
 rollout) and `uniscape-influence` (influence maximization) on uni-db's GraphCompute /

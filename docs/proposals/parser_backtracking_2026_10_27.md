@@ -1,5 +1,7 @@
 # Cypher parser backtracking issue and repair status
 
+> **State on 2026-12-29:** Shipped in 5.0.0.
+
 Date: 2026-10-27. Status: parser repair validated; remaining CI run completed with a strict IAI comparison alert.
 
 The Cypher parser could spend seconds parsing a query only a few hundred bytes

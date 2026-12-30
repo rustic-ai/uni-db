@@ -1,0 +1,54 @@
+# Function and type names that docs/UNI_BLACK_BOOK.md and AGENTS.md may put in
+# backticks although the code does not have them (check_doc_symbols.py).
+#
+# Each line is `name: reason`. Good reasons: the name belongs to another project, is
+# made up in an example, or the text says that it is gone and what to use instead.
+# A name the text describes as current needs its successor in the text, not a line
+# here. A line that nothing needs is an error.
+
+# Of the storage engine and the query engine underneath.
+as_s3_options: Lance's `StorageOptions`
+CreateIndexBuilder: Lance
+delete_unverified: option of Lance's version cleanup
+is_shallow: field of Lance's clone operation
+ScanScheduler: Lance
+unindexed_fragments: Lance
+BinaryTypeCoercer: DataFusion
+build_time: metric of DataFusion's join operators
+regexp_match: DataFusion function
+sort_spill_reservation_bytes: DataFusion option
+target_partitions: DataFusion option
+
+# Of other libraries and languages.
+CancelHandle: Extism
+KeyboardInterrupt: Python
+PatternSyntaxException: Java
+StackOverflowError: Java
+UnicodeScript: Java
+
+# Made up, or standing for any value, in an example or a formula.
+ResearchPaper: label of an example
+compliance_check: rule of an example
+node_or_rel: parameter in the signature of a Cypher function
+max_term_id: quantity in a formula
+nfa_state: part of a key in the description of an algorithm
+child_branch: any branch, in a chain of them
+fork_branch_name: argument in a sketched call
+parent_token: any token, in a sketched call
+child_overlay: operand of a formula
+parent_overlay: operand of a formula
+
+# Composed while running, so the code has only the beginning.
+__deriv_clause: `FOLD_DISCRIMINATOR_COL_PREFIX` and what the column tells apart
+__deriv_vid_: `FOLD_DISCRIMINATOR_COL_PREFIX` and what the column tells apart
+__deriv_eid_: `FOLD_DISCRIMINATOR_COL_PREFIX` and what the column tells apart
+__deriv_path_: `FOLD_DISCRIMINATOR_COL_PREFIX` and what the column tells apart
+__deriv_ref_: `FOLD_DISCRIMINATOR_COL_PREFIX` and what the column tells apart
+__key_dt_p: index key column of the property `p` of an example
+_anon_0: name the parser gives an element without one
+__rebound_r: name the planner gives a second binding of `r` in an example
+
+# Gone, and the text says so.
+PluginConfig: the text says that there is no such type
+config_get: the text says that it is not implemented
+config_param: the text says that it is not implemented

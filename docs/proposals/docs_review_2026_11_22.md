@@ -1,5 +1,7 @@
 # Documentation review against the code (2026-11-22, uni-db 6.0.0)
 
+> **State on 2026-12-29:** The findings were fixed in 6.0.0.
+
 Eight reviews checked `website/docs/`, `skills/uni-db/` and `docs/UNI_BLACK_BOOK.md`
 against the code at `f7b99b71`. Each finding names the doc location and the code that
 contradicts it. Probes ran against the Python bindings built from this tree. About 900

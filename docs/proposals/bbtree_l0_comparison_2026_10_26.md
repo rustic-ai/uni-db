@@ -1,5 +1,7 @@
 # L0 property index: BTreeMap versus bbtree
 
+> **State on 2026-12-29:** Research, closed. The L0 property index stays a `BTreeMap`.
+
 Date: 2026-10-26. Experimental comparison complete; no production change.
 
 ## Decision

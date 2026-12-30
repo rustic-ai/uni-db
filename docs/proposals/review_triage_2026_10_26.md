@@ -1,5 +1,7 @@
 # Uni correctness and performance triage
 
+> **State on 2026-12-29:** The findings were fixed in 5.0.0; see `review_fixes_2026_10_26.md`.
+
 Assessment date: October 26, 2026. This preserves the triage before implementation.
 See the [corrections and validation](review_fixes_2026_10_26.md) for current local
 implementation status. Scope: the seven findings in the

@@ -1,5 +1,7 @@
 # Performance Tuning Guide
 
+<!-- doc-run: cypher -->
+
 This guide covers strategies for optimizing Uni's performance across query execution, storage, indexing, and resource utilization.
 
 ## Performance Overview
@@ -13,6 +15,27 @@ Uni's performance characteristics (indicative numbers from internal benchmarks; 
 | Vector KNN (k=10) | 1-3ms | Index tuning |
 | Aggregation (1M rows) | 50-200ms | Predicate pushdown |
 | Bulk insert (10K) | 5-10ms | Batch size |
+
+The Cypher examples below run on a small graph like this one:
+
+```python
+import uni_db
+
+db = uni_db.Uni.temporary()  # or Uni.open("./my-graph")
+session = db.session()
+with session.tx() as tx:
+    tx.execute("CREATE LABEL Paper (title STRING, abstract STRING, venue STRING, year INT32)")
+    tx.execute("CREATE LABEL Company (id STRING)")
+    tx.execute("CREATE LABEL Person (name STRING, active BOOL)")
+    tx.execute(
+        "CREATE (:Paper {title: 'Attention Is All You Need', venue: 'NeurIPS', year: 2017})"
+        "-[:CITES]->(:Paper {title: 'Layer Normalization', venue: 'arXiv', year: 2016})"
+        "-[:CITES]->(:Paper {title: 'Batch Normalization', venue: 'ICML', year: 2015})"
+    )
+    tx.execute("CREATE (:Company {id: 'X'})-[:OWNS]->(:Company {id: 'Y'})-[:OWNS]->(:Company {id: 'Z'})")
+    tx.execute("CREATE (:Person {name: 'Alice', active: true})-[:KNOWS]->(:Person {name: 'Bob', active: true})")
+    tx.commit()
+```
 
 ---
 
@@ -130,11 +153,13 @@ MATCH (seed:Paper {title: 'Attention Is All You Need'})
 MATCH (seed)-[:CITES]->(cited)
 RETURN cited.title
 
-// Bad: Full cross-product
+// Bad: every pair of papers is built, then filtered
 MATCH (p1:Paper), (p2:Paper)
-WHERE p1.title = p2.title  // Cartesian join
-RETURN p1, p2
+WHERE p1.year < p2.year
+RETURN p1.title, p2.title
 ```
+
+An equality between the two parts is not a cross product: `WHERE p1.title = p2.title` runs as a hash join, which reads each side once. Only parts that nothing connects, or that an inequality or a function connects, are combined pair by pair.
 
 ### 6. Ask for Endpoints, Not Paths
 
@@ -191,7 +216,8 @@ When you genuinely need paths:
   will do. An unbound target (`shortestPath((a {id: 0})-[:R*]->(b:Person))`)
   runs one search from each source, shared by all its targets, and a `WHERE`
   on the target alone (`WHERE b.age > 30`) narrows the targets before the
-  search. When several shortest paths tie, which one is returned is not
+  search. An end without a label is found by the search itself, from whichever
+  end is bound. When several shortest paths tie, which one is returned is not
   guaranteed.
 - **A `LIMIT` stops the expansion**, rather than trimming its output, so a small
   limit costs little. Two caveats: the graph search still runs in full, and the
@@ -208,10 +234,10 @@ When you genuinely need paths:
 
 ### Vector Index Configuration
 
-A vector index needs a declared `VECTOR(N)` property. Cypher DDL chooses the algorithm, the metric and the tuning parameters in `OPTIONS` (the defaults are IVF_PQ and cosine):
+A vector index needs a declared `VECTOR(N)` property, and a property has one vector index. Cypher DDL chooses the algorithm, the metric and the tuning parameters in `OPTIONS` (the defaults are IVF_PQ and cosine):
 
 ```cypher
-CREATE LABEL Paper (title STRING, venue STRING, year INT32, embedding VECTOR(768))
+ALTER LABEL Paper ADD PROPERTY embedding VECTOR(768)
 
 CREATE VECTOR INDEX paper_embeddings
 FOR (p:Paper) ON p.embedding
@@ -227,7 +253,8 @@ use uni_db::{DataType, IndexType, VectorAlgo, VectorIndexCfg, VectorMetric};
 
 db.schema()
     .label("Paper")
-        .property("embedding", DataType::Vector { dimensions: 768 })
+        // optional; `.property()` would declare a required value
+        .property_nullable("embedding", DataType::Vector { dimensions: 768 })
         .index("embedding", IndexType::Vector(VectorIndexCfg {
             algorithm: VectorAlgo::HnswSq { m: 32, ef_construction: 200, partitions: None },
             metric: VectorMetric::Cosine,
@@ -246,14 +273,23 @@ db.schema()
 
 `ef_search` is a query-time option, not an index parameter: pass it (or its alias `ef`) in the options map of `uni.vector.query`, beside `nprobes` and `refine_factor` for IVF indexes, for example `CALL uni.vector.query('Paper', 'embedding', $q, 10, null, null, {ef_search: 64})`.
 
-#### IVF_PQ Parameters
+#### IVF Parameters
 
-| Parameter | Effect | Guidance |
-|-----------|--------|----------|
-| `partitions` | Coarse clusters | Higher improves recall, increases memory |
-| `sub_vectors` | PQ code size | Higher improves recall, larger index |
+| Parameter | Types | Effect | Guidance |
+|-----------|-------|--------|----------|
+| `partitions` | every `ivf_*` | Coarse clusters | Higher makes a search faster, and lowers recall unless `nprobes` grows with it |
+| `sub_vectors` | `ivf_pq`, `hnsw_pq` | PQ code size | Higher improves recall, larger index |
+| `num_bits` | `ivf_pq`, `ivf_rq` | Bits per code | For `ivf_pq`, 8 by default (the Rust `VectorAlgo::IvfPq` always uses 8) |
 
-`bits_per_subvector` is fixed to 8 in the current Rust API.
+A search reads only the `nprobes` partitions nearest to the query, so what decides recall is the share of the partitions it reads. Measured on 5,000 random vectors of 16 dimensions with the default `nprobes`:
+
+| `partitions` | recall@10 |
+|---|---|
+| 4 | 1.00 |
+| 64 | 0.78 |
+| 256 | 0.585 |
+
+If recall is too low, raise `nprobes` first (a query option, no rebuild), then `refine_factor`, which ranks more candidates by their exact distance. Random vectors have no clusters and are the hard case: measure on your own data.
 
 ### Scalar Indexes
 
@@ -326,8 +362,10 @@ let config = UniConfig {
 **Trade-offs:**
 - Larger threshold: Better write throughput, higher memory, longer recovery
 - Smaller threshold: Lower memory, more frequent flushes, faster recovery
-- Shorter interval: Lower data-at-risk, more I/O overhead
-- Longer interval: Less I/O overhead, more data-at-risk on crash
+- Shorter interval: Less log to replay at the next open, more I/O overhead
+- Longer interval: Less I/O overhead, more log to replay at the next open
+
+**Flushing is not what makes a commit durable.** The write-ahead log is: with `wal_enabled` (the default), a commit is in the log before it returns, and the next open replays what was not flushed. A crash loses no commit, whatever the interval. With `wal_enabled: false` it loses everything since the last flush. In [hybrid mode](#hybrid-mode-for-write-latency) the log is on the local disk, so there the interval also bounds what the loss of that disk costs.
 
 ### Auto-Flush Tuning
 
@@ -337,7 +375,8 @@ Choose flush strategy based on workload:
 |----------|---------------------|-----------|
 | High-transaction OLTP | `threshold: 10_000`, `interval: None` | Mutation count drives flush |
 | Low-transaction | `threshold: 10_000`, `interval: 5s` | Time ensures eventual flush |
-| Critical data | `threshold: 1_000`, `interval: 1s` | Minimize data at risk |
+| Critical data | defaults, with `wal_enabled: true` | The log makes every commit durable; more flushes add nothing |
+| Fast restart | `threshold: 1_000`, `interval: 1s` | Little log to replay at open |
 | Cost-sensitive cloud | `threshold: 50_000`, `interval: 30s` | Reduce API calls |
 | Batch import | `threshold: 100_000`, `interval: None` | Maximum throughput |
 
@@ -357,7 +396,7 @@ let config = UniConfig {
     ..Default::default()
 };
 
-// Critical data, minimize loss
+// Fast restart: little of the log is left to replay
 let config = UniConfig {
     auto_flush_threshold: 1_000,
     auto_flush_interval: Some(Duration::from_secs(1)),
@@ -506,11 +545,11 @@ println!("{} / {}", m.storage_metadata_cache_bytes, m.storage_index_cache_bytes)
 ```
 
 ```python
-db = (uni_db.UniBuilder.open("./graph")
-      .config({"lance_metadata_cache_bytes": 64 << 20,
-               "lance_index_cache_bytes": 512 << 20})
-      .build())
-db.metrics().storage_metadata_cache_bytes
+bounded = (uni_db.UniBuilder.open("./graph")
+           .config({"lance_metadata_cache_bytes": 64 << 20,
+                    "lance_index_cache_bytes": 512 << 20})
+           .build())
+bounded.metrics().storage_metadata_cache_bytes
 ```
 
 A miss is re-read from storage, so a smaller cache costs I/O, never
@@ -520,7 +559,7 @@ search: an ANN index evicted from it is re-read and re-decoded on every query.
 
 ### Property Cache
 
-The property cache holds `UniConfig::cache_size / 1024` entries, so it grows and shrinks with `cache_size` (default 1 GiB, which gives about one million entries). There is no separate setting for it.
+The property cache holds up to `UniConfig::cache_size` bytes of property values (default 1 GiB), beside the adjacency cache, which has a budget of the same size. There is no separate setting for it. `db.metrics().property_cache_bytes` is what it holds now.
 
 ---
 
@@ -555,6 +594,8 @@ The Index Usage table is printed only when the plan has a scan an index could se
 
 ### PROFILE
 
+Only the CLI reads the word `PROFILE`: it strips it and profiles the rest. In a session `PROFILE` is a syntax error; call `profile()` on a query builder there (below).
+
 Execute the query and print its plan and totals:
 
 ```bash
@@ -577,7 +618,13 @@ Execution Profile:
 Total Time: <ms> ms, Peak Memory: <bytes> bytes
 ```
 
-`Peak Memory` is the memory the query reserved from its memory pool, not process RSS. The CLI does not print per-operator figures; for those, call `profile()` on a query builder (`session.query_with(cypher).profile().await?` in Rust) and read `ProfileOutput::runtime_stats`, one `OperatorStats` per operator with `actual_rows` and `time_ms` (both `None` where the operator was not measured).
+`Peak Memory` is the memory the query reserved from its memory pool, not process RSS. The CLI does not print per-operator figures; for those, call `profile()` on a query builder (`session.query_with(cypher).profile().await?` in Rust) and read `ProfileOutput::runtime_stats`, one `OperatorStats` per operator with `actual_rows` and `time_ms` (both `None` where the operator was not measured). In Python:
+
+```python
+result, profile = session.query_with("MATCH (p:Paper)-[:CITES]->(c) RETURN COUNT(c)").profile()
+for op in profile.operators:
+    print(op["operator"], op["actual_rows"], op["time_ms"])
+```
 
 ### Identifying Bottlenecks
 
@@ -593,30 +640,10 @@ Total Time: <ms> ms, Peak Memory: <bytes> bytes
 
 ## Parallel Execution
 
-### Morsel-Driven Parallelism
-
-Uni uses morsel-driven parallelism for large queries:
-
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                         PARALLEL EXECUTION                                   │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
-│   Source Data: [────────────────────────────────────────────────]           │
-│                         │                                                   │
-│                         ▼                                                   │
-│   Morsels:     [────] [────] [────] [────] [────] [────]                   │
-│                  │       │       │       │       │       │                  │
-│                  ▼       ▼       ▼       ▼       ▼       ▼                  │
-│   Workers:     [W1]   [W2]   [W3]   [W4]   [W1]   [W2]                     │
-│                  │       │       │       │       │       │                  │
-│                  └───────┴───────┴───────┴───────┴───────┘                  │
-│                                   │                                         │
-│                                   ▼                                         │
-│   Merge:                     [Results]                                      │
-│                                                                             │
-└─────────────────────────────────────────────────────────────────────────────┘
-```
+A query runs as one stream of batches: `parallelism` does not split a scan over several
+workers. What runs in parallel is the storage engine's reading and decoding, index builds, bulk
+loads, the independent queries of your sessions, and the parts of the engine that say so (graph
+algorithms among them). To use more cores, run more queries at the same time.
 
 ### Concurrency Configuration
 
@@ -634,7 +661,7 @@ let db = Uni::open("./graph")
 ```
 
 **Guidelines:**
-- `parallelism` defaults to the number of CPUs; lower it to leave cores for other work
+- `parallelism` is the number of partitions a query is planned with. It defaults to the number of CPUs. It does not split a scan, so raising it makes no single query faster
 - `execution_batch_size` changes how work is chunked, never what a query returns; larger batches suit simple scans, smaller ones bound per-batch memory in heavy operators
 
 ---
@@ -656,7 +683,7 @@ Switching the global allocator to **mimalloc** sidesteps both — its thread-loc
 
 ```toml
 [dependencies]
-uni-db = { version = "...", features = ["mimalloc"] }
+uni-db = { version = "7", features = ["mimalloc"] }
 ```
 
 ```rust
@@ -682,12 +709,14 @@ The 3× win at sess=1 reveals that glibc was bloated even single-threaded for th
 
 ### Memory Budget
 
-Monitor and limit memory usage:
+To see how much memory a query takes, profile it; the last line of the output gives
+the total time and the peak memory:
 
 ```bash
-# Monitor memory during query
-RUST_LOG=uni_db=debug uni query "..." 2>&1 | grep -i memory
+uni query "PROFILE MATCH (n:Paper) RETURN count(n)" --path ./graph
 ```
+
+To limit it:
 
 ```rust
 use uni_db::UniConfig;
@@ -700,12 +729,48 @@ config.max_query_memory = 4 * 1024 * 1024 * 1024; // 4 GB
 
 1. **Smaller batch sizes**: use `UniConfig.execution_batch_size` (query execution) or `BulkWriter.batch_size()` (bulk ingest)
 2. **Smaller caches**: Reduce `UniConfig.cache_size`, and cap the storage engine's caches with `lance_metadata_cache_bytes` / `lance_index_cache_bytes` (see [Storage Engine (Lance) Caches](#storage-engine-lance-caches))
-3. **Stream large results**: Use SKIP/LIMIT pagination
+3. **Stream large results**: Read them through a cursor (below), not page by page: each `SKIP`/`LIMIT` page runs the query again and builds the rows it skips
 4. **Avoid large intermediates**: Filter early
+
+A cursor runs the query once and hands out its rows as they are produced, so the result is never in memory as a whole:
+
+```python
+with session.query_with("MATCH (p:Paper) RETURN p.title AS title").cursor() as cursor:
+    for row in cursor:
+        print(row["title"])
+```
+
+```rust
+let mut cursor = session
+    .query_with("MATCH (p:Paper) RETURN p.title AS title")
+    .cursor()
+    .await?;
+while let Some(batch) = cursor.next_batch().await {
+    for row in batch? {
+        println!("{:?}", row);
+    }
+}
+```
+
+An `ORDER BY` without `LIMIT` has to see every row before the first one comes out.
 
 ### Memory Profile
 
-Detailed per-component memory stats are not exposed yet. Use OS-level tools (e.g., `top`, `htop`, `ps`) alongside `PROFILE` output for coarse insights.
+`db.metrics()` reports what each component holds, in bytes:
+
+| Field | Component |
+|---|---|
+| `l0_estimated_size_bytes` | Writes that are not flushed yet |
+| `adjacency_cache_bytes`, `adjacency_overlay_bytes`, `adjacency_shadow_bytes` | Traversal structures |
+| `property_cache_bytes` | Property cache |
+| `storage_metadata_cache_bytes`, `storage_index_cache_bytes` | Storage engine caches |
+
+```python
+metrics = db.metrics()
+print(metrics.l0_estimated_size_bytes, metrics.adjacency_cache_bytes, metrics.property_cache_bytes)
+```
+
+What one query reserves is the `peak_memory_bytes` of its profile. For the memory of the whole process use the tools of the operating system.
 
 ---
 
@@ -778,7 +843,6 @@ Hybrid mode keeps commits in a local WAL, so they don't wait on the object store
 │   Operation          Local-Only    Cloud-Only    Hybrid Mode               │
 │   ─────────────────────────────────────────────────────────────────────────│
 │   Single write       ~50µs         ~100ms        ~50µs (local L0)          │
-│   Batch 1K writes    ~550µs        ~150ms        ~550µs (local L0)         │
 │   Point read (cold)  ~3ms          ~100ms        ~100ms (first access)     │
 │   Point read (warm)  ~3ms          ~3ms          ~3ms (cached)             │
 │   Durability         Local disk    Cloud         Cloud (after flush)       │
@@ -898,7 +962,8 @@ Before deploying to production:
 - [ ] Variable-length patterns carry an explicit upper hop bound
 - [ ] Only needed properties projected
 - [ ] Memory limits configured
-- [ ] I/O timeouts set for remote storage
+- [ ] I/O timeouts set for remote storage (`UniConfig::object_store`: `connect_timeout`, `read_timeout`, `write_timeout`, `max_retries`; see [Configuration](../reference/configuration.md))
+- [ ] Backups taken and a restore tried ([Operations](operations.md))
 - [ ] Monitoring enabled for cache hit rates
 
 ---

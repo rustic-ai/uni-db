@@ -1,5 +1,7 @@
 # Temporal Intervals (BTIC)
 
+<!-- doc-run: cypher -->
+
 Uni treats temporal intervals as a first-class data type. The **Binary Temporal Interval Codec (BTIC)** encodes half-open time intervals `[lo, hi)` with per-bound granularity and epistemic certainty into a single 24-byte property value. This guide covers creating intervals, querying with predicates, set operations, aggregation, and schema design.
 
 ## Why BTIC?
@@ -28,6 +30,9 @@ property any calendar date.
 
 === "Python"
     ```python
+    from uni_db import Btic, DataType, Uni
+
+    db = Uni.temporary()  # or Uni.open("./my-graph")
     db.schema() \
         .label("Event") \
             .property("name", DataType.STRING()) \
@@ -44,7 +49,8 @@ property any calendar date.
         .apply().await?;
     ```
 
-For optional temporal properties, use `.property_nullable("period", DataType.BTIC())`.
+`.property()` declares a required value: a write without it is refused. For optional
+temporal properties, use `.property_nullable("period", DataType.BTIC())`.
 
 ---
 
@@ -124,19 +130,19 @@ CREATE (e:Event {name: 'WW2', period: btic('1939/1945')})
 
 // Via SET
 MATCH (e:Event {name: 'WW2'}) SET e.period = btic('1939-09/1945-09')
-
-// Via parameter
-MATCH (e:Event {name: 'WW2'}) SET e.period = $interval
 ```
+
+A parameter takes a `Btic` value:
 
 === "Python"
     ```python
-    from uni_db import Btic
-
-    tx.execute(
-        "CREATE (e:Event {name: 'Renaissance', period: $p})",
-        params={"p": Btic("1400/1600")}
-    )
+    session = db.session()
+    with session.tx() as tx:
+        tx.execute(
+            "CREATE (e:Event {name: 'Renaissance', period: $p})",
+            params={"p": Btic("1400/1600")}
+        )
+        tx.commit()
     ```
 
 ---
@@ -159,7 +165,7 @@ MATCH (e:Event {name: 'WW2'}) SET e.period = $interval
 | `btic_is_instant(b)` | Boolean | True if interval is 1ms wide |
 
 ```cypher
-MATCH (e:Event)
+MATCH (e:Event {name: 'WW2'})
 RETURN e.name,
        btic_lo(e.period) AS start,
        btic_hi(e.period) AS end,
@@ -282,12 +288,13 @@ RETURN btic_count_at(e.period, 489024000000) AS active_count
 The `Btic` class is available directly in the Python bindings:
 
 ```python
-from uni_db import Btic, Value
+from uni_db import Btic
 
 # Construction
 b = Btic("1985")
 b = Btic("1939/1945")
 b = Btic("~1985")
+other = Btic("1980/1984")
 
 # Properties
 b.lo                # int — lower bound (ms since epoch)
@@ -306,7 +313,7 @@ b.contains(other)
 b.before(other)
 b.after(other)
 b.meets(other)
-b.contains_point(ms_since_epoch)
+b.contains_point(489024000000)  # ms since epoch: 1985-07-01
 
 # Set operations (return Btic or None)
 b.intersection(other)
@@ -319,6 +326,9 @@ Btic("1985") < Btic("2000")  # True
 
 ### Round-trip Example
 
+A complete script:
+
+<!-- doc-run: fresh -->
 ```python
 from uni_db import Uni, DataType, Btic
 

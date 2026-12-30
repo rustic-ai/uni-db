@@ -2,13 +2,14 @@
 
 > Build structured memory, encode domain physics, simulate consequences, and get explainable decisions — all in under 5 minutes.
 
-You have a chain of services exposed to the internet, some with known vulnerabilities. Which services are non-compliant? What if you patch one? Why is a particular service flagged? What's the minimal fix? Uni answers all four questions with a single data model.
+You have a chain of services exposed to the internet, some with known vulnerabilities. Which services are non-compliant? What if you patch one? Why is a particular service flagged? What change would fix it? Uni answers all four questions with a single data model.
 
 ## Prerequisites
 
-- [Uni installed](installation.md) (CLI and Python package)
-- Python 3.12+
-- Terminal access
+- Python 3.12 or newer
+- The Python package: `pip install uni-db` (see [Installation](installation.md))
+
+Every step below continues the one before it. Paste the blocks into one Python session or notebook, or run the [whole script](#the-whole-script) at the end. The [CLI](cli-reference.md) is optional.
 
 ---
 
@@ -16,90 +17,152 @@ You have a chain of services exposed to the internet, some with known vulnerabil
 
 **Cognitive Pillar: Structured Memory** — a typed property graph is your agent's world model.
 
-Create a small service dependency graph — four nodes, three edges:
+Open a store and declare what it holds. `.property()` declares a **required** value: a write without it fails. `.property_nullable()` declares an optional one.
+
+```python
+import uni_db
+
+db = uni_db.Uni.open("./security-quickstart")
+
+db.schema() \
+    .label("Internet") \
+        .property("name", "string") \
+        .done() \
+    .label("Service") \
+        .property("name", "string") \
+        .property_nullable("cve_score", "float") \
+        .done() \
+    .label("Advisory") \
+        .property("text", "string") \
+        .index("text", "fulltext") \
+        .done() \
+    .edge_type("EXPOSES", ["Internet"], ["Service"]).done() \
+    .edge_type("DEPENDS_ON", ["Service"], ["Service"]).done() \
+    .edge_type("AFFECTS", ["Advisory"], ["Service"]).done() \
+    .apply()
+```
+
+Now create four connected nodes, and two security advisories that point at them:
 
 ```
 public ──EXPOSES──▸ api (9.1) ──DEPENDS_ON──▸ worker (4.0) ──DEPENDS_ON──▸ db (8.4)
 ```
 
-```bash
-# Create nodes
-uni query "CREATE (:Internet {name: 'public'})" --path /tmp/security-quickstart
-uni query "CREATE (:Service {name: 'api', cve_score: 9.1})" --path /tmp/security-quickstart
-uni query "CREATE (:Service {name: 'worker', cve_score: 4.0})" --path /tmp/security-quickstart
-uni query "CREATE (:Service {name: 'db', cve_score: 8.4})" --path /tmp/security-quickstart
+```python
+session = db.session()
 
-# Create edges
-uni query "MATCH (i:Internet {name:'public'}), (s:Service {name:'api'}) CREATE (i)-[:EXPOSES]->(s)" \
-  --path /tmp/security-quickstart
-uni query "MATCH (a:Service {name:'api'}), (b:Service {name:'worker'}) CREATE (a)-[:DEPENDS_ON]->(b)" \
-  --path /tmp/security-quickstart
-uni query "MATCH (a:Service {name:'worker'}), (b:Service {name:'db'}) CREATE (a)-[:DEPENDS_ON]->(b)" \
-  --path /tmp/security-quickstart
+with session.tx() as tx:
+    tx.execute("""
+        CREATE (public:Internet {name: 'public'}),
+               (api:Service {name: 'api', cve_score: 9.1}),
+               (worker:Service {name: 'worker', cve_score: 4.0}),
+               (store:Service {name: 'db', cve_score: 8.4}),
+               (public)-[:EXPOSES]->(api),
+               (api)-[:DEPENDS_ON]->(worker),
+               (worker)-[:DEPENDS_ON]->(store),
+               (:Advisory {text: 'Remote code execution in the request parser'})
+                   -[:AFFECTS]->(api),
+               (:Advisory {text: 'SQL injection in the query builder'})
+                   -[:AFFECTS]->(store)
+    """)
+    tx.commit()
 ```
 
-Each command writes to the same on-disk graph at `/tmp/security-quickstart`. The property graph is now your agent's persistent, structured memory — typed nodes and edges that survive restarts and support formal reasoning.
+A write goes through a transaction and takes effect at `commit()`. The graph is now on disk in `./security-quickstart` and survives restarts. Running this block twice creates everything twice; to start over, close Python and delete the directory.
 
 ---
 
 ## Step 2: Query Relationships
 
-**Cognitive Pillar: Associative Recall** — pattern-match over the graph to retrieve related entities.
-
 Find direct dependencies:
 
-```bash
-uni query "MATCH (a:Service)-[:DEPENDS_ON]->(b:Service) \
-  RETURN a.name AS service, b.name AS depends_on" \
-  --path /tmp/security-quickstart
+```python
+for row in session.query("""
+    MATCH (a:Service)-[:DEPENDS_ON]->(b:Service)
+    RETURN a.name AS service, b.name AS depends_on
+    ORDER BY service
+"""):
+    print(row["service"], "depends on", row["depends_on"])
 ```
 
 ```
-+---------+------------+
-| service | depends_on |
-+---------+------------+
-| api     | worker     |
-+---------+------------+
-| worker  | db         |
-+---------+------------+
-2 rows in 1.84ms
+api depends on worker
+worker depends on db
 ```
-
-The CLI prints results as an ASCII table followed by the row count and the elapsed time; the timing varies from run to run.
 
 Find what's directly exposed to the internet:
 
-```bash
-uni query "MATCH (i:Internet)-[:EXPOSES]->(s:Service) \
-  RETURN i.name AS source, s.name AS exposed_service" \
-  --path /tmp/security-quickstart
+```python
+for row in session.query("""
+    MATCH (i:Internet)-[:EXPOSES]->(s:Service)
+    RETURN i.name AS source, s.name AS exposed_service
+"""):
+    print(row["source"], "exposes", row["exposed_service"])
 ```
 
 ```
-+--------+-----------------+
-| source | exposed_service |
-+--------+-----------------+
-| public | api             |
-+--------+-----------------+
-1 row in 1.21ms
+public exposes api
 ```
 
-These queries find **direct** relationships — one hop at a time. But `db` is also exposed, transitively, through `api → worker → db`. To reason about transitive exposure, you need formal rules.
+These queries find **direct** relationships — one hop at a time. But `db` is also exposed, transitively, through `api → worker → db`. Step 4 encodes that as a rule.
+
+??? note "The same queries with the CLI"
+
+    If you built the [CLI](installation.md#cli-build-from-source), it reads the same store. One process holds a store at a time, so run `db.shutdown()` in Python first (and open the store again for the next step).
+
+    ```bash
+    uni query "MATCH (a:Service)-[:DEPENDS_ON]->(b:Service) \
+      RETURN a.name AS service, b.name AS depends_on" \
+      --path ./security-quickstart
+    ```
+
+    ```
+    +---------+------------+
+    | service | depends_on |
+    +---------+------------+
+    | api     | worker     |
+    +---------+------------+
+    | worker  | db         |
+    +---------+------------+
+    2 rows in 1.84ms
+    ```
+
+    The timing varies from run to run.
 
 ---
 
-## Step 3: Encode Domain Physics
+## Step 3: Recall by Content
+
+**Cognitive Pillar: Associative Recall** — find entities by what they say, then follow their relationships.
+
+Someone reports an injection problem. Search the advisories by relevance, and walk from each hit to the service it affects, in one query:
+
+```python
+for row in session.query("""
+    CALL uni.fts.query('Advisory', 'text', 'injection', 5)
+    YIELD node, score
+    MATCH (node)-[:AFFECTS]->(s:Service)
+    RETURN node.text AS advisory, s.name AS service
+    ORDER BY score DESC
+"""):
+    print(row["service"], "-", row["advisory"])
+```
+
+```
+db - SQL injection in the query builder
+```
+
+This is the keyword half of associative recall. The other half, search by meaning, needs an embedding model: see [Vector Search](../guides/vector-search.md), and [Hybrid Search](../features/hybrid-search.md) for `uni.search`, which fuses the two.
+
+---
+
+## Step 4: Encode Domain Physics
 
 **Cognitive Pillar: Domain Physics** — declarative rules that define how your domain actually works.
 
-Switch to Python to use Uni's [Locy](../locy/language-guide.md) reasoning engine. Open the same database you built in the CLI:
+Write the rules in [Locy](../locy/language-guide.md), Uni's rule language, and query what they derive:
 
 ```python
-import uni_db
-
-db = uni_db.Uni.open("/tmp/security-quickstart")
-session = db.session()
-
 RULES = r'''
 CREATE RULE depends_on AS
 MATCH (a:Service)-[:DEPENDS_ON]->(b:Service)
@@ -130,16 +193,10 @@ WHERE s IS vulnerable, s IS exposed
 YIELD KEY s
 '''
 
-program = RULES + r'''
-QUERY non_compliant WHERE s.name = s.name RETURN s.name AS service
-'''
+out = session.locy(RULES + "QUERY non_compliant RETURN s.name AS service")
 
-out = session.locy(program)
-
-for cmd in out.command_results:
-    if cmd.command_type == "query":
-        for row in cmd.rows:
-            print(row["service"])
+for row in out.command_results[0].rows:
+    print(row["service"])
 ```
 
 ```
@@ -160,97 +217,59 @@ Four rules (six clauses), evaluated in a single pass:
 
 ---
 
-## Step 4: Simulate a What-If
+## Step 5: Simulate a What-If
 
 **Cognitive Pillar: Mental Simulation** — test hypothetical changes without touching real data.
 
 What happens if you patch `api` down to CVE 3.0?
 
 ```python
-program = RULES + r'''
+out = session.locy(RULES + r'''
 ASSUME {
   MATCH (s:Service {name: 'api'})
   SET s.cve_score = 3.0
 } THEN {
-  QUERY non_compliant WHERE s.name = s.name RETURN s.name AS service
+  QUERY non_compliant RETURN s.name AS service
 }
-'''
+''')
 
-out = session.locy(program)
+for row in out.command_results[0].rows:
+    print(row["service"])
 ```
 
-The `ASSUME` block creates a hypothetical world where `api.cve_score = 3.0`, evaluates the rules inside `THEN`, then **rolls back** the change. The result: `api` drops off the non-compliant list, but `db` remains — its own CVE score (8.4) still exceeds the threshold, and it's still transitively exposed.
+```
+db
+```
 
-??? note "Full script"
-
-    ```python
-    import uni_db
-
-    db = uni_db.Uni.open("/tmp/security-quickstart")
-    session = db.session()
-
-    RULES = r'''
-    CREATE RULE depends_on AS
-    MATCH (a:Service)-[:DEPENDS_ON]->(b:Service)
-    YIELD KEY a, KEY b
-
-    CREATE RULE depends_on AS
-    MATCH (a:Service)-[:DEPENDS_ON]->(mid:Service)
-    WHERE mid IS depends_on TO b
-    YIELD KEY a, KEY b
-
-    CREATE RULE exposed AS
-    MATCH (i:Internet)-[:EXPOSES]->(s:Service)
-    YIELD KEY s
-
-    CREATE RULE exposed AS
-    MATCH (i:Internet)-[:EXPOSES]->(entry:Service)
-    WHERE entry IS depends_on TO s
-    YIELD KEY s
-
-    CREATE RULE vulnerable AS
-    MATCH (s:Service)
-    WHERE s.cve_score >= 7.0
-    YIELD KEY s
-
-    CREATE RULE non_compliant AS
-    MATCH (s:Service)
-    WHERE s IS vulnerable, s IS exposed
-    YIELD KEY s
-    '''
-
-    program = RULES + r'''
-    ASSUME {
-      MATCH (s:Service {name: 'api'})
-      SET s.cve_score = 3.0
-    } THEN {
-      QUERY non_compliant WHERE s.name = s.name RETURN s.name AS service
-    }
-    '''
-
-    out = session.locy(program)
-    for cmd in out.command_results:
-        rows = cmd.rows if cmd.command_type in ("query", "assume") else []
-        print(cmd.command_type, rows)
-    ```
+The `ASSUME` block creates a hypothetical world where `api.cve_score = 3.0`, evaluates the rules inside `THEN`, then **rolls back** the change. `api` drops off the non-compliant list, but `db` remains — its own CVE score (8.4) still exceeds the threshold, and it's still transitively exposed.
 
 ---
 
-## Step 5: Explain a Decision
+## Step 6: Explain a Decision
 
 **Cognitive Pillar: Explainable Decisions** — trace exactly why the engine reached a conclusion.
 
 Why is `db` flagged as non-compliant?
 
 ```python
-program = RULES + r'''
-EXPLAIN RULE non_compliant WHERE s.name = 'db'
-'''
+out = session.locy(RULES + "EXPLAIN RULE non_compliant WHERE s.name = 'db'")
 
-out = session.locy(program)
+def show(node, depth=0):
+    facts = ", ".join(v.properties["name"] for _, v in sorted(node["bindings"].items()))
+    print("  " * depth + f"{node['rule']}({facts})")
+    for child in node["children"]:
+        show(child, depth + 1)
 
-explain_cmd = next(c for c in out.command_results if c.command_type == "explain")
-tree = explain_cmd.tree
+for proof in out.command_results[0].tree["children"]:
+    show(proof)
+```
+
+```
+non_compliant(db)
+  vulnerable(db)
+  exposed(db)
+    depends_on(api, db)
+      depends_on(worker, db)
 ```
 
 The engine returns a derivation tree showing the complete chain of reasoning:
@@ -261,82 +280,91 @@ The engine returns a derivation tree showing the complete chain of reasoning:
 
 This isn't a log or a confidence score — it's a formal proof trace. Every step is a rule application you can inspect and audit.
 
-??? note "Full script"
-
-    ```python
-    import json
-    import uni_db
-
-    db = uni_db.Uni.open("/tmp/security-quickstart")
-    session = db.session()
-
-    RULES = r'''
-    CREATE RULE depends_on AS
-    MATCH (a:Service)-[:DEPENDS_ON]->(b:Service)
-    YIELD KEY a, KEY b
-
-    CREATE RULE depends_on AS
-    MATCH (a:Service)-[:DEPENDS_ON]->(mid:Service)
-    WHERE mid IS depends_on TO b
-    YIELD KEY a, KEY b
-
-    CREATE RULE exposed AS
-    MATCH (i:Internet)-[:EXPOSES]->(s:Service)
-    YIELD KEY s
-
-    CREATE RULE exposed AS
-    MATCH (i:Internet)-[:EXPOSES]->(entry:Service)
-    WHERE entry IS depends_on TO s
-    YIELD KEY s
-
-    CREATE RULE vulnerable AS
-    MATCH (s:Service)
-    WHERE s.cve_score >= 7.0
-    YIELD KEY s
-
-    CREATE RULE non_compliant AS
-    MATCH (s:Service)
-    WHERE s IS vulnerable, s IS exposed
-    YIELD KEY s
-    '''
-
-    program = RULES + r'''
-    EXPLAIN RULE non_compliant WHERE s.name = 'db'
-    '''
-
-    out = session.locy(program)
-    explain_cmd = next(c for c in out.command_results if c.command_type == "explain")
-    print(json.dumps(explain_cmd.tree, indent=2, default=str))  # nodes print as text
-    ```
-
 ---
 
-## Step 6: Compute the Minimal Fix
+## Step 7: Find a Fix
 
 **Cognitive Pillar: Explainable Decisions** — abductive reasoning searches backward from a desired outcome.
 
-Instead of asking *why is `db` flagged?*, ask *what's the smallest change that would make `db` compliant?*
+Instead of asking *why is `db` flagged?*, ask *what change would make `db` compliant?*
 
 ```python
-program = RULES + r'''
-ABDUCE NOT non_compliant WHERE s.name = 'db'
-'''
+out = session.locy(RULES + "ABDUCE NOT non_compliant WHERE s.name = 'db'")
+abduce = out.command_results[0]
 
-out = session.locy(program)
-
-abduce_cmd = next(c for c in out.command_results if c.command_type == "abduce")
-modifications = abduce_cmd.modifications
+done = set()
+for candidate in abduce.modifications:
+    change = candidate["modification"]
+    if not candidate["validated"]:
+        continue  # tried, but it does not reach the goal
+    if change["type"] == "change_property":
+        text = f"set {change['property']} of vertex {change['vid']} to {change['new_value']}"
+    else:
+        text = f"remove {change['edge_type']} from vertex {change['source_vid']} to {change['target_vid']}"
+    if text not in done:  # one change can be found through several rules
+        done.add(text)
+        print(candidate["cost"], text)
 ```
 
-The engine searches backward from the goal (`NOT non_compliant`) and returns the minimal set of graph modifications that would achieve it — for example, lowering `db.cve_score` below 7.0 or removing the exposure path. This turns "what went wrong" into "what should we change."
+```
+0.5 set cve_score of vertex 3 to 0.0
+1.0 remove EXPOSES from vertex 0 to 1
+1.0 remove DEPENDS_ON from vertex 1 to 2
+1.0 remove DEPENDS_ON from vertex 2 to 3
+```
 
-??? note "Full script"
+The result is a list of **alternatives**: each entry is one change that is enough on its own, and the engine has tried each on the graph and rolled it back. Those that reach the goal come first, cheapest first. Entries with `validated` false are changes it considered that do **not** reach the goal, such as patching `api`, so filter on that field. `0.0` stands for a value that fails the condition; any score below 7.0 does.
 
+Vertex 3 is `db`. The ids can differ in your store.
+
+---
+
+## The Whole Script
+
+??? example "All steps in one file"
+
+    It uses a temporary database, so it can run any number of times, also while the session above is open.
+
+    <!-- doc-run: fresh -->
     ```python
     import uni_db
 
-    db = uni_db.Uni.open("/tmp/security-quickstart")
+    db = uni_db.Uni.temporary()
+
+    db.schema() \
+        .label("Internet") \
+            .property("name", "string") \
+            .done() \
+        .label("Service") \
+            .property("name", "string") \
+            .property_nullable("cve_score", "float") \
+            .done() \
+        .label("Advisory") \
+            .property("text", "string") \
+            .index("text", "fulltext") \
+            .done() \
+        .edge_type("EXPOSES", ["Internet"], ["Service"]).done() \
+        .edge_type("DEPENDS_ON", ["Service"], ["Service"]).done() \
+        .edge_type("AFFECTS", ["Advisory"], ["Service"]).done() \
+        .apply()
+
     session = db.session()
+
+    with session.tx() as tx:
+        tx.execute("""
+            CREATE (public:Internet {name: 'public'}),
+                   (api:Service {name: 'api', cve_score: 9.1}),
+                   (worker:Service {name: 'worker', cve_score: 4.0}),
+                   (store:Service {name: 'db', cve_score: 8.4}),
+                   (public)-[:EXPOSES]->(api),
+                   (api)-[:DEPENDS_ON]->(worker),
+                   (worker)-[:DEPENDS_ON]->(store),
+                   (:Advisory {text: 'Remote code execution in the request parser'})
+                       -[:AFFECTS]->(api),
+                   (:Advisory {text: 'SQL injection in the query builder'})
+                       -[:AFFECTS]->(store)
+        """)
+        tx.commit()
 
     RULES = r'''
     CREATE RULE depends_on AS
@@ -368,14 +396,49 @@ The engine searches backward from the goal (`NOT non_compliant`) and returns the
     YIELD KEY s
     '''
 
-    program = RULES + r'''
-    ABDUCE NOT non_compliant WHERE s.name = 'db'
-    '''
+    # What is non-compliant?
+    out = session.locy(RULES + "QUERY non_compliant RETURN s.name AS service")
+    print("non-compliant:", [row["service"] for row in out.command_results[0].rows])
 
-    out = session.locy(program)
-    abduce_cmd = next(c for c in out.command_results if c.command_type == "abduce")
-    for mod in abduce_cmd.modifications:
-        print(mod)
+    # What if api were patched?
+    out = session.locy(RULES + r'''
+    ASSUME {
+      MATCH (s:Service {name: 'api'})
+      SET s.cve_score = 3.0
+    } THEN {
+      QUERY non_compliant RETURN s.name AS service
+    }
+    ''')
+    print("with api patched:", [row["service"] for row in out.command_results[0].rows])
+
+    # Why is db flagged?
+    out = session.locy(RULES + "EXPLAIN RULE non_compliant WHERE s.name = 'db'")
+
+    def show(node, depth=0):
+        facts = ", ".join(v.properties["name"] for _, v in sorted(node["bindings"].items()))
+        print("  " * depth + f"{node['rule']}({facts})")
+        for child in node["children"]:
+            show(child, depth + 1)
+
+    for proof in out.command_results[0].tree["children"]:
+        show(proof)
+
+    # What would fix db?
+    out = session.locy(RULES + "ABDUCE NOT non_compliant WHERE s.name = 'db'")
+    abduce = out.command_results[0]
+
+    done = set()
+    for candidate in abduce.modifications:
+        change = candidate["modification"]
+        if not candidate["validated"]:
+            continue  # tried, but it does not reach the goal
+        if change["type"] == "change_property":
+            text = f"set {change['property']} of vertex {change['vid']} to {change['new_value']}"
+        else:
+            text = f"remove {change['edge_type']} from vertex {change['source_vid']} to {change['target_vid']}"
+        if text not in done:  # one change can be found through several rules
+            done.add(text)
+            print(candidate["cost"], text)
     ```
 
 ---
@@ -387,10 +450,11 @@ You've touched all five cognitive pillars:
 | Step | Pillar | What you did |
 |------|--------|--------------|
 | 1 | Structured Memory | Built a typed property graph as your agent's world model |
-| 2 | Associative Recall | Pattern-matched over the graph to find related entities |
-| 3 | Domain Physics | Encoded transitive exposure and compliance rules in Locy |
-| 4 | Mental Simulation | Tested a hypothetical patch without modifying real data |
-| 5–6 | Explainable Decisions | Traced why `db` was flagged, then computed the minimal fix |
+| 2 | Structured Memory | Pattern-matched over the graph to find related entities |
+| 3 | Associative Recall | Searched text by relevance and followed the hits into the graph |
+| 4 | Domain Physics | Encoded transitive exposure and compliance rules in Locy |
+| 5 | Mental Simulation | Tested a hypothetical patch without modifying real data |
+| 6–7 | Explainable Decisions | Traced why `db` was flagged, then listed the changes that would fix it |
 
 ### Dive Deeper
 
@@ -408,10 +472,12 @@ You've touched all five cognitive pillars:
 
 ## Troubleshooting
 
-**"Property not found"** — Property names are case-sensitive. Use `cve_score`, not `CVE_Score`.
+**A query returns `null` or no rows** — Names are case-sensitive, and an unknown name is not an error: `s.CVE_Score` reads as `null`, and `MATCH (n:service)` matches nothing. Check the spelling against the schema with `db.schema().current()`.
 
-**Queries return "No results found"** — Pass `--path /tmp/security-quickstart` to every CLI command. Without it, the CLI opens `./storage`, creating an empty database there if none exists, so the query runs against a different, empty graph.
+**`UniStoreLockedError` / `StoreLocked`** — Another process, or another `db` object in this one, has the store open. Close it with `db.shutdown()`.
 
-**"No module named uni_db"** — Install the Python package: `pip install uni-db`.
+**A write fails with `NOT NULL`** — The property was declared with `.property()` or `.vector()`, which require a value. Supply it, or declare the property with `.property_nullable()`.
 
-**"Locy returns no results"** — Ensure the graph data was created first (Step 1). Each `session.locy()` call reads from the current graph state; if the graph is empty, rules derive nothing.
+**`No module named 'uni_db'`** — Install the Python package: `pip install uni-db`. The package is `uni-db`; the module is `uni_db`.
+
+**The CLI finds no rows** — Pass `--path ./security-quickstart` to every CLI command. Without it, the CLI opens `./storage`, creating an empty database there if none exists.

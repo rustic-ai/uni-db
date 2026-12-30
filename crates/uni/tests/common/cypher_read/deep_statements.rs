@@ -453,6 +453,84 @@ fn a_policy_judges_deep_prepared_statements() {
     });
 }
 
+/// A condition close to the most operators the parser accepts, true for `n.k = 1`.
+fn long_condition() -> String {
+    let terms: Vec<String> = (0..4000).map(|i| format!("n.k = {i}")).collect();
+    terms.join(" OR ")
+}
+
+/// Rules are compiled, copied, run and dropped apart from the program that
+/// uses them, whose own text is short.
+#[test]
+fn deep_rules_are_compiled_registered_and_run() {
+    let test = "deep_rules_are_compiled_registered_and_run";
+    in_child_on(SMALL_STACK, test, || {
+        let rule = &format!(
+            "CREATE RULE r AS MATCH (n:N) WHERE {} YIELD KEY n",
+            long_condition()
+        );
+        let goal = "QUERY r RETURN n.k AS k";
+        let program = &format!("{rule}\n{goal}");
+        runtime().block_on(async {
+            let db = database().await;
+            let tx = db.session().tx().await.expect("tx");
+            tx.execute("CREATE (:N {k: 1})").await.expect("seed");
+            tx.commit().await.expect("commit");
+            let rows = |result: &uni_db::locy::LocyResult| match result.command_results.as_slice() {
+                [uni_db::locy::CommandResult::Query(rows)] => rows.len(),
+                other => panic!("{other:?}"),
+            };
+
+            let session = db.session();
+            session.compile_locy(rule).expect("compile");
+            session.locy_with(program).explain().expect("explain");
+            let prepared = session.prepare_locy(program).await.expect("prepare");
+            assert_eq!(rows(&prepared.execute(&[]).await.expect("execute")), 1);
+            drop(prepared);
+
+            session.rules().register(rule).await.expect("session rule");
+            assert_eq!(rows(&session.locy(goal).await.expect("registered")), 1);
+            let prepared = session.prepare_locy(goal).await.expect("prepare");
+            assert_eq!(rows(&prepared.execute(&[]).await.expect("execute")), 1);
+
+            db.rules().register(rule).await.expect("database rule");
+            // It starts with a copy of the database's rules.
+            let session = db.session();
+            assert_eq!(rows(&session.locy(goal).await.expect("inherited")), 1);
+            assert!(db.rules().remove("r").await.expect("remove"));
+        });
+    });
+}
+
+/// A stored procedure's body is only a text to the statements that declare and
+/// call it, and row locks are taken before the statement is planned.
+#[test]
+fn deep_bodies_and_row_locks() {
+    let test = "deep_bodies_and_row_locks";
+    in_child_on(SMALL_STACK, test, || {
+        let read = format!("MATCH (n:N) WHERE {} RETURN n.k AS k", long_condition());
+        let declare =
+            format!("CALL uni.plugin.declareProcedure('t.deep', '{read}', 'READ', '[]', '[]')");
+        let locks = format!(
+            "MATCH (n:N {{k: 1}}) WHERE {} FOR UPDATE RETURN n.k",
+            long_condition()
+        );
+        runtime().block_on(async {
+            let db = database().await;
+            let session = db.session();
+            let tx = session.tx().await.expect("tx");
+            tx.execute("CREATE (:N {k: 1})").await.expect("seed");
+            tx.query(&declare).await.expect("declare");
+            tx.commit().await.expect("commit");
+            let call = "CALL t.deep() YIELD row_json RETURN count(*)";
+            assert_eq!(single_int(&session.query(call).await.expect("call")), 1);
+            let tx = session.tx().await.expect("tx");
+            assert_eq!(single_int(&tx.query(&locks).await.expect("locks")), 1);
+            tx.rollback();
+        });
+    });
+}
+
 /// DataFusion runs the branches of a distinct UNION on threads of its own.
 #[test]
 fn only_a_deep_union_runs_its_branches_on_a_larger_stack() {

@@ -1,6 +1,8 @@
 # Systematic fix/enhancement plan: Python plugin ABI gaps (issue #150 and beyond)
 
-**Status:** proposal · **Date:** 2026-07-16 · **Trigger:** GitHub issue #150
+> **State on 2026-12-29:** Shipped in 3.2.0.
+
+**Date:** 2026-07-16 · **Trigger:** GitHub issue #150
 (guest GraphCompute algorithm plugin uninvokable from Python)
 
 ## 1. Summary

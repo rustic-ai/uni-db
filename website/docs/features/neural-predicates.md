@@ -4,8 +4,8 @@ Locy can invoke neural classifiers inline as part of a rule body. Declare a mode
 
 ## What It Provides
 
-- **`CREATE MODEL`** statement that registers a model alias inside a Locy program. Models declare their `INPUT` binding, their `FEATURES` expressions, their `OUTPUT` type (e.g. `PROB risk`), and the provider hint (`USING xervo('alias')`).
-- **Four feature sources** that can be mixed inside one `CREATE MODEL`:
+- **`CREATE MODEL`** statement that registers a model alias inside a Locy program. Models declare their `INPUT` bindings, one `FEATURES` expression for each of them, their `OUTPUT` type (e.g. `PROB risk`), and the provider hint (`USING xervo('alias')`).
+- **Four feature sources** that can be mixed inside one `CREATE MODEL` (see [Several Features](#several-features)):
     - **Property features** — `s.country`, `e.weight`: a property of a bound variable.
     - **Embedding similarity** — `similar_to(s.profile, other.profile)` and `semantic_match(s.profile, 'query text')`.
     - **Path-context features** — `FEATURES (subject, column) FROM source_rule` pulls a column from a prior rule's derivation, keyed by `subject`.
@@ -67,6 +67,7 @@ A model that scores assets for failure likelihood, invoked inside a rule:
 
 === "Rust"
     ```rust
+    // `uni_locy` is the crate `uni-locy`: add it at the version of `uni-db`.
     use std::sync::Arc;
     use uni_db::Uni;
     use uni_locy::{LocyConfig, MockClassifier};
@@ -134,7 +135,43 @@ EXPLAIN RULE at_risk
 
 `CALIBRATE` names the model, `VALIDATE` and `EXPLAIN RULE` name the rule. In Python the results are in `result.command_results`.
 
-`CalibrationResult` returns both raw and calibrated metrics so the improvement is concrete. `EXPLAIN` traces every derivation back through the classifier invocations, surfacing raw + calibrated probabilities and a confidence band per call — the artifact regulators ask for when a learned score drove a decision.
+`CalibrationResult` returns the metrics of the held-out rows before and after calibration. Compare them before you use the calibrator: with the ten rows above, two of them held out, it makes them worse (the Brier score goes from about 0.025 to 0.037). `EXPLAIN` traces every derivation back through the classifier invocations, surfacing raw + calibrated probabilities and a confidence band per call — the artifact regulators ask for when a learned score drove a decision.
+
+## Several Features
+
+A model with several features has one `INPUT` binding per `FEATURES` expression, in the same order, each in parentheses of its own. A call passes one argument per binding. Inside a rule the call's arguments supply the values; `FEATURES` is what `CALIBRATE` evaluates, so write the same expressions in both places.
+
+This continues the Python example at the top of the page:
+
+```python
+# The graph functions see relationships of declared types only.
+db.schema().edge_type("FEEDS", ["Asset"], ["Asset"]).apply()
+
+with session.tx() as tx:
+    tx.execute("MATCH (a:Asset) WHERE a.score > 0.5 CREATE (a)-[:FEEDS]->(:Asset {score: 0.1, failed: 0.0})")
+    tx.commit()
+
+def failure_from_two(rows):
+    # One key per INPUT binding: {"score": ..., "deg": ...}
+    return [min(1.0, 0.8 * r["score"] + 0.1 * r["deg"]) for r in rows]
+
+config = uni_db.LocyConfig()
+config.register_classifier("failure_from_two", failure_from_two)
+
+result = session.locy_with("""
+CREATE MODEL failure_from_two AS
+  INPUT (score), (deg)
+  FEATURES a.score, degree_centrality(a)
+  OUTPUT PROB risk
+  USING xervo('classify/failure-likelihood-v2')
+
+CREATE RULE at_risk AS
+  MATCH (a:Asset)
+  YIELD KEY a, failure_from_two(a.score, degree_centrality(a)) AS risk
+""").with_config(config).run()
+for row in result.derived["at_risk"]:
+    print(row["a"].properties["score"], row["risk"])
+```
 
 ## Worked Examples
 

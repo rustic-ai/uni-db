@@ -18,7 +18,7 @@
 
 // Rust guideline compliant
 
-use super::harness::{Case, Differential, Writes, run};
+use super::harness::{Case, Differential, Writes, record_btree, run};
 use anyhow::Result;
 use uni_db::common::TemporalValue;
 use uni_db::{Uni, UniConfig, Value};
@@ -244,11 +244,11 @@ async fn time_differential_upgrade_of_a_failed_index_at_open() -> Result<()> {
     let path = dir.path().to_string_lossy().to_string();
     {
         let db = Uni::open(&path).config(config()).build().await?;
-        // Declared while `t` was undeclared, then `t` typed TIME.
+        // Recorded while `t` was undeclared, then `t` typed TIME.
         run(&db, "CREATE LABEL Shift (id INT)").await?;
         run(&db, "CREATE (:Shift {id: 0})").await?;
         db.flush().await?;
-        run(&db, INDEX).await?;
+        record_btree(&db, "idx_t", "Shift", "t")?;
         run(&db, "ALTER LABEL Shift ADD PROPERTY t TIME").await?;
         assert!(!keyed(&db), "the scenario needs an unkeyed index");
         db.storage()

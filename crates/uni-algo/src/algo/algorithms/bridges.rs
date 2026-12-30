@@ -78,6 +78,18 @@ fn find_bridges(
     low[u as usize] = *time;
     *time += 1;
 
+    // Below, the parent is passed over: the edge to it is the one walked down.
+    // Any other edge to it is a second way, so that neither is a bridge. (The
+    // projection lists an edge at both ends, or `v -> u` and `u -> v` for one
+    // undirected edge without the reverse side; each end sees it once.)
+    let mut ways_to_parent = graph.out_neighbors(u).iter().filter(|&&v| v == p).count();
+    if graph.has_reverse() {
+        ways_to_parent += graph.in_neighbors(u).iter().filter(|&&v| v == p).count();
+    }
+    if ways_to_parent > 1 {
+        low[u as usize] = disc[p as usize];
+    }
+
     // Helper to process neighbor
     let mut process_neighbor = |v: u32| {
         if v == p {

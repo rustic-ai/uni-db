@@ -20,7 +20,6 @@ crates/uni-query-functions/src/pushdown.rs | fn value_to_scalar | 1 | stays | a 
 crates/uni-query/src/procedures_plugin/algo.rs | fn serde_json_to_scalar | 1 | stays | the default of an algorithm's argument
 crates/uni-query/src/procedures_plugin/host_args.rs | fn columnar_args_to_values | 1 | stays | calls `uni_plugin::convert::argument_value`
 crates/uni-query/src/query/df_graph/apply.rs | fn value_to_single_row_array | 1 | stays | calls `encode_column`
-crates/uni-query/src/query/df_graph/common.rs | fn cv_array_to_large_list | 1 | stays | splits encoded lists, then calls `encode_column`
 crates/uni-query/src/query/df_graph/common.rs | fn typed_large_list_to_cv_array | 1 | stays | calls `cell_to_value` and `encode_column`
 crates/uni-query/src/query/df_graph/locy_eval.rs | Value::Bool | 1 | B3 | the result of a Locy predicate
 crates/uni-query/src/query/df_graph/locy_eval.rs | Value::Float | 1 | B3 | the result of a Locy predicate

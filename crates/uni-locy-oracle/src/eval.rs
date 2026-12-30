@@ -319,7 +319,8 @@ fn schemas(program: &OracleProgram) -> Result<Schemas<'_>, OracleError> {
             ));
         }
         if let Some(best) = &rule.best
-            && (best.key_count != rule.key_count || best.criterion >= rule.columns.len())
+            && (best.key_count != rule.key_count
+                || best.criterion >= best.width(rule.columns.len()))
         {
             return Err(malformed("BEST BY disagrees with columns".into()));
         }
@@ -589,7 +590,10 @@ fn resolve_clause<'c>(
                     .filter_map(|a| a.input)
                     .all(|i| i < clause.yield_vars.len())
         }
-        None => clause.yield_vars.len() == rule.columns.len(),
+        None => {
+            let columns = rule.columns.len();
+            clause.yield_vars.len() == rule.best.map_or(columns, |best| best.width(columns))
+        }
     };
     if !width_ok {
         return Err(malformed(format!(
@@ -705,7 +709,7 @@ pub fn try_evaluate_bags(program: &OracleProgram) -> Result<HashMap<String, Bag>
                 let mut next = if let Some(fold) = &rule.fold {
                     fold_rows(fold, rows)
                 } else if let Some(best) = &rule.best {
-                    best_rows(best, rows)
+                    best_rows(best, rule.columns.len(), rows)
                 } else if rule.per_path {
                     rows
                 } else {
@@ -769,8 +773,9 @@ fn fold_rows(fold: &OracleFold, rows: Vec<Tuple>) -> Bag {
         .collect()
 }
 
-/// `BEST BY`: per key, the rows with the best criterion (duplicates removed).
-fn best_rows(best: &OracleBest, rows: Vec<Tuple>) -> Bag {
+/// `BEST BY`: per key, the rows with the best criterion, as facts of `columns`
+/// columns (duplicates removed).
+fn best_rows(best: &OracleBest, columns: usize, rows: Vec<Tuple>) -> Bag {
     let mut winners: HashMap<Tuple, Vec<Tuple>> = HashMap::new();
     for row in rows {
         let group = winners.entry(row[..best.key_count].to_vec()).or_default();
@@ -782,6 +787,9 @@ fn best_rows(best: &OracleBest, rows: Vec<Tuple>) -> Bag {
         }
     }
     let mut out: Bag = winners.into_values().flatten().collect();
+    for row in &mut out {
+        row.truncate(columns);
+    }
     out.sort();
     out.dedup();
     out
@@ -1100,6 +1108,22 @@ mod tests {
         let long = shape_bags(edges, 3, |s| s.best = Some(false));
         assert_eq!(pick(&long, 0, 2), Some(5));
         assert_eq!(pick(&long, 2, 0), None, "the 2->0 edge is not acyclic");
+    }
+
+    /// The criterion is what the rule names, not the column spelled like it:
+    /// `nea` ranks by the edge's weight and yields the neighbour's id as `w`,
+    /// `pic` by the walk's weight `t` and yields the end's id as `d`.
+    #[test]
+    fn best_by_ranks_by_a_value_no_column_shows() {
+        // 0 -5-> 1, 0 -1-> 2, 1 -1-> 2.
+        let edges = vec![(0, 1, 5, false), (0, 2, 1, false), (1, 2, 1, false)];
+        let rels = shape_bags(edges, 3, |s| s.recursion.names = true);
+        // 2 has two neighbours at weight 1, of which 0 has the lower id.
+        assert_eq!(rels["nea"], vec![vec![0, 2], vec![1, 2], vec![2, 0]]);
+        assert_eq!(
+            rels["pic"],
+            vec![vec![0, 1, 5, 1], vec![0, 2, 1, 2], vec![1, 2, 1, 2]]
+        );
     }
 
     /// A recursive FOLD reads each child's folded value: `s(a) = 1 +

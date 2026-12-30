@@ -17,9 +17,13 @@ Pydantic-based OGM (Object-Graph Mapping) for the [Uni Graph Database](https://g
 
 ## Installation
 
+Requires Python 3.12 or newer. `uni-db` is installed with it.
+
 ```bash
 pip install uni-pydantic
 ```
+
+The examples below continue one another, from top to bottom.
 
 ## Quick Start
 
@@ -34,7 +38,7 @@ class Person(UniNode):
     name: str
     age: int | None = None
     email: str = Field(unique=True, index="btree")
-    embedding: Vector[128] = Field(metric="cosine")
+    embedding: Vector[128] | None = Field(default=None, metric="cosine")
 
     friends: list["Person"] = Relationship("FRIEND_OF", direction="both")
 
@@ -54,13 +58,15 @@ class WorksAt(UniEdge):
 
 
 # Connect and sync schema
-db = uni_db.Uni("./my_graph")
+db = uni_db.Uni.open("./my_graph")
 session = UniSession(db)
 session.register(Person, Company, WorksAt)
 session.sync_schema()
 
 # Create
-alice = Person(name="Alice", age=30, email="alice@example.com")
+query_vector = [0.1] * 128  # stand-in for the output of your embedding model
+
+alice = Person(name="Alice", age=30, email="alice@example.com", embedding=query_vector)
 session.add(alice)
 session.commit()
 
@@ -80,6 +86,10 @@ similar = (
     .all()
 )
 ```
+
+A field without `| None` is required, by Pydantic and as `NOT NULL` in the
+database. Declare a vector `Vector[N] | None` if you store rows before you embed
+them.
 
 ## Model Definition
 
@@ -114,11 +124,12 @@ class Authored(UniEdge):
 ### Relationships
 
 ```python
-class Person(UniNode):
-    follows:   list["Person"]        = Relationship("FOLLOWS")
-    followers: list["Person"]        = Relationship("FOLLOWS", direction="incoming")
-    friends:   list["Person"]        = Relationship("FRIEND_OF", direction="both")
-    manager:   "Person | None"       = Relationship("REPORTS_TO")
+class Employee(UniNode):
+    name: str
+    follows:   list["Employee"]  = Relationship("FOLLOWS")
+    followers: list["Employee"]  = Relationship("FOLLOWS", direction="incoming")
+    peers:     list["Employee"]  = Relationship("PEER_OF", direction="both")
+    manager:   "Employee | None" = Relationship("REPORTS_TO")
 ```
 
 ## Query DSL
@@ -147,7 +158,7 @@ Person.email.is_not_null()
 # Vector search
 similar = (
     session.query(Person)
-    .vector_search("embedding", query_vec, k=10)
+    .vector_search("embedding", query_vector, k=10)
     .all()
 )
 ```
@@ -156,12 +167,14 @@ similar = (
 
 ```python
 # Create
-person = Person(name="Bob", age=25)
+person = Person(name="Bob", age=25, email="bob@example.com")
 session.add(person)
 session.commit()
 
 # Bulk
-session.add_all([Person(name=f"User{i}") for i in range(100)])
+session.add_all([
+    Person(name=f"User{i}", email=f"user{i}@example.com") for i in range(100)
+])
 session.commit()
 
 # Update
@@ -179,7 +192,7 @@ session.commit()
 from datetime import datetime
 from uni_pydantic import before_create, after_create
 
-class Person(UniNode):
+class Note(UniNode):
     name: str
     created_at: datetime | None = None
 
@@ -205,21 +218,31 @@ results = session.cypher(
 ## Async
 
 ```python
+import asyncio
+import uni_db
 from uni_pydantic import AsyncUniSession
 
-session = AsyncUniSession(db)
-await session.sync_schema()
+async def main():
+    async with await uni_db.AsyncUni.open("./my_async_graph") as db:
+        session = AsyncUniSession(db)
+        session.register(Person)
+        await session.sync_schema()
 
-alice = Person(name="Alice", email="alice@example.com")
-session.add(alice)
-await session.commit()
+        session.add(Person(name="Alice", age=30, email="alice@example.com"))
+        await session.commit()
 
-results = await session.query(Person).filter(Person.age >= 18).all()
+        adults = await session.query(Person).filter(Person.age >= 18).all()
+        print([p.name for p in adults])  # ['Alice']
+
+asyncio.run(main())
 ```
 
 ## Links
 
 - [Documentation](https://rustic-ai.github.io/uni-db)
+- [Pydantic OGM guide](https://rustic-ai.github.io/uni-db/guides/pydantic-ogm/)
+- [Upgrading](https://rustic-ai.github.io/uni-db/guides/upgrading/)
+- [Release notes](https://github.com/rustic-ai/uni-db/tree/main/docs/release_notes)
 - [GitHub](https://github.com/rustic-ai/uni-db)
 
 ## License

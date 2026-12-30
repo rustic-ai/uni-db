@@ -173,34 +173,8 @@ impl PhysicalExpr for ListComprehensionExecExpr {
         // its compiled layout.
         let batch = &super::common::realign_by_name(batch, &self.input_schema)?;
 
-        // 2. Decode CypherValue-encoded arrays (LargeBinary → LargeList<LargeBinary>)
-        let list_array = if let DataType::LargeBinary = list_array.data_type() {
-            crate::query::df_graph::common::cv_array_to_large_list(list_array.as_ref())?
-        } else {
-            list_array
-        };
-
-        // Normalize to LargeListArray
-        let list_array = if let DataType::List(field) = list_array.data_type() {
-            let target_type = DataType::LargeList(field.clone());
-            cast(&list_array, &target_type)
-                .map_err(|e| crate::typed_error::df_error_with(format!("Cast failed: {}", e), e))?
-        } else {
-            list_array
-        };
-
-        let large_list = list_array
-            .as_any()
-            .downcast_ref::<datafusion::arrow::array::LargeListArray>()
-            .ok_or_else(|| {
-                datafusion::error::DataFusionError::Execution(format!(
-                    "Expected LargeListArray, got {:?}",
-                    list_array.data_type()
-                ))
-            })?;
-        // Offsets of a sliced list index into its parent's buffer; the inner
-        // batch pairs values with offset-derived indices, so compact first.
-        let large_list = &crate::query::df_graph::common::compact_large_list(large_list);
+        // 2. The lists it goes through
+        let large_list = &super::common::loop_lists(&list_array, "a list comprehension")?;
 
         let values = large_list.values();
         let offsets = large_list.offsets();
@@ -259,16 +233,8 @@ impl PhysicalExpr for ListComprehensionExecExpr {
                     continue;
                 }
                 let outer = expr.evaluate(batch)?.into_array(num_rows)?;
-                let flat = crate::query::df_graph::common::cv_array_to_large_list(outer.as_ref())?;
-                let flat = flat
-                    .as_any()
-                    .downcast_ref::<datafusion::arrow::array::LargeListArray>()
-                    .ok_or_else(|| {
-                        datafusion::error::DataFusionError::Execution(
-                            "endpoint hydration did not produce a list".to_string(),
-                        )
-                    })?;
-                let aligned = align_to_offsets(flat, offsets)?;
+                let flat = super::common::loop_lists(&outer, "the endpoints of a list")?;
+                let aligned = align_to_offsets(&flat, offsets)?;
                 inner_fields.push(Arc::new(Field::new(&name, DataType::LargeBinary, true)));
                 inner_columns.push(aligned);
             }

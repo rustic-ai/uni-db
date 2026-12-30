@@ -1,0 +1,18 @@
+[package]
+# The kernel looks the name in `extern crate` up as a package name, so no hyphen.
+name = "uni_notebook"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "uni-db as one shared library, for the cells of a Rust notebook"
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+uni-db = { path = "../../../crates/uni" }
+uni-locy = { path = "../../../crates/uni-locy" }
+tokio = { version = "1", features = ["full"] }
+
+# Not a member of the repository's workspace: only notebooks build it.
+[workspace]

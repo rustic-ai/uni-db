@@ -40,7 +40,7 @@ use uni_common::config::UniConfig;
 use uni_common::core::fork::ForkId;
 use uni_common::core::id::{Eid, Vid};
 use uni_common::core::names::{self, NameKind};
-use uni_common::core::schema::{ConstraintTarget, IndexDefinition};
+use uni_common::core::schema::{ConstraintTarget, IndexDefinition, RedeclaredProperty};
 use uni_common::core::snapshot::{EdgeSnapshot, LabelSnapshot, SnapshotManifest};
 use uni_xervo::error::RuntimeError;
 use uni_xervo::runtime::ModelRuntime;
@@ -554,6 +554,9 @@ fn null_unstorable(
         let Some(value) = props.get_mut(name) else {
             continue;
         };
+        *value = meta
+            .r#type
+            .recorded_form(std::mem::replace(value, Value::Null));
         let reason = if let Err(e) = meta.r#type.check_vector_dims(value) {
             metrics::counter!("uni_wal_replay_dims_nulled_total", "kind" => kind).increment(1);
             e.to_string()
@@ -1481,7 +1484,26 @@ impl Writer {
             );
             self.finish_wal_replay().await?;
         }
+        self.set_aside_torn_wal_tail().await?;
         Ok(count)
+    }
+
+    /// Moves a damaged last segment out of the log once it was replayed; see
+    /// [`WriteAheadLog::set_aside_torn_tail`]. A no-op without a WAL.
+    ///
+    /// Every writable open calls it before the store takes a write. A
+    /// read-only one leaves the segment to the writer.
+    ///
+    /// # Errors
+    /// The segment could not be moved; the store must not be written to then.
+    pub async fn set_aside_torn_wal_tail(&self) -> Result<()> {
+        let wal = self.l0_manager.get_current().read().wal.clone();
+        if let Some(wal) = wal {
+            wal.set_aside_torn_tail()
+                .await
+                .context("the damaged last WAL segment could not be set aside")?;
+        }
+        Ok(())
     }
 
     /// Read the WAL segments above `wal_high_water_mark` for replay, in LSN
@@ -1755,6 +1777,8 @@ impl Writer {
     fn restore_replayed_buffer(&self) {
         let l0 = self.l0_manager.get_current();
         let mut l0_guard = l0.write();
+        // First: what stays undeclared here is not a value to null.
+        self.undeclare_unfit_on_fork(&l0_guard);
         // Null out values recovered from a WAL written before a write of them
         // was refused: vectors of the wrong dimensions (issue #137), dates and
         // times out of range. A flush refuses them, so without this pass a
@@ -2060,6 +2084,71 @@ impl Writer {
         }
     }
 
+    /// Leaves a property that the parent declared after this fork was made
+    /// undeclared in the fork's view, when the recovered buffer has a value for
+    /// it that the declared type cannot hold.
+    ///
+    /// The fork wrote the value while the property was undeclared, so it is no
+    /// value of an earlier release to null; it reads on as one of an undeclared
+    /// property (`StorageManager::promote_on_fork` decides so for flushed ones).
+    /// A no-op on a primary, and for what the fork declared itself.
+    fn undeclare_unfit_on_fork(&self, l0: &L0Buffer) {
+        use crate::storage::declared_values::check_value;
+        let Some(scope) = self.storage.fork_scope() else {
+            return;
+        };
+        let since = scope.fork_info().schema_version_at_creation;
+        let own = scope.overlay();
+        let schema = self.schema_manager.schema();
+        let mut unfit: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+        let mut check = |entity: &str, declared: Option<&Declared>, props: &Properties| {
+            for (name, meta) in declared.into_iter().flatten() {
+                let of_fork = own
+                    .added_properties
+                    .iter()
+                    .any(|added| added.owner == entity && &added.property == name);
+                let fits = |value: &Value| {
+                    let value = meta.r#type.recorded_form(value.clone());
+                    value.is_null() || check_value(name, &meta.r#type, &value)
+                };
+                if meta.added_in >= since
+                    && !of_fork
+                    && props.get(name).is_some_and(|value| !fits(value))
+                {
+                    unfit.insert((entity.to_string(), name.clone()));
+                }
+            }
+        };
+        for (vid, props) in &l0.vertex_properties {
+            if !l0.vertex_tombstones.contains(vid) {
+                for label in l0.vertex_labels.get(vid).into_iter().flatten() {
+                    check(label, schema.label_properties(label), props);
+                }
+            }
+        }
+        for (eid, props) in &l0.edge_properties {
+            if !l0.tombstones.contains_key(eid)
+                && let Some(edge_type) = l0.edge_types.get(eid)
+            {
+                check(edge_type, schema.properties.get(edge_type), props);
+            }
+        }
+        if unfit.is_empty() {
+            return;
+        }
+        let mut view = (*schema).clone();
+        for (entity, property) in &unfit {
+            view.undeclare_in_view(entity, property);
+        }
+        self.schema_manager.replace_schema(view);
+        tracing::info!(
+            fork_id = %scope.fork_id(),
+            properties = ?unfit,
+            "this fork reads properties that primary declared after the fork as undeclared"
+        );
+    }
+
     /// Nulls values of a recovered L0 buffer that their declared types cannot
     /// store: vectors of the wrong dimensions (issue #137), dates and times
     /// outside the range of a timestamp, and values of another type the batch
@@ -2250,6 +2339,7 @@ impl Writer {
         // The schema its statements validate against; see
         // `revalidate_declared_properties`.
         buf.validated_schema_version = Some(self.schema_manager.schema().schema_version);
+        buf.catalog = Some(Arc::clone(&self.schema_manager));
         // Whether SSI is on or not: a constraint holds either way, and an edge
         // needs its vertices.
         buf.loads_seen = Some(self.load_keys.watch());
@@ -2822,6 +2912,7 @@ impl Writer {
             if stale {
                 {
                     let mut tx_l0 = tx_l0_arc.write();
+                    tx_l0.adopt_declared_edge_types(&schema);
                     self.revalidate_declared_properties(&mut tx_l0, &schema)?;
                     // Keys of constraints declared while the transaction was
                     // open, so its own rows are probed against each other and
@@ -3516,7 +3607,8 @@ impl Writer {
     }
 
     /// Look up the edge type ID (u32) for an EID in the unflushed buffers a
-    /// write in `tx_l0` sees; `None` for an edge only storage knows.
+    /// write in `tx_l0` sees; `None` for an edge only storage knows. The
+    /// declared id, also for an edge written before its type was declared.
     pub fn get_edge_type_id_from_l0(
         &self,
         eid: Eid,
@@ -3525,7 +3617,7 @@ impl Writer {
         self.l0_manager
             .chain(tx_l0)
             .find(|l0| l0.get_edge_endpoint_full(eid))
-            .map(|(_, _, etype)| etype)
+            .map(|(_, _, etype)| self.schema_manager.schema().current_edge_type_id(etype))
     }
 
     /// Set the type name for an edge (used for schemaless edge types).
@@ -5091,12 +5183,18 @@ impl Writer {
             })
         };
 
+        // One type has two ids when it was declared after the edge was written.
+        let is_requested = |src: Vid, dst: Vid, ty: u32| {
+            (src, dst) == (src_vid, dst_vid)
+                && schema.current_edge_type_id(ty) == schema.current_edge_type_id(edge_type)
+        };
+
         let buffered = self
             .l0_manager
             .chain(tx_l0)
             .find(|l0| l0.get_edge_endpoint_full(eid));
         if let Some((src, dst, ty)) = buffered {
-            if (src, dst, ty) == (src_vid, dst_vid, edge_type) {
+            if is_requested(src, dst, ty) {
                 return Ok(());
             }
             return Err(refuse(src, dst, type_label(ty)));
@@ -5112,7 +5210,7 @@ impl Writer {
             }
         };
         if let Some((src, dst, ty)) = memoized {
-            if (src, dst, ty) == (src_vid, dst_vid, edge_type) {
+            if is_requested(src, dst, ty) {
                 return Ok(());
             }
             return Err(refuse(src, dst, type_label(ty)));
@@ -6500,7 +6598,9 @@ impl Writer {
     /// A declaration validates and converts the values it moves into typed
     /// columns (`StorageManager::check_declared_values`), and it reads them
     /// where flushed data lives. Flushing first puts every committed value
-    /// there. A no-op when none of `entities` has L0 data.
+    /// there, and every deletion, without which the value of a node deleted
+    /// since would count. A no-op when L0 has neither data of `entities` nor a
+    /// deletion or relabel, which does not always say of what.
     ///
     /// # Errors
     ///
@@ -6511,7 +6611,9 @@ impl Writer {
         entities: &[&str],
     ) -> Result<()> {
         let l0 = self.committed_l0_context();
-        if entities.iter().any(|e| l0.entity_count(e) > 0) {
+        if entities.iter().any(|e| l0.entity_count(e) > 0)
+            || l0.iter_l0_buffers().any(|l0| l0.read().takes_rows_away())
+        {
             self.flush_inline_under_lock(None).await?;
             self.ensure_no_failed_flush()?;
         }
@@ -7009,6 +7111,89 @@ impl Writer {
         .await
     }
 
+    /// Takes away what the dropped label or edge type `target` left behind, so
+    /// that it can be declared again with `properties`.
+    ///
+    /// The declaration that follows is a new one: the constraints and indexes of
+    /// the dropped one go, and so do its properties, from the rows as from the
+    /// catalog ([`Self::change_property`]), except those `properties` declares
+    /// with the type their column has. A column left behind would be read as the
+    /// new type. Does nothing if `target` is not dropped, and nothing on a fork,
+    /// whose catalog takes no such declaration.
+    ///
+    /// Call it before the declaration announces its change
+    /// ([`StoreStates::begin_change`]), for which [`Self::change_property`] would
+    /// wait. A refusal, or a failure, leaves the name dropped, with less left.
+    ///
+    /// [`StoreStates::begin_change`]: crate::storage::store_state::StoreStates::begin_change
+    ///
+    /// # Errors
+    ///
+    /// `UniError::PropertyChangeBlocked` for a property that cannot be dropped:
+    /// a fork exists, or rows written under the name since have a value for it.
+    /// Otherwise as [`Self::change_property`], and any failing step.
+    pub async fn forget_dropped(
+        self: &Arc<Self>,
+        target: &ConstraintTarget,
+        properties: &[RedeclaredProperty],
+        running: &RunningStatement,
+    ) -> Result<()> {
+        let catalog = self.storage.schema_manager_arc();
+        let left = catalog.schema().left_by_dropped(target, properties);
+        if left.is_empty() || self.fork_id.is_some() || self.storage.fork_scope().is_some() {
+            return Ok(());
+        }
+        self.storage.write_fence().check()?;
+        let changes: Vec<PropertyChange> = left
+            .properties
+            .iter()
+            .map(|property| PropertyChange {
+                entity: target.name().to_string(),
+                property: property.clone(),
+                renamed_to: None,
+                // What the engine derives is no one's value.
+                only_unused: !property.starts_with('_'),
+            })
+            .collect();
+        if let Some(change) = changes.last() {
+            // Before an index goes: a refusal should change nothing.
+            let forks = self.forks_in_the_way().await;
+            if !forks.is_empty() {
+                return Err(change.blocked(forks).into());
+            }
+        }
+        {
+            let states = Arc::clone(self.storage.store_states());
+            let _change = states.begin_change(running.seen.as_ref()).await?;
+            let indexes = self.storage.index_manager();
+            for index in &left.indexes {
+                indexes.drop_index(index).await?;
+            }
+            if !left.constraints.is_empty() {
+                catalog
+                    .transact(
+                        |draft| {
+                            for constraint in &left.constraints {
+                                draft.drop_constraint(constraint, true)?;
+                            }
+                            Ok(())
+                        },
+                        uni_common::core::schema::no_widening,
+                    )
+                    .await?;
+            }
+        }
+        for change in changes {
+            // The columns an index derived went with it.
+            let declared = catalog.schema();
+            let of_name = declared.properties.get(&change.entity);
+            if of_name.is_some_and(|props| props.contains_key(&change.property)) {
+                self.change_property(change, running.clone()).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// [`Self::change_property`], in the task it runs in.
     async fn change_for(
         &self,
@@ -7093,9 +7278,8 @@ impl Writer {
         manifest.schema_version = property_change::changed(&catalog, change)?.schema_version;
         if change.covers_nodes(&catalog) {
             // The rows keep the UIDs of the content they had.
-            manifest.writer_features.retain(|f| {
-                f != uni_common::core::schema::WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS
-            });
+            uni_common::core::schema::StoreMark::CONTENT_UIDS_WITHOUT_NULLS
+                .remove_from(&mut manifest.writer_features);
         }
 
         let what = format!(
@@ -7129,15 +7313,22 @@ impl Writer {
     async fn refuse_property_change(&self, change: &PropertyChange) -> Result<()> {
         let schema = self.storage.schema_manager().schema();
         let mut blockers = crate::storage::property_change::blockers_in_catalog(&schema, change)?;
-        if let Some(registry) = self.storage.fork_registry() {
-            // Keyed by name in a `BTreeMap`, so already sorted.
-            let forks = registry.snapshot().await.forks.into_keys();
-            blockers.extend(forks.map(|name| format!("fork '{name}'")));
-        }
+        blockers.extend(self.forks_in_the_way().await);
         if blockers.is_empty() {
             return Ok(());
         }
         Err(change.blocked(blockers).into())
+    }
+
+    /// Every fork there is, in words for a message: its branches keep the
+    /// columns they were made with.
+    async fn forks_in_the_way(&self) -> Vec<String> {
+        let Some(registry) = self.storage.fork_registry() else {
+            return Vec::new();
+        };
+        // Keyed by name in a `BTreeMap`, so already sorted.
+        let forks = registry.snapshot().await.forks.into_keys();
+        forks.map(|name| format!("fork '{name}'")).collect()
     }
 
     /// What in the rows is in the way of `change`: the stored ones, everything
@@ -8127,87 +8318,104 @@ impl Writer {
             vertices
         };
 
-        // M8: durable label-only mutations across flush windows.
+        // Labels that changed, across flush windows.
         //
         // `SET n:Label` / `REMOVE n:Label` mark the vid in
-        // `vertex_label_overwrites` and update `vertex_labels`, but for a
-        // vid flushed in a PRIOR window they never re-add it to
-        // `vertex_properties`. The loops above key off `vertex_properties`,
-        // so such a relabel would be silently lost: absent from the main
-        // table, the per-label datasets, and the VidLabelsIndex (and so
-        // `rebuild_vid_labels_index` reads stale labels after a restart).
-        // The same-window create+relabel case already works because the
-        // create put the vid in `vertex_properties`.
+        // `vertex_label_overwrites` and update `vertex_labels`. For a vid
+        // flushed in a PRIOR window two things follow that the loops above,
+        // which key off `vertex_properties`, do not do:
         //
-        // Re-derive each overwrite-only vid by fetching its persisted props
-        // and labels, then route it into `main_vertices` (main table +
-        // index), the new per-label datasets, and a tombstone in any
-        // per-label dataset it left. `MATCH (n:OldLabel)` scans the
-        // per-label table directly, so the old-label tombstone is required.
-        let overwrite_only: Vec<(Vid, Vec<String>, u64)> = {
+        // 1. Its row in the table of every label it LEFT must be retired by a
+        //    tombstone: `MATCH (n:OldLabel)` scans that table alone. That holds
+        //    whether or not a property was written in the same window. A
+        //    vertex with one used to be left out here, and a statement on the
+        //    old label then changed or deleted the living vertex.
+        // 2. Without a property write it has no row in this flush at all, so
+        //    its persisted properties and times are fetched and its row is
+        //    written again under the new labels, for the main table, the label
+        //    tables and the VidLabelsIndex.
+        let relabelled: Vec<(Vid, Vec<String>, u64, bool)> = {
             let old_l0 = old_l0_arc.read();
             old_l0
                 .vertex_label_overwrites
                 .iter()
-                .filter(|vid| {
-                    !old_l0.vertex_properties.contains_key(*vid)
-                        && !old_l0.vertex_tombstones.contains(*vid)
-                })
+                .filter(|vid| !old_l0.vertex_tombstones.contains(*vid))
                 .map(|vid| {
                     let labels = old_l0.vertex_labels.get(vid).cloned().unwrap_or_default();
                     let version = old_l0.vertex_write_version(*vid);
-                    (*vid, labels, version)
+                    let has_row = old_l0.vertex_properties.contains_key(vid);
+                    (*vid, labels, version, has_row)
                 })
                 .collect()
         };
-        // Both reads below are batched over the whole relabel set rather than
-        // issued twice per vid (#220). The version bounds are unchanged: the
-        // props read carries the high-water mark as before, and the labels read
-        // carries none, matching `find_vertex_labels_in_storage`, which ranks
-        // versions itself rather than filtering on one.
-        let relabel_vids: Vec<Vid> = overwrite_only.iter().map(|(vid, ..)| *vid).collect();
-        let relabel_props = MainVertexDataset::find_batch_props_by_vids(
+        // Every read below is batched over the whole relabel set rather than
+        // issued per vid (#220), and is free without one. The props read
+        // carries the high-water mark; the others carry no bound, matching
+        // `find_vertex_labels_in_storage`, which ranks versions itself rather
+        // than filtering on one.
+        let relabelled_vids: Vec<Vid> = relabelled.iter().map(|(vid, ..)| *vid).collect();
+        let rowless_vids: Vec<Vid> = relabelled
+            .iter()
+            .filter(|(.., has_row)| !has_row)
+            .map(|(vid, ..)| *vid)
+            .collect();
+        let stored_labels = MainVertexDataset::find_batch_labels_by_vids(
             self.storage.head_backend(),
-            &relabel_vids,
-            self.storage.version_high_water_mark(),
-        )
-        .await?;
-        let relabel_old_labels = MainVertexDataset::find_batch_labels_by_vids(
-            self.storage.head_backend(),
-            &relabel_vids,
+            &relabelled_vids,
             None,
         )
         .await?;
+        let stored_props = MainVertexDataset::find_batch_props_by_vids(
+            self.storage.head_backend(),
+            &rowless_vids,
+            self.storage.version_high_water_mark(),
+        )
+        .await?;
+        let stored_times =
+            MainVertexDataset::find_times_by_vids(self.storage.head_backend(), &rowless_vids, None)
+                .await?;
 
-        for (vid, new_labels, version) in overwrite_only {
-            // Persisted props of the prior-window row — required so the
-            // re-Appended main row does not blank the vertex's properties.
-            let Some(props) = relabel_props.get(&vid).cloned() else {
-                tracing::warn!(
-                    vid = vid.as_u64(),
-                    "label-only mutation for a vid with no persisted main row; skipping flush \
-                     of its relabel"
-                );
-                continue;
-            };
-            // Labels the vid carried BEFORE this relabel; the storage read
-            // reflects pre-flush state. Any label no longer present must be
-            // tombstoned in its per-label dataset.
-            let old_labels = relabel_old_labels.get(&vid).cloned().unwrap_or_default();
+        for (vid, new_labels, version, has_row) in relabelled {
+            if !has_row {
+                // Persisted props of the prior-window row — required so the
+                // re-Appended main row does not blank the vertex's properties.
+                let Some(props) = stored_props.get(&vid).cloned() else {
+                    tracing::warn!(
+                        vid = vid.as_u64(),
+                        "label-only mutation for a vid with no persisted main row; skipping \
+                         flush of its relabel"
+                    );
+                    continue;
+                };
+                // A time the buffer holds is newer than the stored one.
+                {
+                    let old_l0 = old_l0_arc.read();
+                    let stored = stored_times.get(&vid).copied().unwrap_or_default();
+                    let created_at = old_l0.vertex_created_at.get(&vid).copied();
+                    if let Some(ts) = created_at.or(stored.created_at) {
+                        vertex_created_at.insert(vid, ts);
+                    }
+                    let updated_at = old_l0.vertex_updated_at.get(&vid).copied();
+                    if let Some(ts) = updated_at.or(stored.updated_at) {
+                        vertex_updated_at.insert(vid, ts);
+                    }
+                }
 
-            main_vertices.push((vid, new_labels.clone(), props.clone(), false, version));
-            for label in &new_labels {
-                if let Some(label_id) = schema.label_id_by_name(label) {
-                    vertices_by_label.entry(label_id).or_default().push((
-                        vid,
-                        new_labels.clone(),
-                        props.clone(),
-                        false,
-                        version,
-                    ));
+                main_vertices.push((vid, new_labels.clone(), props.clone(), false, version));
+                for label in &new_labels {
+                    if let Some(label_id) = schema.label_id_by_name(label) {
+                        vertices_by_label.entry(label_id).or_default().push((
+                            vid,
+                            new_labels.clone(),
+                            props.clone(),
+                            false,
+                            version,
+                        ));
+                    }
                 }
             }
-            for label in &old_labels {
+            // The storage read reflects the state before this flush.
+            for label in stored_labels.get(&vid).into_iter().flatten() {
                 if !new_labels.contains(label)
                     && let Some(label_id) = schema.label_id_by_name(label)
                 {
@@ -8336,6 +8544,9 @@ impl Writer {
             .chain(tombstones_by_label.keys())
             .copied()
             .collect();
+        // The postings of inverted and sparse indexes have no branches and are
+        // primary's alone, so a fork's flush collects nothing for them.
+        let writes_postings = self.storage.fork_scope().is_none();
         for label_id in all_label_ids {
             let vertices = vertices_by_label.remove(&label_id).unwrap_or_default();
             let label_name = schema
@@ -8351,6 +8562,7 @@ impl Writer {
 
             for idx in &schema.indexes {
                 if let IndexDefinition::Inverted(cfg) = idx
+                    && writes_postings
                     && cfg.label == label_name
                 {
                     let mut added: HashMap<Vid, Vec<String>> = HashMap::new();
@@ -8400,6 +8612,7 @@ impl Writer {
 
             for idx in &schema.indexes {
                 if let IndexDefinition::Sparse(cfg) = idx
+                    && writes_postings
                     && cfg.label == label_name
                 {
                     let mut added: HashMap<Vid, Vec<(u32, f32)>> = HashMap::new();

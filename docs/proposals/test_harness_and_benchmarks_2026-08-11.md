@@ -1,7 +1,9 @@
 # Test Harness & Benchmark Strategy
 
+> **State on 2026-12-29:** C1, C2, C4, B1 and B4 shipped, most in 4.0.0. Open: C3 (a general serializability checker), the text retrieval part of B3, and the comparison of B2 (LDBC) with reference answers. The performance gate B1 waits for a new baseline.
+
 **Date:** 2026-08-11
-**Status:** Proposal (rev 3 — incorporates second review of 2026-08-12)
+Proposal (rev 3 — incorporates second review of 2026-08-12)
 **Implementation status:** tracked in
 `docs/proposals/test_harness_implementation_plan_2026-08-12.md`. As of
 2026-08-21: **C1 complete** (six levers plus CERT); **B1 pilot published, gate

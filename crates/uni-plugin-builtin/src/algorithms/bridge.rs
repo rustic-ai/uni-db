@@ -242,6 +242,39 @@ impl AlgorithmHostBridge {
         self.project_scope(spec, self.graph_ref.clone())
     }
 
+    /// The projection behind [`AlgorithmHost::project`], for a first-party
+    /// provider that hands it to an algorithm of `uni-algo`.
+    pub(crate) fn project_owned(
+        &self,
+        spec: &GraphProjectionSpec,
+    ) -> BoxFuture<'static, Result<GraphProjection, FnError>> {
+        // Gate topology access on `HostQuery` and its scopes.
+        let checked = match self.effective_caps.host_query_scopes() {
+            Some(scopes) => Self::check_scopes(spec, &scopes, "AlgorithmHost::project"),
+            None => Err(FnError::new(
+                0x804,
+                "AlgorithmHost::project: capability `HostQuery` not granted",
+            )),
+        };
+        if let Err(refusal) = checked {
+            return Box::pin(async move { Err(refusal) });
+        }
+
+        // Clone owned inputs into the `'static` future so it can be moved
+        // into the stream a provider returns from the synchronous `run`.
+        let storage = Arc::clone(&self.algo_ctx.storage);
+        let l0 = self.algo_ctx.l0_manager.as_ref().map(Arc::clone);
+        let pm = self.algo_ctx.property_manager.clone();
+        let spec = spec.clone();
+        Box::pin(build_projection(
+            storage,
+            l0,
+            pm,
+            spec,
+            "AlgorithmHost::project",
+        ))
+    }
+
     /// Projects one scope, taking its Cypher/Named `graphRef` per call.
     ///
     /// [`Self::project_for_graph_compute`] reads the bridge's single stored
@@ -429,29 +462,9 @@ impl AlgorithmHost for AlgorithmHostBridge {
         &self,
         spec: &GraphProjectionSpec,
     ) -> BoxFuture<'static, Result<Arc<dyn GraphView>, FnError>> {
-        // Gate topology access on `HostQuery` and its scopes.
-        let checked = match self.effective_caps.host_query_scopes() {
-            Some(scopes) => Self::check_scopes(spec, &scopes, "AlgorithmHost::project"),
-            None => Err(FnError::new(
-                0x804,
-                "AlgorithmHost::project: capability `HostQuery` not granted",
-            )),
-        };
-        if let Err(refusal) = checked {
-            return Box::pin(async move { Err(refusal) });
-        }
-
-        // Clone owned inputs into the `'static` future so it can be moved
-        // into the stream a provider returns from the synchronous `run`.
-        let storage = Arc::clone(&self.algo_ctx.storage);
-        let l0 = self.algo_ctx.l0_manager.as_ref().map(Arc::clone);
-        let pm = self.algo_ctx.property_manager.clone();
-        let spec = spec.clone();
-
+        let projection = self.project_owned(spec);
         Box::pin(async move {
-            let projection =
-                build_projection(storage, l0, pm, spec, "AlgorithmHost::project").await?;
-            Ok(Arc::new(GraphViewImpl(Arc::new(projection))) as Arc<dyn GraphView>)
+            Ok(Arc::new(GraphViewImpl(Arc::new(projection.await?))) as Arc<dyn GraphView>)
         })
     }
 }
@@ -566,13 +579,14 @@ impl AlgorithmProvider for AlgoProviderBridge {
         let out_schema = Arc::new(Schema::new(fields.clone()));
 
         let stream = futures::stream::once(async move {
+            let notices = uni_algo::algo::notices::Notices::default();
             // Same dispatch logic as `uni-query`'s V2Plan::Direct
             // branch: route cypher-path algos through
             // `execute_with_native_terminals`; everything else builds
             // a projection from `(nodeLabels, edgeTypes, …)` args and
             // takes the projection-aware entry point.
             let mut algo_stream = if proc.wants_native_terminals() {
-                proc.execute_with_native_terminals(algo_ctx, args)
+                proc.execute_with_notices(algo_ctx, args, None, &notices)
             } else {
                 let projection =
                     uni_algo::algo::procedure_template::build_projection_from_direct_args(
@@ -586,13 +600,17 @@ impl AlgorithmProvider for AlgoProviderBridge {
                             "AlgoProviderBridge projection build failed: {e}"
                         ))
                     })?;
-                proc.execute_with_projection(algo_ctx, args, projection)
+                proc.execute_with_notices(algo_ctx, args, Some(projection), &notices)
             };
             let mut rows: Vec<AlgoResultRow> = Vec::new();
             while let Some(row_res) = algo_stream.next().await {
                 let row = row_res
                     .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
                 rows.push(row);
+            }
+            // `AlgorithmContext` has no way to the statement's warnings.
+            for notice in notices.take() {
+                tracing::warn!(algorithm = %proc_name, "{notice}");
             }
             build_record_batch(&proc_name, &rows, &yields, &fields)
         });
@@ -761,13 +779,7 @@ pub(crate) fn read_provider_config<T>(
     ) -> Result<T, uni_common::options::OptionError>,
 ) -> Result<(GraphProjectionSpec, T), FnError> {
     use uni_common::options::{OptionError, OptionErrorKind, OptionMap};
-    let refuse = |e: OptionError| {
-        FnError::new(
-            crate::algorithms::graph_compute::error::ARG_VALIDATION,
-            e.to_string(),
-        )
-        .with_cause(e)
-    };
+    let refuse = refused_option;
     let empty = serde_json::Map::new();
     let cfg = match config {
         None | Some(serde_json::Value::Null) => &empty,
@@ -805,6 +817,44 @@ pub(crate) fn read_provider_config<T>(
         },
         rest,
     ))
+}
+
+/// The refusal of an option, as `UniError::InvalidArgument` at the API.
+pub(crate) fn refused_option(e: uni_common::options::OptionError) -> FnError {
+    FnError::new(
+        crate::algorithms::graph_compute::error::ARG_VALIDATION,
+        e.to_string(),
+    )
+    .with_cause(e)
+}
+
+/// Reads the positional arguments of a first-party provider by their names,
+/// as an option map: each is taken with its range, and a value that means
+/// nothing is refused instead of replaced by the default.
+///
+/// `names` are those of `args`, in order. A `null` is an omitted argument.
+///
+/// # Errors
+///
+/// As [`read_provider_config`].
+pub(crate) fn read_provider_args<T>(
+    procedure: &str,
+    names: &[&str],
+    args: &[serde_json::Value],
+    read: impl FnOnce(
+        &mut uni_common::options::OptionMap<'static>,
+    ) -> Result<T, uni_common::options::OptionError>,
+) -> Result<T, FnError> {
+    let named: serde_json::Map<String, serde_json::Value> = names
+        .iter()
+        .map(|name| (*name).to_owned())
+        .zip(args.iter().cloned())
+        .collect();
+    let mut opts =
+        uni_common::options::OptionMap::from_json_map(procedure, &named).map_err(refused_option)?;
+    let read = read(&mut opts).map_err(refused_option)?;
+    opts.finish().map_err(refused_option)?;
+    Ok(read)
 }
 
 impl std::fmt::Debug for BoundProjections {

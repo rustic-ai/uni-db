@@ -27,11 +27,13 @@ pub mod async_api;
 pub mod btic;
 pub mod builders;
 pub mod classifier;
+mod completion;
 pub mod convert;
 pub mod core;
 pub mod exceptions;
 mod shared;
 pub mod sparse;
+mod streams;
 pub mod sync_api;
 pub mod temporal;
 pub mod types;
@@ -60,6 +62,7 @@ fn _uni_db(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all().thread_stack_size(8 * 1024 * 1024);
     pyo3_async_runtimes::tokio::init(builder);
+    completion::register(m)?;
 
     // Sync main classes
     m.add_class::<sync_api::Database>()?;

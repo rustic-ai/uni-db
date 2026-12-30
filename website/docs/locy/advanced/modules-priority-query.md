@@ -17,6 +17,10 @@ QUERY acme.compliance.control RETURN b
 `USE acme.compliance { control }` only the listed ones.
 
 ```python
+import uni_db
+
+db = uni_db.Uni.temporary()
+
 db.rules().register("""
 MODULE acme.compliance
 CREATE RULE control AS MATCH (a:Company)-[:OWNS]->(b:Company) YIELD KEY a, KEY b
@@ -30,6 +34,30 @@ QUERY controller RETURN a.name AS name
 """)
 ```
 
+A module may build on another. Register the lower one first:
+
+```python
+db.rules().register("""
+MODULE acme.audit
+USE acme.compliance { control }
+
+CREATE RULE chain AS
+MATCH (a:Company)-[:OWNS]->(b:Company)
+WHERE a IS control TO b
+YIELD KEY a, KEY b
+
+CREATE RULE chain AS
+MATCH (a:Company)-[:OWNS]->(mid:Company)
+WHERE mid IS chain TO b
+YIELD KEY a, KEY b
+""")
+
+result = db.session().locy("""
+USE acme.audit { chain }
+QUERY chain RETURN a.name AS owner, b.name AS owned
+""")
+```
+
 An unregistered module fails to compile with `ModuleNotFound`, and a listed rule
 the module does not define with `ImportNotFound`. A program sees the modules of
 the registry it runs against: those registered on the database, plus, for a
@@ -37,18 +65,44 @@ session, those registered on it. A registered program may itself `USE` a module
 registered before it, and the module map is rebuilt from the registered sources
 when the database reopens.
 
-Benefits:
+## Registered Rules
 
-- Namespace separation.
-- Cleaner policy/rule governance.
+A registered rule is known to every program without being repeated in it. There are three
+registries, and a rule registered in one is seen by what comes after it:
+
+| Registry | Lives | Seen by |
+|---|---|---|
+| `db.rules()` | in the database, also after it is reopened | sessions created later |
+| `session.rules()` | with the session | its programs and the transactions begun later |
+| `tx.rules()` | with the transaction | the programs of the transaction |
+
+```python
+session = db.session()
+session.rules().register("""
+CREATE RULE owns AS MATCH (a:Company)-[:OWNS]->(b:Company) YIELD KEY a, KEY b
+""")
+
+print(session.rules().list())               # sorted names
+print(session.rules().get("owns"))          # name, number of clauses, recursive or not
+session.locy("QUERY owns RETURN a.name AS owner")
+session.rules().remove("owns")              # True if it was there
+```
+
+- `register` takes a program of rules. Registering the same rule again changes nothing.
+- `remove` is refused while another registered rule refers to the rule, or when the rule was
+  registered in one program together with others: a program is kept or dropped as a whole.
+- `clear()` removes all rules, `count()` counts them. In Rust, and with `AsyncUni`, the calls that
+  change `db.rules()` are awaited.
 
 ## PRIORITY
 
 Priority resolves competing clauses for the same rule relation. For each KEY
 group, only the rows from the clauses with the **highest** priority number that
 produced a row for that key are kept; clauses of equal priority both contribute.
+A rule that refers to itself cannot have one (`PriorityInRecursion`): give the priority to
+a rule that reads it.
 If one clause of a rule has a `PRIORITY`, every clause must (`MixedPriority`
-otherwise).
+otherwise). The number is an integer and may be negative.
 
 ```locy
 CREATE RULE classify PRIORITY 2 AS MATCH (n) WHERE n.risk > 0.8 YIELD KEY n, 'high' AS level

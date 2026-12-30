@@ -1,5 +1,7 @@
 # #233 — the remaining work, triaged against source — 2026-09-06
 
+> **State on 2026-12-29:** Carried out in 4.0.0.
+
 Tier 1 of #233 is closed in `uni-store` / `uni-query` (earlier rounds) and in
 the plugin / bulk / CLI / CRDT crates (2026-09-06). This document is the
 triage of what is left, and it exists because the previous status was wrong.

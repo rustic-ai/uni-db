@@ -55,6 +55,27 @@ fn get_or_init_registry() -> &'static RewriteRegistry {
     })
 }
 
+/// Why the rewrite of the function `name` does not take `args`.
+///
+/// `None` for a function without a rewrite, or arguments it does take. A
+/// property is named by a literal because the property is loaded with the
+/// entity, which is decided before any row or parameter is read.
+pub(crate) fn argument_refusal(name: &str, args: &[uni_cypher::ast::Expr]) -> Option<String> {
+    let rule = get_or_init_registry().get_rule(name)?;
+    match rule.validate_args(args).err()? {
+        RewriteError::ExpectedStringLiteral { arg_index } => Some(format!(
+            "argument {} names a property and must be a literal string, not a parameter or an \
+             expression",
+            arg_index + 1
+        )),
+        RewriteError::ExpectedEntityReference { arg_index } => Some(format!(
+            "argument {} must be a variable that holds a node or relationship",
+            arg_index + 1
+        )),
+        _ => None,
+    }
+}
+
 /// Log rewrite statistics if any functions were visited
 fn log_rewrite_stats(stats: &RewriteStats) {
     if stats.functions_visited > 0 {

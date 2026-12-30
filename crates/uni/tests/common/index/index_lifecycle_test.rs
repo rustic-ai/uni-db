@@ -171,14 +171,19 @@ async fn test_auto_rebuild_config_default_disabled() {
 // six call sites gate real behaviour on exactly that: `pushdown.rs:166,237,279`
 // and `SchemaManager`'s vector / sparse / fulltext property lookups.
 //
-// The build tolerance is deliberate and is kept: `CREATE INDEX` before a flush,
-// or on a degenerate column, must not fail a DDL statement. What these tests pin
-// is that the *outcome* is now recorded.
+// `CREATE INDEX` before a flush has nothing to build and succeeds. A build that
+// storage refuses is an error of the statement, and what these tests pin is that
+// the *outcome* is recorded as well.
 // ---------------------------------------------------------------------------
 
 /// A `Person` label with 200 flushed rows and one typed `age` column.
 async fn seeded_db() -> Result<Uni> {
     let db = Uni::temporary().build().await?;
+    seed(&db).await?;
+    Ok(db)
+}
+
+async fn seed(db: &Uni) -> Result<()> {
     db.schema()
         .label("Person")
         .property("name", uni_db::DataType::String)
@@ -198,7 +203,7 @@ async fn seeded_db() -> Result<Uni> {
     tx.bulk_insert_vertices("Person", rows).await?;
     tx.commit().await?;
     db.flush().await?;
-    Ok(db)
+    Ok(())
 }
 
 fn status_of(db: &Uni, name: &str) -> IndexStatus {
@@ -212,31 +217,38 @@ fn status_of(db: &Uni, name: &str) -> IndexStatus {
         .clone()
 }
 
-/// **The regression.** Lance rejects an index on a column that does not exist —
-/// `CreateIndex: column 'x' does not exist` — and that rejection must reach the
-/// index's status.
+/// **The regression.** A build that cannot read the column's data files fails,
+/// and that must reach the index's status as well as the caller.
 ///
-/// `apply()` still succeeds: the tolerance is the point, and escalating it to a
-/// hard error would be a separate, wider behaviour change.
+/// `apply()` returns the error; the index stays declared, and a rebuild once the
+/// files are back builds it.
 #[tokio::test]
 async fn a_failed_physical_build_is_not_reported_online() -> Result<()> {
-    let db = seeded_db().await?;
+    let dir = tempfile::tempdir()?;
+    let db = Uni::open(dir.path().to_string_lossy().to_string())
+        .build()
+        .await?;
+    seed(&db).await?;
+    let data = dir.path().join("storage/vertices_Person.lance/data");
+    let elsewhere = dir.path().join("moved_data");
+    std::fs::rename(&data, &elsewhere)?;
 
     let applied = db
         .schema()
         .label("Person")
         .index(
-            "no_such_column",
+            "age",
             uni_db::api::schema::IndexType::Scalar(uni_db::api::schema::ScalarType::BTree),
         )
         .apply()
         .await;
+    let error = applied.expect_err("apply() reports a failed physical build");
     assert!(
-        applied.is_ok(),
-        "apply() should still tolerate a failed physical build: {applied:?}"
+        error.to_string().contains("idx_Person_age"),
+        "the error names the index: {error}"
     );
 
-    let status = status_of(&db, "idx_Person_no_such_column");
+    let status = status_of(&db, "idx_Person_age");
     assert_ne!(
         status,
         IndexStatus::Online,
@@ -244,6 +256,10 @@ async fn a_failed_physical_build_is_not_reported_online() -> Result<()> {
          Online. Every `status == Online` gate — pushdown.rs and the three \
          SchemaManager property lookups — will treat this index as usable."
     );
+
+    std::fs::rename(&elsewhere, &data)?;
+    db.indexes().rebuild("Person", false).await?;
+    assert_eq!(status_of(&db, "idx_Person_age"), IndexStatus::Online);
     Ok(())
 }
 

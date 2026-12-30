@@ -108,6 +108,25 @@ impl State {
                     }
                 }
             }
+            Op::Relabel {
+                side,
+                label,
+                k,
+                to,
+                v,
+            } => {
+                if let Some(rows) = rows_mut(self, *side) {
+                    let mut moved: Vec<Row> = Vec::new();
+                    rows.entry(label.clone()).or_default().retain(|r| {
+                        let stays = r.1 != Some(*k);
+                        if !stays {
+                            moved.push((r.0, r.1, v.or(r.2)));
+                        }
+                        stays
+                    });
+                    rows.entry(to.clone()).or_default().extend(moved);
+                }
+            }
             Op::CreateLabel { label, .. } => {
                 // Both configurations declare the same three properties; the
                 // invalid one is only expected to fail.

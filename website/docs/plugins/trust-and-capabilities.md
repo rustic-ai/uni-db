@@ -22,12 +22,42 @@ see [Reference](reference.md); for the per-loader details, see
 | Concern | Question | Mechanism | Configured on |
 | --- | --- | --- | --- |
 | **Trust** | Whether/whom to load | Signature policy, trust root, artifact hash-pin | The host builder (`plugin_trust`) |
-| **Capabilities** | What a loaded plugin may do | Grant set (`effective = declared ∩ granted`), quotas | The load call (`grants=[...]`) |
+| **Capabilities** | What a loaded plugin may do | Grant set, quotas | The load call (`grants=[...]`) |
 
 Trust is a per-instance, host-level decision: one signature policy and one trust
 root govern the whole `Uni` instance. Capabilities are a per-load decision: every
 plugin you load is granted its own set, and two loads of the same artifact may be
 granted differently.
+
+Neither is stored, and nor is a plugin: **plugins are not part of the database.** Each
+process that opens the database loads them again, with the grants it chooses.
+
+### What each loader does
+
+| | WASM, Extism | Rhai | Python | Native Rust |
+| --- | --- | --- | --- | --- |
+| Isolation | sandboxed | sandboxed, in the process | **none**: runs with the rights of the process | none: part of the process |
+| Host access (`Network`, `Filesystem`, …) | what the manifest declares **and** the host grants | **the grant alone**; a script cannot declare it | does not depend on grants | does not depend on grants |
+| Surface declared, not granted | the load fails | skipped, listed in `denied_capabilities` | skipped, listed in `denied_capabilities` | not applicable: the manifest is the grant |
+| Procedure that writes, without `ProcedureWrites` | the load fails | the load fails | the load fails | `add_plugin` fails unless its manifest declares it |
+| Host function used, not granted | the load fails | loads; the call fails with `Function not found` | not applicable | not applicable |
+| Manifest signature | not checked | not checked | not checked | checked by `add_plugin` and `reload` |
+| Artifact hash pin | checked | checked | checked for a source string, **not** for decorators | not applicable |
+
+A load refused for a surface or a procedure mode that was not granted raises
+`UniError::InvalidArgument` (Python `UniInvalidArgumentError`) and names the missing
+capability.
+
+### What Python cannot set
+
+Three things exist only in Rust, so a host written in Python runs without them:
+
+- **Trust**: signature policy, trust root and hash pins. The Python `UniBuilder` has no
+  such setting; nothing is verified there.
+- **Narrow allow-lists**: a grant is a name in Python and in the CLI, and
+  [the bare name is unlimited](#bare-names).
+- **Four quotas**: `GraphComputeWork`, `GraphComputeArenaBytes`, `MaxResultRows` and
+  `TotalMemoryBytes`. The other [limits](#quotas) can be set.
 
 ## Signature policy
 
@@ -44,10 +74,11 @@ levels, dialled up over time without changing call sites:
   validly signed: an unsigned manifest, a signature whose `key_id` is not in the
   trust root, or a bad signature all produce a `PluginError`.
 
-The host sets the policy on the builder via `plugin_trust`. Because the trust
-config is a builder-level runtime object (see below), this is Rust-side
-configuration; loaders called from Python inherit whatever the instance was built
-with.
+The policy concerns native plugins: `Uni::add_plugin` and `reload` check it. The
+guest formats (WASM, Extism, Rhai, Python) carry no signature, so no policy refuses
+them; [pin their hashes](#artifact-hash-pinning) instead.
+
+The host sets the policy on the builder via `plugin_trust`, which exists only in Rust.
 
 === "Rust"
 
@@ -94,27 +125,78 @@ dependency of `uni-plugin`, whose only feature is `otel`. The verifier is also
 fail-closed: a `key_id` present in the trust root but carrying no public-key
 bytes (the `allow()` shape-only path) is **rejected**, not waved through.
 
+### Signing a manifest
+
+No tool signs a manifest; the publisher does it with an Ed25519 key. The signed
+bytes are
+
+1. the text `uni-plugin-manifest-sig:v1` and one zero byte, then
+2. the whole manifest as compact JSON, with every field present, the keys of every
+   object sorted, and `signature` set to `null`.
+
+The signature covers every field, so a change to a capability breaks it as a change
+to `hash` does. It is stored in the manifest as standard base64:
+
+```rust
+use base64::Engine;
+use ed25519_dalek::{Signer, SigningKey};
+use uni_plugin::PluginManifest;
+use uni_plugin::manifest::ManifestSignature;
+
+/// Signs `manifest` with `key`, which hosts know as `key_id`.
+fn sign(
+    mut manifest: PluginManifest,
+    key: &SigningKey,
+    key_id: &str,
+) -> serde_json::Result<PluginManifest> {
+    manifest.signature = None;
+    let mut bytes = b"uni-plugin-manifest-sig:v1\0".to_vec();
+    // By way of `Value`, whose maps are sorted. The `preserve_order` feature of
+    // `serde_json` would change that: do not enable it here.
+    bytes.extend(serde_json::to_vec(&serde_json::to_value(&manifest)?)?);
+    let signature = base64::engine::general_purpose::STANDARD.encode(key.sign(&bytes).to_bytes());
+    manifest.signature = Some(ManifestSignature {
+        algorithm: "ed25519".to_owned(),
+        key_id: key_id.to_owned(),
+        value: signature,
+    });
+    Ok(manifest)
+}
+```
+
+The host puts the matching public key, `key.verifying_key().to_bytes()`, into its trust
+root under the same `key_id`. A manifest signed for a release before 7.0.0 has to be
+signed again: its signed form was another one.
+
 ### Artifact hash-pinning
 
 `PluginTrustConfig::pinned_artifacts` is an optional set of Blake3 hex digests.
 With `None` (the default) pinning is off. With a set, every loader entry point
-that receives payload bytes — WASM component, Extism, Rhai, PyO3 — rejects a
-payload whose digest is not in it, before it is instantiated and before any
-capability is granted. An empty set refuses every artifact.
+that receives the plugin itself — a WASM component, an Extism module, a Rhai script,
+a Python source string — rejects one whose digest is not in it, before it is
+instantiated and before any capability is granted. An empty set refuses every
+artifact. Python functions registered with decorators have no source to pin and are
+**not checked**.
+
+`b3sum` prints the digest. It is not a SHA-256: a value from `sha256sum` never matches,
+and then every load is refused.
+
+```bash
+b3sum ./plugin.wasm
+# af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262  ./plugin.wasm
+```
 
 ```rust
 let mut trust = PluginTrustConfig::default();
 trust.pinned_artifacts = Some(BTreeSet::from([
-    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+    "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262".to_string(),
 ]));
 ```
 
 The pin is deliberately **external** to the artifact. A digest carried inside a
 plugin's own manifest is self-certifying — anyone able to rewrite the payload can
 rewrite the digest beside it — so an embedded `hash` field is only meaningful
-when an Ed25519 signature covers the whole manifest (see
-`canonical_payload`, which is exactly why the signature spans every field rather
-than the hash alone).
+when a [signature](#signing-a-manifest) covers the whole manifest.
 
 ### Why it is not in `UniConfig`
 
@@ -132,16 +214,29 @@ is intentionally no global, serializable plugin-config struct.
 
 ## Grants & capabilities
 
-A loaded plugin's authority is its **effective capability set**, which is the
+The authority of a WASM or Extism plugin is its **effective capability set**, the
 intersection of what its manifest *declares* and what the host *grants*:
 
 ```text
 effective = declared ∩ granted
 ```
 
-A capability the plugin never declared cannot be granted into existence, and a
-capability the host did not grant is stripped even if declared. On the load APIs,
-the `grants` argument is a list of capability *name* strings. Common grants:
+A capability such a plugin never declared is not given to it, and one the host did
+not grant is left out even if declared.
+
+!!! warning "For Rhai the grant alone is the access"
+
+    A Rhai manifest has no place to declare host access, so there is nothing to
+    intersect. With `grants=["ScalarFn", "Filesystem"]` **every** script can read and
+    write files, whether or not it says so, and no field of the result shows that it
+    can. Grant `Filesystem`, `Network`, `Kms` or `Secret` only to a script you have
+    read.
+
+A Python plugin runs in the interpreter of the process and can do whatever the
+process can. Grants decide only what it registers.
+
+On the load APIs, the `grants` argument is a list of capability *name* strings.
+Common grants:
 
 | Grant | Surface |
 | --- | --- |
@@ -152,7 +247,7 @@ the `grants` argument is a list of capability *name* strings. Common grants:
 | `GraphCompute` | Drive the GraphCompute coarse kernels (guest-authored graph algorithms) |
 | `Filesystem` | Filesystem read/write host import |
 | `Network` | HTTP egress host import |
-| `HostQuery` | Query back into the host session (also: project a graph for `GraphCompute`) |
+| `HostQuery` | Project a graph for `GraphCompute`: which labels and relationship types an algorithm may read. No loader has a host function that runs a query |
 | `Kms` | KMS sign/verify host import |
 | `Secret` | Acquire named secret handles |
 
@@ -189,6 +284,18 @@ let grants = CapabilitySet::from_iter_of([
     },
 ]);
 ```
+
+#### Bare names
+
+!!! danger "A bare `Filesystem` or `Network` is unlimited"
+
+    Python and the CLI take names only, and a name without a list stands for
+    `["**"]`. `grants=["Filesystem"]` is **the whole disk, read and write**, with the
+    rights of the process, and `"Network"` is every address the process can reach,
+    private ones included. `"HostQuery"` is every label and relationship type.
+
+    Do not give these to code you do not trust. To allow one directory or one host,
+    load the plugin from Rust with an `AllowList`.
 
 #### URL patterns
 
@@ -245,33 +352,29 @@ by the parser the HTTP client uses, and each part is matched on its own.
 
 Two classes of capability are deliberately unreachable through the `grants` list:
 
-- **Resource quotas** (`MemoryBytes`, `FuelPerCall`, `GraphComputeWork`, …) carry
-  a numeric value: set it with the `limits` of the load (see [Quotas](#quotas)), not
-  as a grant string. A bare name such as `"FuelPerCall"` is accepted only where the
-  runtime has a default for it, and stands for that default. A quota the host sets
-  holds for the plugin whether or not its manifest names it.
+- **Resource quotas** carry a numeric value. Six of them are set with the `limits` of
+  the load (see [Quotas](#quotas)); [four others](#other-quotas), `GraphComputeWork`
+  among them, only from Rust. A bare name such as `"FuelPerCall"` is accepted only
+  where the runtime has a default for it, and stands for that default. A quota the host
+  sets holds for the plugin whether or not its manifest names it.
 - **Internal / first-party** capabilities (`Auth`, `Authz`, `Cdc`, `Catalog`,
   `PluginDeclare`) are never granted to a guest; only host code constructs them.
 
 Grant names are case-insensitive and accept the PascalCase variant name or the
 kebab-case tag: `HostQuery` and `host-query` resolve identically. Only `-` is
-folded, so `host_query` is an unknown name. The strict load path (Rhai) raises on an unknown, quota, or
-internal name; the lenient paths (the WASM and Extism methods, the Python
-source-string loader `load_python_plugin`, the decorator surface, and the CLI)
-drop it. Adding a new `Capability` variant is caught by
-the `every_variant_classified_exactly_once` test in `uni-plugin`, which forces it
-to be classified as grantable, quota, or internal before it can ship — the
-mechanism that keeps this surface from drifting.
+folded, so `host_query` is an unknown name. Every load method of Python raises
+`ValueError` on an unknown or internal name and on a quota without a default. The CLI
+prints a warning and goes on without it.
 
 ### How withheld capabilities take effect
 
-- **Registration surfaces** — a registrar method (e.g. `scalar_fn`) is rejected
-  with `PluginError::CapabilityRequired` when the corresponding capability is not
-  in the effective set. This applies to every loader, and every loader reports it
-  the same way: the load fails with `UniError::InvalidArgument` (Python
-  `UniInvalidArgumentError`) naming the missing capability, for a WASM component
-  or Extism plugin as for a native or Rhai one. (The WASM and Extism loaders
-  used to flatten it into `UniInternalError`.)
+The [table above](#what-each-loader-does) has the outcome per loader. In detail:
+
+- **Rhai and Python** — entries of a surface that is not granted are left out, the rest
+  is registered, and the load succeeds. **Read `denied_capabilities`**: a load with the
+  wrong grants can register nothing at all. A procedure of mode `write`, `schema` or
+  `dbms` is the exception: without `ProcedureWrites`, `ProcedureSchema` or
+  `ProcedureDbms` the load fails, so that it is never registered as something less.
 - **Extism** — the host-function set is filtered at load: only the host functions
   for granted capabilities are linked into the plugin.
 - **WASM Component Model** — the loader computes the effective set and reports it
@@ -285,6 +388,8 @@ mechanism that keeps this surface from drifting.
   host-query functions.)
 
 === "Python"
+
+    <!-- doc-run: skip reason="the wheel has no WebAssembly loaders" -->
 
     ```python
     from uni_db import Uni
@@ -306,10 +411,7 @@ mechanism that keeps this surface from drifting.
     `extism-plugins` features; the published wheels omit them.
 
     Passing `grants=["ScalarFn"]` grants exactly the scalar-function surface and
-    nothing else — no network, filesystem, or host-query host imports are linked.
-    The Python bindings currently expose the coarse capability *variants*; the
-    narrowed forms (specific path globs for `Filesystem`, URL globs for
-    `Network`) are configured Rust-side.
+    nothing else — no network or key-management host imports are linked.
 
 ## Authorizing statements
 
@@ -487,7 +589,19 @@ call, so per row for a scalar function that is not vectorized.
 
 === "Python"
 
+    <!-- doc-run: setup
+    script = '''
+    fn uni_manifest() {
+        #{ id: "ai.example.ledger", version: "0.1.0",
+           scalar_fns: [#{ name: "total", args: ["int"], returns: "int" }] }
+    }
+    fn total(x) { x }
+    '''
+    -->
+
     ```python
+    import uni_db
+
     db = (
         uni_db.UniBuilder.open("./graph")
         # The default and the ceiling of every plugin load.
@@ -530,6 +644,8 @@ call, so per row for a scalar function that is not vectorized.
 === "CLI"
 
     ```bash
+    # Checks that the script loads under these limits. The plugin is not stored:
+    # each process that opens the database loads it again.
     uni plugin --path ./graph install ./ledger.rhai --fuel-per-call 200000000 --call-timeout-ms 5000
     ```
 
@@ -643,6 +759,10 @@ fail after `call_timeout`.
 
 ### Other quotas
 
+These are set only from Rust, as capabilities in the grant set
+(`Capability::GraphComputeWork(..)`). Python's `limits`
+and the CLI do not take them.
+
 | Quota | Bounds |
 | --- | --- |
 | `GraphComputeWork` | Maximum GraphCompute kernel work per algorithm call |
@@ -655,21 +775,14 @@ ceiling on the timeouts of host HTTP requests.
 
 ## Scope note
 
-!!! warning "Signature enforcement is wired today only on the `add_plugin` path"
+!!! warning "Signatures protect native plugins only"
 
-    The signature policy and trust root described above are enforced **today only
-    on the compile-time `add_plugin` path** — the path the wiring tests exercise
-    (`Disabled` accepts unsigned, `RequireSigned` rejects unsigned,
-    `WarnIfUnsigned` accepts and warns).
+    The signature policy and trust root are enforced where a native plugin is
+    registered: `Uni::add_plugin` and `reload`.
 
-    The sandboxed loader manifest formats — `ComponentManifest` for WASM Component
-    Model and `ExtismPluginManifest` for Extism — **do not yet carry signature
-    fields**. Until they do, signature enforcement on WASM, Extism, Rhai, and
-    Python *loads* is **deferred (Phase D)**. Their artifact integrity is
-    checked only by the host's [artifact hash-pins](#artifact-hash-pinning),
-    which all four of those loaders enforce when `pinned_artifacts` is set.
+    The manifests of WASM components, Extism modules, Rhai scripts and Python plugins
+    **carry no signature**, and `RequireSigned` does not refuse them. Their integrity
+    is checked only by the host's [artifact hash-pins](#artifact-hash-pinning), when
+    `pinned_artifacts` is set, and not at all for Python decorators.
 
-    Capability *grants*, by contrast, take effect on the sandboxed load path
-    today: registrar surfaces reject ungranted registrations, and the Extism
-    loader links only the host functions for granted capabilities (see
-    [Grants & capabilities](#grants-capabilities)).
+    Grants take effect on every load, as [described above](#what-each-loader-does).

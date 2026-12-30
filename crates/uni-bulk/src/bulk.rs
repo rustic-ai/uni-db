@@ -51,7 +51,7 @@ use uni_store::storage::main_edge::MainEdgeDataset;
 use uni_store::storage::main_vertex::MainVertexDataset;
 use uni_store::storage::manager::StorageManager;
 use uni_store::storage::store_state::{Announced, SeenState};
-use uni_store::storage::{IndexKinds, IndexManager, IndexRebuildManager};
+use uni_store::storage::{IndexKinds, IndexRebuildManager};
 use uuid::Uuid;
 
 use crate::events::EventDelivery;
@@ -2246,8 +2246,8 @@ impl BulkWriter {
     /// Rebuild the `kinds` indexes of `labels` before returning, and record
     /// them built.
     ///
-    /// One index that fails stops neither the others nor the other labels. A
-    /// vector index the storage engine refuses is left `Stale`, for a rebuild
+    /// One index that fails stops neither the others nor the other labels. An
+    /// index the storage engine refuses is left `Stale`, for a rebuild
     /// to try again, and does not fail the load; any other failure is returned
     /// at the end.
     async fn rebuild_indexes_now(&mut self, labels: &[String], kinds: IndexKinds) -> Result<()> {
@@ -2261,12 +2261,7 @@ impl BulkWriter {
                 self.stats.vertices_inserted + self.stats.edges_inserted,
                 Some(label.clone()),
             );
-            let idx_mgr = IndexManager::new(
-                self.backend.storage.base_path(),
-                self.backend.storage.schema_manager_arc(),
-            )
-            .with_backend(self.backend.storage.head_backend_arc())
-            .with_read_cut(std::sync::Arc::clone(self.backend.storage.read_cut()));
+            let idx_mgr = self.backend.storage.rebuild_index_manager();
             let failed = idx_mgr.rebuild_indexes_for_label_kinds(label, kinds).await;
             // Those not built do not cover the rows just published. They are
             // `Stale`, which keeps the planner off them and lets the rebuild

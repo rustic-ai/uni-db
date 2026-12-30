@@ -3,8 +3,7 @@
 //! Scheduled / periodic / fire-and-forget execution analogous to APOC's
 //! `apoc.periodic.*` family. Jobs run on a host-owned scheduler; this
 //! trait describes the job interface, not the scheduler itself. The
-//! host-side scheduler (`uni/src/scheduler.rs`) is delivered as part of
-//! M11.
+//! host-side scheduler is `crates/uni-plugin-host/src/scheduler.rs`.
 
 // Rust guideline compliant
 
@@ -46,8 +45,8 @@ pub trait BackgroundJobProvider: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`FnError`] on execution failure. The host's scheduler
-    /// honors the [`JobDefinition::retry`] policy.
+    /// Returns [`FnError`] on execution failure. The run counts as failed; ten
+    /// in a row hold the job back for a while.
     fn execute(&self, ctx: JobContext<'_>) -> Result<JobOutcome, FnError>;
 }
 
@@ -56,14 +55,18 @@ pub trait BackgroundJobProvider: Send + Sync {
 pub struct JobDefinition {
     /// Qualified job id.
     pub id: QName,
-    /// When this job runs.
+    /// Has no effect: a job runs on the schedule it is scheduled with
+    /// (`uni.periodic.schedule`, `Uni::periodic_schedule`), and one that nobody
+    /// schedules does not run.
     pub schedule: Schedule,
-    /// Concurrency cap for *this job* (independent of the plugin's overall
-    /// concurrency limit, which is enforced by the scheduler).
+    /// Has no effect: a job never overlaps with itself, as with
+    /// [`ConcurrencyLimit::Exclusive`].
     pub concurrency: ConcurrencyLimit,
-    /// Per-run wall-clock cap.
+    /// Has no effect: a run ends when [`BackgroundJobProvider::execute`]
+    /// returns.
     pub timeout: Duration,
-    /// Retry policy on transient failure.
+    /// Has no effect: a failed run is not repeated. A periodic or cron job runs
+    /// again at its next instant.
     pub retry: RetryPolicy,
     /// Markdown docs.
     pub docs: String,
@@ -82,17 +85,21 @@ pub enum Schedule {
     Once(std::time::SystemTime),
     /// Repeat every `period` (uniform spacing).
     Periodic(Duration),
-    /// Cron-style schedule (`"0 */15 * * * *"`).
+    /// Cron-style schedule of six fields, seconds first
+    /// (`"0 */15 * * * *"`), and a year as an optional seventh.
     Cron(SmolStr),
-    /// Only via explicit `uni.plugin.runJob('id')`.
+    /// Run once, as soon as the scheduler takes the job, and not again.
+    ///
+    /// Schedule the job once more to run it once more
+    /// (`uni.periodic.schedule(job, 'manual', '')`).
     Manual,
 }
 
 impl Schedule {
     /// Compute the next instant at or after `from` that this schedule
     /// fires, or `None` if the schedule is exhausted (a `Once` whose
-    /// instant has already passed) or the cron expression cannot be
-    /// parsed.
+    /// instant has already passed), the cron expression cannot be parsed, or
+    /// the next instant of a `Periodic` is beyond what the clock can hold.
     ///
     /// Used by the host scheduler driver
     /// ([`crate::scheduler::Scheduler::tick_at`]) to time-gate
@@ -119,7 +126,7 @@ impl Schedule {
         match self {
             Schedule::Manual => Some(from),
             Schedule::Once(at) => (*at >= from).then_some(*at),
-            Schedule::Periodic(every) => Some(from + *every),
+            Schedule::Periodic(every) => from.checked_add(*every),
             Schedule::Cron(expr) => {
                 // Registration-time validation rejects malformed cron
                 // expressions, but a persisted job's expression could
@@ -185,13 +192,14 @@ pub enum RetryPolicy {
 pub enum JobOutcome {
     /// Job completed; no further work needed.
     Done,
-    /// Job completed; reschedule to fire again after `delay`.
+    /// Job completed. The delay has no effect: the job runs again when its
+    /// schedule says so.
     DoneAndReschedule(Duration),
     /// Job failed; `retry` indicates whether retry-policy applies.
     Failed {
         /// Failure reason for telemetry.
         reason: String,
-        /// `true` if retry-policy should be honored.
+        /// Has no effect, as [`JobDefinition::retry`] has none.
         retry: bool,
     },
 }
@@ -250,7 +258,7 @@ pub trait JobHost: Send + Sync + std::any::Any + std::fmt::Debug {
     /// Execute a write-mode Cypher statement against the host.
     ///
     /// The built-in `uni.system.ttl_sweep` job calls this with a
-    /// `MATCH (n) WHERE n.__ttl < timestamp() DETACH DELETE n` body.
+    /// statement that deletes the nodes whose `__ttl` has passed.
     /// The default impl returns an error so test hosts that don't
     /// wire write-mode Cypher can still load.
     ///
@@ -270,7 +278,8 @@ pub trait JobHost: Send + Sync + std::any::Any + std::fmt::Debug {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct JobContext<'a> {
-    /// Information about the previous run, if any.
+    /// Information about the previous run. The host's scheduler does not
+    /// fill it in, so it is `None`.
     pub last_run: Option<JobRunRecord>,
     /// Cooperative-cancel token — implementations check between work
     /// units to honor reload / shutdown.
@@ -358,5 +367,16 @@ mod tests {
         let u = t.clone();
         t.cancel();
         assert!(u.is_cancelled());
+    }
+
+    /// A period that ends after the last instant the clock can hold has no
+    /// next run. Adding it panicked, also in every later open of the store
+    /// that held the job.
+    #[test]
+    fn a_period_beyond_the_clock_has_no_next_run() {
+        let now = std::time::SystemTime::now();
+        assert_eq!(Schedule::Periodic(Duration::MAX).next_after(now), None);
+        let hour = Duration::from_secs(3600);
+        assert_eq!(Schedule::Periodic(hour).next_after(now), Some(now + hour));
     }
 }

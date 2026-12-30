@@ -24,7 +24,8 @@
 //!   occurrence tests it. A reference beats a generator as the binder of a
 //!   name both produce.
 //! * Each filter goes right after the step that makes its last name
-//!   available; filters over MATCH variables only run immediately.
+//!   available, a name that only a subquery reads included; filters over
+//!   MATCH variables only run immediately.
 //! * `IS NOT` references run last, as anti-joins.
 //! * At most one positive reference testing a MATCH node on a KEY is the
 //!   clause's [`Anchor`]: the planner reads it before the pattern and walks
@@ -65,9 +66,9 @@ use std::sync::Arc;
 
 use uni_cypher::ast::{Expr, PathPattern, Pattern, PatternElement};
 use uni_cypher::locy_ast::{LocyExpr, LocyYieldItem, RuleCondition, RuleOutput};
+use uni_cypher::visit::{reads_of, reads_only, unbound_name};
 
 use crate::compiler::errors::LocyCompileError;
-use crate::compiler::free_variables;
 use crate::compiler::typecheck::collect_prev_refs;
 use crate::is_binding::{binding_sequence, bound_columns};
 use crate::types::{CompiledClause, CompiledProgram, CompiledRule};
@@ -582,9 +583,21 @@ fn push_unique(diagnostics: &mut Vec<LocyCompileError>, diagnostic: LocyCompileE
     }
 }
 
-/// The free variables of a list of expressions, in order.
-fn names_read<'a>(exprs: impl IntoIterator<Item = &'a Expr>) -> Vec<String> {
-    exprs.into_iter().flat_map(free_variables).collect()
+/// The variables of `bindable` that a condition's expressions may read.
+///
+/// A name only a subquery mentions counts: it is the clause's variable there
+/// too. A value column that a reference exposes is not in `bindable`: the
+/// clause does not write its name, so the same name in a subquery is one of
+/// the subquery's own.
+fn clause_reads<'e>(
+    exprs: impl IntoIterator<Item = &'e Expr>,
+    bindable: &HashSet<&str>,
+) -> Vec<String> {
+    exprs
+        .into_iter()
+        .flat_map(|expr| reads_of(expr, bindable.iter().copied()))
+        .map(str::to_string)
+        .collect()
 }
 
 /// The Cypher parts of an ALONG expression, skipping `prev.<column>`.
@@ -600,6 +613,23 @@ fn along_cypher_parts<'a>(expr: &'a LocyExpr, out: &mut Vec<&'a Expr>) {
     }
 }
 
+/// A WHERE expression the plan has not placed yet.
+struct PendingFilter<'a> {
+    /// Its index in the clause's WHERE conditions.
+    condition: usize,
+    expr: &'a Expr,
+    /// The clause's variables it may read ([`clause_reads`]).
+    reads: Vec<String>,
+}
+
+impl PendingFilter<'_> {
+    /// Whether every name it reads is available.
+    fn is_ready(&self, available: &HashSet<String>) -> bool {
+        self.reads.iter().all(|name| available.contains(name))
+            && unbound_name(self.expr, |name| available.contains(name)).is_none()
+    }
+}
+
 /// Mutable state of [`ClauseBindingPlan::compute`]'s scheduler.
 struct Scheduler<'a> {
     rule: &'a str,
@@ -609,8 +639,11 @@ struct Scheduler<'a> {
     var_kinds: HashMap<String, ColumnKind>,
     /// Names readable so far: bound variables and scheduled exposures.
     available: HashSet<String>,
-    /// Filters not yet placed, as `(condition index, names read)`.
-    pending_filters: Vec<(usize, Vec<String>)>,
+    /// Filters not yet placed.
+    pending_filters: Vec<PendingFilter<'a>>,
+    /// The clause's variables each generator's arguments may read, but for
+    /// its own outputs ([`clause_reads`]).
+    generator_reads: Vec<Vec<String>>,
     /// Positive references not yet scheduled.
     scheduled_refs: HashSet<usize>,
 }
@@ -728,19 +761,22 @@ impl Scheduler<'_> {
         let available = &self.available;
         let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_filters)
             .into_iter()
-            .partition(|(_, names)| names.iter().all(|n| available.contains(n)));
+            .partition(|filter| filter.is_ready(available));
         self.pending_filters = waiting;
         self.plan
             .steps
-            .extend(ready.into_iter().map(|(cond, _)| BindingStep::Filter(cond)));
+            .extend(ready.iter().map(|f| BindingStep::Filter(f.condition)));
     }
 
-    /// The names a generator's arguments read.
-    fn generator_args(&self, g: usize) -> Vec<String> {
+    /// A name generator `g`'s arguments surely read that `bound` does not hold.
+    fn unbound_argument(&self, g: usize, bound: impl Fn(&str) -> bool) -> Option<String> {
         let cond = self.plan.generators[g].condition_index;
         match &self.clause.where_conditions[cond] {
-            RuleCondition::Generator(generator) => names_read(&generator.args),
-            _ => Vec::new(),
+            RuleCondition::Generator(generator) => generator
+                .args
+                .iter()
+                .find_map(|arg| unbound_name(arg, &bound)),
+            _ => None,
         }
     }
 
@@ -773,10 +809,12 @@ impl Scheduler<'_> {
             // A ready generator, unless a reference still to come binds one
             // of its outputs: a reference beats a generator as binder.
             let ready = gens_left.iter().position(|&g| {
-                let args_ready = self
-                    .generator_args(g)
+                let args_ready = self.generator_reads[g]
                     .iter()
-                    .all(|n| self.available.contains(n));
+                    .all(|n| self.available.contains(n))
+                    && self
+                        .unbound_argument(g, |n| self.available.contains(n))
+                        .is_none();
                 let outputs_free = self.plan.generators[g].outputs.iter().all(|o| {
                     !refs_left.iter().any(|&r| {
                         self.plan.refs[r]
@@ -805,6 +843,17 @@ impl Scheduler<'_> {
                 self.schedule_ref(r);
                 continue;
             }
+            // A generator that waits only for a name its arguments mention in
+            // a subquery, which another waiting generator makes.
+            let certain = gens_left.iter().position(|&g| {
+                self.unbound_argument(g, |n| self.available.contains(n))
+                    .is_none()
+            });
+            if let Some(i) = certain {
+                let g = gens_left.remove(i);
+                self.schedule_generator(g);
+                continue;
+            }
             break;
         }
         self.schedule_leftover_generators(&gens_left);
@@ -813,11 +862,9 @@ impl Scheduler<'_> {
         // (`compiler::scope`): it owns every "unbound name" diagnostic, so
         // the plan raises none of its own.
         let leftovers = std::mem::take(&mut self.pending_filters);
-        self.plan.steps.extend(
-            leftovers
-                .into_iter()
-                .map(|(cond, _)| BindingStep::Filter(cond)),
-        );
+        self.plan
+            .steps
+            .extend(leftovers.iter().map(|f| BindingStep::Filter(f.condition)));
     }
 
     /// Reports generators that can never run because they feed each other,
@@ -841,12 +888,10 @@ impl Scheduler<'_> {
             .collect();
         let mut cyclic = Vec::new();
         for &g in gens_left {
-            let missing: Vec<String> = self
-                .generator_args(g)
-                .into_iter()
-                .filter(|n| !self.available.contains(n))
-                .collect();
-            if missing.iter().any(|n| outputs.contains(n)) {
+            let waits_for_another = self
+                .unbound_argument(g, |n| self.available.contains(n) || !outputs.contains(n))
+                .is_some();
+            if waits_for_another {
                 let cond = self.plan.generators[g].condition_index;
                 if let RuleCondition::Generator(generator) = &self.clause.where_conditions[cond] {
                     cyclic.push(generator.name.clone());
@@ -972,7 +1017,7 @@ impl Scheduler<'_> {
         let pre_fold_yield = yield_items
             .iter()
             .map(|i| &i.expr)
-            .filter(|e| !free_variables(e).iter().any(|v| folds.contains(v)));
+            .filter(|e| reads_of(e, folds.iter().map(String::as_str)).is_empty());
         let empty = HashSet::new();
         let best_by_shadow: HashSet<String> = along
             .iter()
@@ -980,65 +1025,60 @@ impl Scheduler<'_> {
             .chain(&yield_aliases)
             .cloned()
             .collect();
-        let slots: Vec<(&str, Vec<String>, &HashSet<String>)> = vec![
-            (
-                "WHERE",
-                names_read(clause.where_conditions.iter().filter_map(|c| match c {
-                    RuleCondition::Expression(e) => Some(e),
-                    _ => None,
-                })),
-                &empty,
-            ),
-            (
-                "generator arguments",
-                names_read(clause.where_conditions.iter().flat_map(|c| match c {
-                    RuleCondition::Generator(g) => g.args.iter().collect(),
-                    _ => Vec::new(),
-                })),
-                &empty,
-            ),
-            ("ALONG", names_read(along_exprs), &along),
+        let where_exprs = clause.where_conditions.iter().filter_map(|c| match c {
+            RuleCondition::Expression(e) => Some(e),
+            _ => None,
+        });
+        let generator_args = clause.where_conditions.iter().flat_map(|c| match c {
+            RuleCondition::Generator(g) => g.args.as_slice(),
+            _ => &[],
+        });
+        let best_by = clause.best_by.iter().flat_map(|b| &b.items);
+        let slots: Vec<(&str, Vec<&Expr>, &HashSet<String>)> = vec![
+            ("WHERE", where_exprs.collect(), &empty),
+            ("generator arguments", generator_args.collect(), &empty),
+            ("ALONG", along_exprs, &along),
             (
                 "FOLD",
-                names_read(clause.fold.iter().map(|f| &f.aggregate)),
+                clause.fold.iter().map(|f| &f.aggregate).collect(),
                 &along,
             ),
-            ("YIELD", names_read(pre_fold_yield), &along),
+            ("YIELD", pre_fold_yield.collect(), &along),
             (
                 "BEST BY",
-                names_read(
-                    clause
-                        .best_by
-                        .iter()
-                        .flat_map(|b| b.items.iter().map(|i| &i.expr)),
-                ),
+                best_by.map(|i| &i.expr).collect(),
                 &best_by_shadow,
             ),
         ];
-        let mut reported = HashSet::new();
-        for (slot, names, shadow) in slots {
-            for name in names {
-                if shadow.contains(&name) || reported.contains(&name) {
-                    continue;
-                }
-                let Some(Exposure::Ambiguous(owners)) = self.plan.exposure.get(&name) else {
-                    continue;
-                };
-                let refs = owners
-                    .iter()
-                    .map(|&o| self.plan.refs[o].rule.clone())
-                    .collect();
-                self.plan
-                    .diagnostics
-                    .push(LocyCompileError::AmbiguousRuleColumn {
+        let exposure = &self.plan.exposure;
+        let mut reported: HashSet<String> = HashSet::new();
+        let mut diagnostics = Vec::new();
+        for (slot, exprs, shadow) in slots {
+            for expr in exprs {
+                // Only what the expression surely reads: a name in a subquery
+                // may be a variable of its own.
+                while let Some(name) = unbound_name(expr, |name| {
+                    shadow.contains(name)
+                        || reported.contains(name)
+                        || !matches!(exposure.get(name), Some(Exposure::Ambiguous(_)))
+                }) {
+                    let Some(Exposure::Ambiguous(owners)) = exposure.get(&name) else {
+                        break;
+                    };
+                    diagnostics.push(LocyCompileError::AmbiguousRuleColumn {
                         rule: self.rule.to_string(),
                         column: name.clone(),
                         slot: slot.to_string(),
-                        refs,
+                        refs: owners
+                            .iter()
+                            .map(|&o| self.plan.refs[o].rule.clone())
+                            .collect(),
                     });
-                reported.insert(name);
+                    reported.insert(name);
+                }
             }
         }
+        self.plan.diagnostics.extend(diagnostics);
     }
 }
 
@@ -1082,7 +1122,6 @@ impl ClauseBindingPlan {
         }
 
         let (mut positive, mut negated) = (Vec::new(), Vec::new());
-        let mut filters = Vec::new();
         for (index, condition) in clause.where_conditions.iter().enumerate() {
             match condition {
                 RuleCondition::IsReference(is_ref) => {
@@ -1137,7 +1176,8 @@ impl ClauseBindingPlan {
                         })
                         .collect(),
                 }),
-                RuleCondition::Expression(expr) => filters.push((index, free_variables(expr))),
+                // Below, once every name the clause binds is known.
+                RuleCondition::Expression(_) => {}
             }
         }
 
@@ -1149,6 +1189,23 @@ impl ClauseBindingPlan {
         }
         for generator in &plan.generators {
             real.extend(generator.outputs.iter().map(|o| o.variable.as_str()));
+        }
+        let mut filters = Vec::new();
+        let mut generator_reads = Vec::new();
+        for (condition, stated) in clause.where_conditions.iter().enumerate() {
+            match stated {
+                RuleCondition::Expression(expr) => filters.push(PendingFilter {
+                    condition,
+                    expr,
+                    reads: clause_reads([expr], &real),
+                }),
+                RuleCondition::Generator(generator) => {
+                    let mut others = real.clone();
+                    others.retain(|name| !generator.outputs.iter().any(|o| o == name));
+                    generator_reads.push(clause_reads(&generator.args, &others));
+                }
+                RuleCondition::IsReference(_) => {}
+            }
         }
         let mut exposed: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
         for &r in &positive {
@@ -1181,8 +1238,8 @@ impl ClauseBindingPlan {
         let available: HashSet<String> = plan.scope.keys().cloned().collect();
         let (immediate, pending): (Vec<_>, Vec<_>) = filters
             .into_iter()
-            .partition(|(_, names)| names.iter().all(|n| available.contains(n)));
-        plan.immediate_filters = immediate.into_iter().map(|(cond, _)| cond).collect();
+            .partition(|filter: &PendingFilter<'_>| filter.is_ready(&available));
+        plan.immediate_filters = immediate.iter().map(|f| f.condition).collect();
 
         // The one positive reference into the clause's recursive group.
         let recursive: Vec<usize> = positive
@@ -1215,6 +1272,7 @@ impl ClauseBindingPlan {
             var_kinds,
             available,
             pending_filters: pending,
+            generator_reads,
             scheduled_refs: HashSet::new(),
         };
         scheduler.schedule_body(&positive);
@@ -1310,7 +1368,7 @@ fn equality_anchored_nodes<'c>(
             return None;
         };
         let side = |property: &'e Expr, other: &Expr| match property {
-            Expr::Property(inner, _) if free_variables(other).is_empty() => match inner.as_ref() {
+            Expr::Property(inner, _) if reads_only(other, |_| false) => match inner.as_ref() {
                 Expr::Variable(v) => Some(v.as_str()),
                 _ => None,
             },

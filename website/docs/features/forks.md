@@ -112,7 +112,7 @@ Fork-related errors are mostly `UniError::Fork*` variants. Most map to a dedicat
 |---|---|---|---|
 | `ForkNotFound` | `name` | `UniForkNotFoundError` | The named fork does not exist. |
 | `ForkAlreadyExists` | `name` | `UniForkAlreadyExistsError` | `ForkBuilder::new_()` on a name that is taken. |
-| `ForkNameInvalid` | `reason` | (base `UniError`) | The fork name is empty, all whitespace, too long, or contains control characters. |
+| `ForkNameInvalid` | `reason` | `UniForkNameInvalidError` (a `UniInvalidArgumentError`) | The fork name is empty, all whitespace, too long, or contains control characters. |
 | `ForkInUse` | `name`, `holder_count` | `UniForkInUseError` | `drop_fork` while sessions still hold the fork after `drop_fork_drain_timeout`. |
 | `ForkInflightTx` | `name` | `UniForkInflightTxError` | `drop_fork` while a `Transaction` is still open on the fork. |
 | `ForkHasChildren` | `name`, `children` | `UniForkHasChildrenError` | `drop_fork` while nested children exist — drop them first or use `drop_fork_cascade`. |
@@ -120,7 +120,7 @@ Fork-related errors are mostly `UniError::Fork*` variants. Most map to a dedicat
 | `ForkTagged` | `name`, `tags` | `UniForkTaggedError` | `drop_fork` (or `drop_fork_cascade`, naming the first tagged fork of the subtree) on a fork that has tags. Nothing is tombstoned; `untag_fork` each tag, then drop. |
 | `ForkDamaged` | `name`, `state`, `tables`, `missing` | `UniForkDamagedError` | Opening or reading a fork needs files that are not where it looks for them. `state` says why: files were lost (`damaged`), or the store was `moved` or `copied`. See [Moving and copying a store](#moving-and-copying-a-store). |
 | `ForkBudgetExceeded` | `current`, `max` | `UniForkBudgetExceededError` | Fork creation would exceed `UniConfig::max_forks`. |
-| `PendingFlushTimeout` | `name` | (base `UniError`) | `drop_fork` could not drain pending async flushes within `UniConfig::drop_fork_drain_timeout` (default `10s`). |
+| `PendingFlushTimeout` | `name` | `UniTimeoutError` | `drop_fork` could not drain pending async flushes within `UniConfig::drop_fork_drain_timeout` (default `10s`). |
 | `ForkCorruptRegistry` | `message` | `UniForkCorruptRegistryError` | The on-disk fork registry failed to parse or validate. |
 | `ForkLifecycle` | `name`, `stage`, `source` | `UniForkLifecycleError` | A create, open, drop, schema-overlay, tag, untag or list-tags step failed at the named `stage` (for example `create_branch`, `tombstoned_open`, `delete_branch`, `overlay_persist`, `tag`). `tag_fork` also raises it (stage `tag`) for a fork that has branched no datasets, which has nothing to tag. |
 | `RestoreBlockedByForks` | `forks` | `UniRestoreBlockedByForksError` | `restore_snapshot` while any fork exists; drop them first. |
@@ -184,13 +184,15 @@ Because the UID folds in the properties, an edited vertex or edge has a differen
 - **By `(label, ext_id)`, always.** An added and a deleted vertex with the same label and `ext_id` are one vertex edited, whatever the two views are.
 - **By id, under shared lineage only.** When one side is the other's ancestor — primary against any fork (`diff_fork_primary`), or a fork against a descendant on its parent chain (`diff_forks`) — the descendant's rows with ids it inherited at its fork point are the ancestor's rows, so an added and a deleted vertex with the same inherited VID pair, and edges likewise by EID into `edges.changed`. An edge whose properties are unchanged but whose endpoint was edited is not reported: the endpoint's own entry in `vertices.changed` says it.
 
-Ids never pair between unrelated views (sibling forks, or forks of different parents): each side allocates ids on its own, so an equal id says nothing. There an edit to a vertex without an `ext_id`, and any edge edit, still appears as one `deleted` plus one `added` row. Forks created before this release recorded no fork-point id marks and pair by `(label, ext_id)` only.
+Ids never pair between unrelated views (sibling forks, or forks of different parents): each side allocates ids on its own, so an equal id says nothing. There an edit to a vertex without an `ext_id`, and any edge edit, still appears as one `deleted` plus one `added` row. Forks created before 7.0.0 recorded no fork-point id marks and pair by `(label, ext_id)` only.
 
 `VertexPropertyChange` carries `uid` (before) and `after_uid`, plus `ext_id` and `vid` when they are the same on both sides; `EdgePropertyChange` carries the `eid`, the before endpoint UIDs and the `after_*` ones.
 
 `ForkDiff::invert()` swaps `added` ↔ `deleted` and before ↔ after in every change, so `diff(a, b).invert() == diff(b, a)` by construction.
 
 ### Promote
+
+`promote_from_fork` only inserts. A vertex the fork **edited** has another content UID than the one on primary, so it is inserted as a second vertex beside the original, and the copy has no `ext_id`, which the original holds. To bring edits back, give the vertices an `ext_id` and promote with [`PromoteOptions::with_upsert()`](#promote-options), which updates the original in place.
 
 ```rust
 use uni_db::PromotePattern;
@@ -214,14 +216,14 @@ println!(
 );
 ```
 
-All inserts run inside a single primary transaction that commits at the end — partial-failure semantics are atomic across patterns. Edge endpoints must already exist on primary (or be promoted earlier in the same call by a vertex pattern); otherwise the edge is counted in `edges_skipped_no_endpoint` and skipped.
+All inserts run inside a single primary transaction that commits at the end — partial-failure semantics are atomic across patterns. Edge endpoints must already exist on primary, or be inserted or updated in the same call by a vertex pattern; otherwise the edge is counted in `edges_skipped_no_endpoint` and skipped. An edge that primary already has between the same two vertices, with the same type and properties, is counted in `edges_skipped_duplicate`, so the same promote can run again.
 
 !!! note "Auto-embedded labels"
-    Promote matches vertices by content UID. Before this release, vertices of
-    an auto-embedded label were registered under a UID their stored row did
-    not hash to, so promote inserted a second copy of each one the fork had
-    inherited and skipped edges to it. Vertices written from this release on
-    match correctly; ones flushed earlier keep the old entry until rewritten.
+    Promote matches vertices by content UID. Releases before 5.1.0 registered
+    vertices of an auto-embedded label under a UID their stored row did not
+    hash to, so promote inserts a second copy of each one the fork inherited
+    and skips edges to it. A vertex flushed by such a release keeps the old
+    entry until it is written again.
 
 A promote inserts, updates, skips or deletes each row according to what primary
 already holds. When a lookup of that fails, the promote stops: it returns
@@ -288,38 +290,64 @@ The same surface is available via `uni_db` in Python, sync and async.
     ```python
     import uni_db
 
+    db = uni_db.Uni.open("./my_db")
+    db.schema() \
+        .label("Person").property("name", "string").done() \
+        .edge_type("KNOWS", ["Person"], ["Person"]).property("since", "int64").done() \
+        .apply()
+    session = db.session()
+    with session.tx() as tx:
+        tx.execute("CREATE (:Person {ext_id: 'p1', name: 'Alice'}), (:Person {ext_id: 'p2', name: 'Bob'})")
+        tx.commit()
+
+    # Two changes on a fork: a new person whom Alice knows, and another name for Bob.
+    audit = session.fork("audit").build()
+    with audit.tx() as tx:
+        tx.execute("""
+            MATCH (a:Person {name: 'Alice'})
+            CREATE (a)-[:KNOWS {since: 2024}]->(:Person {ext_id: 'p3', name: 'Carol'})
+        """)
+        tx.execute("MATCH (b:Person {name: 'Bob'}) SET b.name = 'Robert'")
+        tx.commit()
+
     diff = db.diff_fork_primary("audit")
-    print(diff)  # ForkDiff(vertices=added=2/deleted=1/changed=0, edges=...)
+    print(diff)
     for v in diff.vertices.added:
         print(v.label, v.uid, v.properties)
     for c in diff.vertices.changed:  # edited rows, paired by ext_id or inherited vid
         print(c.label, c.ext_id, [(p.key, p.before, p.after) for p in c.changes])
 
-    report = db.promote_from_fork(
-        "publish_q2",
+    # with upsert, since the fork edited a person who is on primary too
+    report = db.promote_from_fork_with_options(
+        "audit",
         [
             uni_db.PromotePattern.label("Person"),
             uni_db.PromotePattern.edge_type("KNOWS", where_clause="r.since > 2020"),
         ],
+        uni_db.PromoteOptions(upsert=True),
     )
     print(report)
     ```
 
 === "Python (async)"
 
+    <!-- doc-run: skip reason="the async twin of the block before, on the same database" -->
     ```python
     import uni_db
+
+    db = await uni_db.AsyncUni.open("./my_db")  # with the fork made as above
 
     diff = await db.diff_fork_primary("audit")
     for v in diff.vertices.added:
         print(v.label, v.uid, v.properties)
 
-    report = await db.promote_from_fork(
-        "publish_q2",
+    report = await db.promote_from_fork_with_options(
+        "audit",
         [
             uni_db.PromotePattern.label("Person"),
             uni_db.PromotePattern.edge_type("KNOWS", where_clause="r.since > 2020"),
         ],
+        uni_db.PromoteOptions(upsert=True),
     )
     print(report)
     ```
@@ -358,6 +386,8 @@ Reach for a real fork only when the result must survive — to diff, promote, ta
 A fork is one Lance branch per dataset (vertex, edge-delta, adjacency). Reads chain to the parent via Lance's `base_paths` resolution. Primary writes after the fork-point are invisible to the fork; fork writes never appear on primary.
 
 At fork creation, every dataset that exists on disk gets branched: the main label-agnostic `vertices` and `edges` tables, every `vertices_{label}`, and every `deltas_{type}_{fwd,bwd}` and `adjacency_{type}_{fwd,bwd}`. Datasets that don't exist yet (e.g. a label with no rows at fork-point, or a brand-new fork-only label) get materialized on-the-fly the first time the fork's writer touches them, with the parent commit on `main` left empty so primary's view stays untouched. The dynamic dataset → branch mapping is persisted into the fork's registry entry, so a restart recovers the same view.
+
+A property that primary declares after the fork was created applies to the fork from its next open: values the fork already has for it are converted. If the fork has a value that the type cannot hold, the property stays undeclared on the fork.
 
 On disk:
 
@@ -450,6 +480,8 @@ fork.build_fork_local_index("Person", "email", ForkLocalIndexKind::ScalarBtree).
 | `FullText` | `Bm25Rrf` | BM25 full-text search (reciprocal-rank fusion). |
 | `Sparse` | `SparseDot` | Learned-sparse `uni.sparse.query` (a branch scan re-scored by sparse dot product; the kind is a planner marker, no index file is written). |
 
+The postings of inverted and sparse indexes belong to primary. On a fork, `uni.sparse.query` and an `ANY(x IN n.list WHERE x IN [..])` filter read all of the fork's nodes of the label, inherited ones included, so their cost grows with the label and not with the number of hits.
+
 **Automatic building.** A background builder also creates fork-local indexes once a fork's per-label row count crosses a threshold, so most workloads never call the API directly:
 
 | `UniConfig` field | Default | Purpose |
@@ -492,7 +524,7 @@ db.untag_fork("audit-fork", "2026-q1-close").await?;  // idempotent
 db.drop_fork("audit-fork").await?;
 ```
 
-Tags belong to their fork: two forks can each carry a tag of the same name, `list_fork_tags` lists only the fork's own (the tags on its branches), and `untag_fork` removes only the fork's own. The on-disk Lance tag is `fork_{fork_id}_{tag}_{dataset}`; tags written by earlier releases as `fork_{tag}_{dataset}` are still listed, block a drop and are removed by `untag_fork`. `list_fork_tags` returns the deduplicated user-visible tag names. A tag name has ASCII letters, digits, `.`, `-` and `_`; 64 bytes always fit, and more where the names of the labels leave room.
+Tags belong to their fork: two forks can each carry a tag of the same name, `list_fork_tags` lists only the fork's own (the tags on its branches), and `untag_fork` removes only the fork's own. The on-disk Lance tag is `fork_{fork_id}_{tag}_{dataset}`; tags written before 7.0.0 as `fork_{tag}_{dataset}` are still listed, block a drop and are removed by `untag_fork`. `list_fork_tags` returns the deduplicated user-visible tag names. A tag name has ASCII letters, digits, `.`, `-` and `_`; 64 bytes always fit, and more where the names of the labels leave room.
 
 **Cancellation.** Forked sessions inherit a child cancellation token from their parent. Cancelling a parent cascades to every descendant; cancelling a child does not affect the parent. Each level is independent of its siblings:
 

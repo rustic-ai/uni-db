@@ -118,9 +118,8 @@ fn builtin_register_is_idempotent_after_remove() {
 ///
 /// Counting `uni.algo.*` string occurrences in the source is NOT equivalent:
 /// it misses that `uni.path.expand` is not in the `algo` namespace at all, and
-/// it cannot see that `algo.pageRank` and `algo.pagerank` are two dispatch
-/// paths to one algorithm (the static-registry procedure and the Pregel
-/// provider respectively) rather than two algorithms.
+/// it cannot see that `algo.pageRank` and `algo.pagerank` are two spellings of
+/// one algorithm rather than two algorithms.
 ///
 /// `BuiltinPlugin::register` deliberately does NOT register these — algorithm
 /// qnames live in the `uni` namespace, so the host registers them under the
@@ -162,7 +161,7 @@ fn builtin_algorithm_count_is_pinned() {
 
     // Aliases: qnames that dispatch to an algorithm another qname already
     // covers. Only PageRank has one today — `algo.pageRank` is the M4 static
-    // adapter, `algo.pagerank` the M5c Pregel provider. The user-facing
+    // adapter, `algo.pagerank` its deprecated second spelling. The user-facing
     // "N graph algorithms" claim counts algorithms, not entry points, so the
     // documented number is the deduplicated one.
     const ALIAS_QNAMES: usize = 1;

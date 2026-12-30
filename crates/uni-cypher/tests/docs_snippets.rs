@@ -15,12 +15,17 @@
 //! query API nor the CLI REPL (one line, one statement) accepts several
 //! statements in one input. A block is therefore accepted when:
 //!
-//! 1. the whole block parses as one statement; or
+//! 1. the whole block parses as one complete statement; or
 //! 2. (Locy) a leading `MODULE` / `USE` prelude is lifted off and re-attached to
 //!    each statement below; then
-//! 3. the block splits on blank lines into at least one non-blank chunk, and
-//!    every chunk parses whole, or (for a chunk of several one-line statements
-//!    with no blank line between them) every non-blank line of it parses.
+//! 3. the block splits into complete statements: at blank lines, and within what
+//!    lies between two of them only before a line that starts a DDL or `CALL`
+//!    statement or, in Locy, a command such as `CREATE RULE` or `QUERY`.
+//!
+//! A statement is complete when it answers, writes or calls something. `MATCH
+//! (n:Person) TIMESTAMP AS OF '..'` parses, but the engine refuses it, and as a part
+//! of a block it is a piece of a broken statement: accepting it hid a clause
+//! written before `RETURN`.
 //!
 //! A `;` is never treated as a separator, because no input path accepts it: a
 //! block that uses one fails, as it would when pasted into `Session::query`.
@@ -29,7 +34,8 @@
 //! # Opting out
 //!
 //! The only opt-out is an HTML comment on the line before the opening fence
-//! (blank lines between them are allowed), invisible in rendered output:
+//! (blank lines and other comments between them are allowed), invisible in
+//! rendered output. On a Python or Rust block it covers the literals in it:
 //!
 //! ```text
 //! <!-- doc-check: skip reason="shows the error a missing label raises" -->
@@ -46,6 +52,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use uni_cypher::ast::{Clause, Query};
+use uni_cypher::locy_ast::LocyStatement;
 
 /// Documentation roots scanned for snippets, relative to the repo root.
 const DOC_ROOTS: &[&str] = &["website/docs", "skills/uni-db", "docs"];
@@ -125,7 +134,11 @@ fn collect_markdown(dir: &Path, out: &mut Vec<PathBuf>) {
         let path = entry.path();
         if path.is_dir() {
             collect_markdown(&path, out);
-        } else if path.extension().is_some_and(|e| e == "md") {
+        } else if path.extension().is_some_and(|e| e == "md")
+            // A website build writes a page beside its notebook. It is not a
+            // source, and holds the output of the cells.
+            && !path.with_extension("ipynb").exists()
+        {
             out.push(path);
         }
     }
@@ -147,12 +160,36 @@ fn classify(info: &str) -> Option<Lang> {
     }
 }
 
-fn extract(path: &Path) -> Vec<Snippet> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
+/// Read the opt-out marker above a fence.
+///
+/// Blank lines and other one-line comments may stand between the two, such as the
+/// `<!-- doc-run: .. -->` markers of the test that runs the examples.
+fn skip_above(above: &[&str]) -> Skip {
+    above
+        .iter()
+        .rev()
+        .map(|line| line.trim())
+        .take_while(|line| line.is_empty() || line.starts_with("<!--"))
+        .map(skip_marker)
+        .find(|skip| *skip != Skip::No)
+        .unwrap_or(Skip::No)
+}
+
+/// A fenced block of any language.
+#[derive(Debug)]
+struct Fence {
+    /// 1-based line of the opening fence.
+    line: usize,
+    /// What follows the opening backticks: the language and attributes.
+    info: String,
+    body: String,
+    /// Opt-out state from the marker above the fence.
+    skip: Skip,
+}
+
+fn fences(text: &str) -> Vec<Fence> {
     let all: Vec<&str> = text.lines().collect();
-    let mut snippets = Vec::new();
+    let mut fences = Vec::new();
     let mut lines = text.lines().enumerate();
 
     while let Some((idx, line)) = lines.next() {
@@ -163,15 +200,6 @@ fn extract(path: &Path) -> Vec<Snippet> {
         // Opening fence. Consume through the closing fence regardless of
         // whether we intend to check this block, so nested prose containing
         // ``` cannot desynchronise the scanner.
-        //
-        // Scan back past blank lines for the skip marker, so it may sit above a
-        // blank separator rather than jammed against the fence.
-        let skip = all[..idx]
-            .iter()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .map_or(Skip::No, |l| skip_marker(l));
-        let lang = classify(info);
         let indent = line.len() - trimmed.len();
         let mut body = String::new();
         for (_, inner) in lines.by_ref() {
@@ -179,31 +207,103 @@ fn extract(path: &Path) -> Vec<Snippet> {
                 break;
             }
             // Strip the fence's own indentation so list-nested blocks parse.
-            let stripped = if inner.len() >= indent && inner[..indent].trim().is_empty() {
-                &inner[indent..]
-            } else {
-                inner
+            let stripped = match inner.get(..indent) {
+                Some(margin) if margin.trim().is_empty() => &inner[indent..],
+                _ => inner,
             };
             body.push_str(stripped);
             body.push('\n');
         }
-        if let Some(lang) = lang {
-            snippets.push(Snippet {
-                file: path.to_path_buf(),
-                line: idx + 1,
-                lang,
-                body,
-                skip,
-            });
-        }
+        fences.push(Fence {
+            line: idx + 1,
+            info: info.to_string(),
+            body,
+            skip: skip_above(&all[..idx]),
+        });
     }
-    snippets
+    fences
 }
 
-/// A host-language string literal holding an abbreviated fragment is not
-/// checked. Fenced blocks get no such pass: they opt out with a marker.
-fn is_elided(body: &str) -> bool {
-    body.contains("...") || body.contains('…')
+fn extract(path: &Path) -> Vec<Snippet> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    fences(&text)
+        .into_iter()
+        .filter_map(|fence| {
+            Some(Snippet {
+                file: path.to_path_buf(),
+                line: fence.line,
+                lang: classify(&fence.info)?,
+                body: fence.body,
+                skip: fence.skip,
+            })
+        })
+        .collect()
+}
+
+/// What a `...` in a host-language literal may stand for.
+///
+/// Enough to complete an abbreviated clause, rule body, pattern or expression.
+const ELISION_FILLS: &[&str] = &[
+    "",
+    "x",
+    "(x)",
+    "KEY x",
+    "MATCH (x)",
+    "MATCH (x) YIELD KEY x",
+    "MATCH (x) RETURN x",
+];
+
+/// Most elisions of one literal that are filled independently of each other.
+///
+/// Three need `7^3 = 343` parses of a short text; a literal with more gets the
+/// same fill for each.
+const MAX_INDEPENDENT_FILLS: usize = 3;
+
+/// Check a host-language literal, which may leave parts out as `...` or `…`.
+///
+/// An abbreviated literal is right if some filling parses: what it does spell out
+/// (`DERIVE risk(x) :- ...`) must exist. Fenced blocks get no such pass: they opt
+/// out with a marker.
+///
+/// A literal carries no language tag, so a Locy program (`locy_with("CREATE RULE
+/// ...")`) cannot be told from Cypher and either is accepted.
+///
+/// # Errors
+///
+/// Returns the Cypher parser's message for the literal as written.
+fn check_literal(literal: &str) -> Result<(), String> {
+    let parses_as_either =
+        |text: &str| parses(text, Lang::Locy).or_else(|_| parses(text, Lang::Cypher));
+
+    let whole = parses_as_either(literal);
+    let normalized = literal.replace('…', "...");
+    let parts: Vec<&str> = normalized.split("...").collect();
+    let elisions = parts.len() - 1;
+    if whole.is_ok() || elisions == 0 {
+        return whole;
+    }
+
+    let independent = elisions <= MAX_INDEPENDENT_FILLS;
+    let base = ELISION_FILLS.len();
+    let combinations = if independent {
+        (0..elisions).fold(1, |n, _| n * base)
+    } else {
+        base
+    };
+    let filled = (0..combinations).any(|mut combination| {
+        let mut text = parts[0].to_string();
+        for part in &parts[1..] {
+            text.push_str(ELISION_FILLS[combination % base]);
+            text.push_str(part);
+            if independent {
+                combination /= base;
+            }
+        }
+        parses_as_either(&text).is_ok()
+    });
+    if filled { Ok(()) } else { whole }
 }
 
 /// True if a chunk carries no statement — blank, or comments only.
@@ -253,18 +353,99 @@ fn split_locy_prelude(body: &str) -> (String, &str) {
     )
 }
 
-/// Documentation fences routinely hold several statements in one block,
-/// separated by a blank line. `parse`/`parse_locy` accept a single query, so a
-/// whole-fence parse is tried first and a blank-line split is the fallback.
-fn parses(body: &str, lang: Lang) -> Result<(), String> {
-    let parse_one = |s: &str| -> Result<(), String> {
-        match lang {
-            Lang::Cypher => uni_cypher::parse(s).map(|_| ()).map_err(|e| e.to_string()),
-            Lang::Locy => uni_cypher::parse_locy(s)
-                .map(|_| ())
-                .map_err(|e| e.to_string()),
-        }
+/// Whether a query answers, writes or calls something.
+///
+/// The parser accepts one that ends in `MATCH`, `UNWIND` or `WITH`; the planner
+/// does not.
+fn is_complete(query: &Query) -> bool {
+    match query {
+        Query::Schema(_) => true,
+        Query::Explain(inner) | Query::TimeTravel { query: inner, .. } => is_complete(inner),
+        Query::Union { left, right, .. } => is_complete(left) && is_complete(right),
+        Query::Single(statement) => !matches!(
+            statement.clauses.last(),
+            None | Some(
+                Clause::Match(_) | Clause::Unwind(_) | Clause::With(_) | Clause::WithRecursive(_)
+            )
+        ),
+    }
+}
+
+/// Parse one statement, and refuse an incomplete one.
+///
+/// # Errors
+///
+/// Returns the parser's message, or says that the statement does nothing.
+fn parse_statement(text: &str, lang: Lang) -> Result<(), String> {
+    let complete = match lang {
+        Lang::Cypher => is_complete(&uni_cypher::parse(text).map_err(|e| e.to_string())?),
+        // Consecutive Cypher clauses are one Locy statement, so each is complete.
+        Lang::Locy => uni_cypher::parse_locy(text)
+            .map_err(|e| e.to_string())?
+            .statements
+            .iter()
+            .all(|statement| match statement {
+                LocyStatement::Cypher(query) => is_complete(query),
+                _ => true,
+            }),
     };
+    if complete {
+        Ok(())
+    } else {
+        Err("a statement ends without RETURN, a write or a CALL".to_string())
+    }
+}
+
+/// Whether a line starts a statement before which a block may be split.
+///
+/// These are the DDL and `CALL` statements, and in Locy its own commands. Never a
+/// clause such as `RETURN`, `WHERE` or `YIELD`, which continues the lines above.
+/// The runner of the examples (`bindings/uni-db/tests/test_doc_examples.py`)
+/// splits before the same Cypher lines.
+fn starts_statement(line: &str, lang: Lang) -> bool {
+    let upper = line.to_ascii_uppercase();
+    let mut words = upper
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| !word.is_empty());
+    // A line that opens with `)` or `}` continues a statement.
+    if !upper
+        .trim_start()
+        .starts_with(|c: char| c.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    let first = words.next().unwrap_or("");
+    let mut second = words.next().unwrap_or("");
+    if first == "CREATE" && second == "OR" {
+        second = words.nth(1).unwrap_or("");
+    }
+    let ddl = match first {
+        "CREATE" => matches!(
+            second,
+            "VECTOR" | "FULLTEXT" | "JSON" | "INVERTED" | "INDEX" | "CONSTRAINT" | "LABEL" | "EDGE"
+        ),
+        "DROP" | "ALTER" | "SHOW" | "VACUUM" | "CHECKPOINT" | "BACKUP" | "COPY" | "CALL" => true,
+        _ => false,
+    };
+    let command = lang == Lang::Locy
+        && match first {
+            "CREATE" => matches!(second, "RULE" | "MODEL"),
+            "DERIVE" | "QUERY" | "ASSUME" | "ABDUCE" | "EXPLAIN" | "CALIBRATE" | "VALIDATE" => true,
+            _ => false,
+        };
+    ddl || command
+}
+
+/// Check a documented block, which may hold several statements.
+///
+/// `parse` and `parse_locy` accept a single query, so the whole block is tried
+/// first and its parts after that. The module documentation has the rules.
+///
+/// # Errors
+///
+/// Returns the parser's message for the whole block.
+fn parses(body: &str, lang: Lang) -> Result<(), String> {
+    let parse_one = |s: &str| parse_statement(s, lang);
 
     if parse_one(body).is_ok() {
         return Ok(());
@@ -288,17 +469,9 @@ fn parses(body: &str, lang: Lang) -> Result<(), String> {
         return Ok(());
     }
 
-    // Fall back to per-statement parsing, coarse split first: every non-blank
-    // blank-line-separated chunk must parse. A chunk may itself hold several
-    // statements with no blank line between them (`SHOW INDEXES` / `SHOW
-    // CONSTRAINTS`, or a `CREATE LABEL` spanning two lines followed by a
-    // `CREATE VECTOR INDEX`), so a chunk is accepted when its non-comment
-    // lines partition into consecutive runs that each parse as one statement.
-    //
-    // Limitation: a broken multi-line statement whose pieces each happen to
-    // parse standalone would slip through. The whole-body attempt runs first,
-    // so this only ever sees blocks that already failed, and every line must
-    // belong to a run that parses.
+    // Fall back to per-statement parsing: every chunk between blank lines must be
+    // a complete statement, or lines that partition into consecutive runs, each a
+    // complete statement and all but the first opened by `starts_statement`.
     let chunk_ok = |c: &str| -> bool {
         if parse_one(c).is_ok() {
             return true;
@@ -308,9 +481,11 @@ fn parses(body: &str, lang: Lang) -> Result<(), String> {
         let mut reachable = vec![false; lines.len() + 1];
         reachable[0] = true;
         for end in 1..=lines.len() {
-            reachable[end] = (0..end)
-                .rev()
-                .any(|start| reachable[start] && parse_one(&lines[start..end].join("\n")).is_ok());
+            reachable[end] = (0..end).rev().any(|start| {
+                reachable[start]
+                    && (start == 0 || starts_statement(lines[start], lang))
+                    && parse_one(&lines[start..end].join("\n")).is_ok()
+            });
         }
         reachable[lines.len()]
     };
@@ -338,7 +513,10 @@ fn gather() -> Vec<Snippet> {
 /// Host languages whose fences may embed Cypher in a string literal.
 const HOST_LANGS: &[&str] = &["rust", "python", "py", "javascript", "typescript"];
 
-/// Keywords that mark a string literal as Cypher rather than prose.
+/// Text that marks a string literal as Cypher or Locy rather than prose.
+///
+/// `:-` is no operator of either. It marks a rule written in another notation,
+/// which is a mistake here (`DERIVE risk(x) :- ...`).
 const CYPHER_KEYWORDS: &[&str] = &[
     "MATCH ",
     "CREATE ",
@@ -346,6 +524,11 @@ const CYPHER_KEYWORDS: &[&str] = &[
     "RETURN ",
     "UNWIND ",
     "DETACH DELETE",
+    "DERIVE ",
+    "ASSUME ",
+    "ABDUCE ",
+    "QUERY ",
+    ":-",
 ];
 
 /// Extract string literals from a host-language fence that look like Cypher.
@@ -370,37 +553,8 @@ fn embedded_cypher(body: &str) -> Vec<String> {
             i += 1;
             continue;
         }
-        let mut is_fstring = is_fstring_prefix(&bytes, i);
-        // Python triple-quoted block.
-        let triple = bytes[i..].starts_with(&['"', '"', '"']);
-        let delim_len = if triple { 3 } else { 1 };
-        let start = i + delim_len;
-        let mut j = start;
-        let mut lit = String::new();
-        while j < bytes.len() {
-            if !triple && bytes[j] == '\\' {
-                j += 2;
-                lit.push(' ');
-                continue;
-            }
-            let closes = if triple {
-                bytes[j..].starts_with(&['"', '"', '"'])
-            } else {
-                bytes[j] == '"'
-            };
-            if closes {
-                break;
-            }
-            // Rust and Python both allow a plain `"` literal to span newlines,
-            // and multi-line embedded queries are the common case, so do not
-            // stop at a line break — only the closing delimiter ends the run.
-            lit.push(bytes[j]);
-            j += 1;
-        }
-        i = j + delim_len;
-        if is_fstring {
-            lit = fill_fstring(&lit);
-        }
+        let mut lit;
+        (lit, i) = literal_at(&bytes, i);
 
         // Python/C-style adjacent string concatenation: `"CALL ... " "YIELD ..."`
         // is one query split across literals. Absorb following literals that are
@@ -408,46 +562,18 @@ fn embedded_cypher(body: &str) -> Vec<String> {
         // and both fail spuriously.
         loop {
             let mut k = i;
-            while k < bytes.len()
-                && (bytes[k] == ' ' || bytes[k] == '\n' || bytes[k] == '\t' || bytes[k] == '\r')
-            {
+            while matches!(bytes.get(k), Some(' ' | '\n' | '\t' | '\r')) {
                 k += 1;
             }
-            if k + 1 < bytes.len() && matches!(bytes[k], 'f' | 'F') && bytes[k + 1] == '"' {
+            if matches!(bytes.get(k), Some('f' | 'F')) && bytes.get(k + 1) == Some(&'"') {
                 k += 1;
-                is_fstring = true;
-            } else {
-                is_fstring = false;
             }
-            if k >= bytes.len() || bytes[k] != '"' {
+            if bytes.get(k) != Some(&'"') {
                 break;
             }
-            let t2 = bytes[k..].starts_with(&['"', '"', '"']);
-            let d2 = if t2 { 3 } else { 1 };
-            let mut m = k + d2;
-            let mut next = String::new();
-            while m < bytes.len() {
-                if !t2 && bytes[m] == '\\' {
-                    m += 2;
-                    next.push(' ');
-                    continue;
-                }
-                let closes = if t2 {
-                    bytes[m..].starts_with(&['"', '"', '"'])
-                } else {
-                    bytes[m] == '"'
-                };
-                if closes {
-                    break;
-                }
-                next.push(bytes[m]);
-                m += 1;
-            }
-            if is_fstring {
-                next = fill_fstring(&next);
-            }
+            let (next, end) = literal_at(&bytes, k);
             lit.push_str(&next);
-            i = m + d2;
+            i = end;
         }
 
         if CYPHER_KEYWORDS.iter().any(|k| lit.contains(k)) {
@@ -455,6 +581,57 @@ fn embedded_cypher(body: &str) -> Vec<String> {
         }
     }
     found
+}
+
+/// Read the literal whose opening `"` is at `quote`; answer with it and its end.
+///
+/// The end is the index after the closing delimiter. A Python `"""` literal and a
+/// Rust raw one (`r#"..."#`) hold plain `"`. An escape becomes a space, except in a
+/// Rust raw literal, which has none.
+fn literal_at(chars: &[char], quote: usize) -> (String, usize) {
+    let hashes = raw_hashes(chars, quote);
+    let quotes = if hashes == 0 && chars[quote..].starts_with(&['"'; 3]) {
+        3
+    } else {
+        1
+    };
+    let mut delimiter = vec!['"'; quotes];
+    delimiter.extend(std::iter::repeat_n('#', hashes));
+
+    let mut text = String::new();
+    let mut at = quote + quotes;
+    // Rust and Python both allow a plain `"` literal to span newlines, and
+    // multi-line embedded queries are the common case, so a line break does not
+    // end the run; only the closing delimiter does.
+    while at < chars.len() && !chars[at..].starts_with(&delimiter) {
+        if hashes == 0 && quotes == 1 && chars[at] == '\\' {
+            text.push(' ');
+            at += 2;
+        } else {
+            text.push(chars[at]);
+            at += 1;
+        }
+    }
+    if is_fstring_prefix(chars, quote) {
+        text = fill_fstring(&text);
+    }
+    (text, at + delimiter.len())
+}
+
+/// Count the `#` of a Rust raw literal (`r##"`) before the `"` at `quote`.
+///
+/// Answers 0 when it opens another kind of literal.
+fn raw_hashes(chars: &[char], quote: usize) -> usize {
+    let hashes = chars[..quote]
+        .iter()
+        .rev()
+        .take_while(|&&c| c == '#')
+        .count();
+    if chars[..quote - hashes].last() == Some(&'r') {
+        hashes
+    } else {
+        0
+    }
 }
 
 /// Whether the `"` at `quote` opens a Python f-string: it is preceded by a
@@ -527,6 +704,42 @@ fn fstring_templates_are_filled_before_parsing() {
 }
 
 #[test]
+fn a_raw_literal_ends_at_its_own_delimiter() {
+    let body = r###"q = r#"MATCH (n {s: "x"}) RETURN n"#; p = "MATCH (m) RETURN m""###;
+    assert_eq!(
+        embedded_cypher(body),
+        vec![r#"MATCH (n {s: "x"}) RETURN n"#, "MATCH (m) RETURN m"]
+    );
+}
+
+#[test]
+fn abbreviated_literals_are_checked() {
+    for right in [
+        "CREATE ...",
+        "CREATE RULE r AS ...",
+        "CREATE RULE r AS … YIELD …",
+        "MATCH (n) RETURN ...",
+        "... ASSUME { CREATE (:Marker) } THEN { QUERY r }",
+        "MATCH (n:Person) RETURN n",
+    ] {
+        assert_eq!(check_literal(right), Ok(()), "{right}");
+    }
+    for wrong in [
+        "DERIVE similar_to(x, y) :- ...",
+        "risk(x) :- ...",
+        "MATCH (n) RETRUN ...",
+        "MATCH (n) TIMESTAMP AS OF '...' RETURN n",
+    ] {
+        assert!(check_literal(wrong).is_err(), "{wrong}");
+    }
+    // A rule in another notation is found as a literal to check, too.
+    assert_eq!(
+        embedded_cypher(r#"tx.add_rule("risk(x) :- ...")"#),
+        vec!["risk(x) :- ..."]
+    );
+}
+
+#[test]
 fn embedded_cypher_literals_parse() {
     let root = repo_root();
     let mut files = Vec::new();
@@ -542,45 +755,24 @@ fn embedded_cypher_literals_parse() {
         let Ok(text) = fs::read_to_string(path) else {
             continue;
         };
-        let mut lang: Option<String> = None;
-        let mut buf = String::new();
-        let mut fence_line = 0usize;
-        for (idx, line) in text.lines().enumerate() {
-            if line.trim_start().starts_with("```") {
-                if lang.as_deref().is_some_and(|l| HOST_LANGS.contains(&l)) {
-                    for lit in embedded_cypher(&buf) {
-                        if is_elided(&lit) {
-                            continue;
-                        }
-                        checked += 1;
-                        // A host-language literal carries no language tag, so
-                        // a Locy program (`locy_with("CREATE RULE ...")`) is
-                        // indistinguishable from Cypher here. Accept either.
-                        if parses(&lit, Lang::Locy).is_ok() {
-                            continue;
-                        }
-                        if let Err(e) = parses(&lit, Lang::Cypher) {
-                            let rel = path.strip_prefix(&root).unwrap_or(path);
-                            failures.push(format!(
-                                "{}:{} {}\n    | {}",
-                                rel.display(),
-                                fence_line,
-                                e,
-                                lit.lines().next().unwrap_or("").trim()
-                            ));
-                        }
-                    }
+        let rel = path.strip_prefix(&root).unwrap_or(path);
+        for fence in fences(&text) {
+            let lang = fence.info.split_whitespace().next().unwrap_or("");
+            if !HOST_LANGS.contains(&lang) {
+                continue;
+            }
+            let at = format!("{}:{}", rel.display(), fence.line);
+            match &fence.skip {
+                Skip::Justified(_) => continue,
+                Skip::Invalid(why) => failures.push(format!("{at} {why}")),
+                Skip::No => {}
+            }
+            for literal in embedded_cypher(&fence.body) {
+                checked += 1;
+                if let Err(e) = check_literal(&literal) {
+                    let first = literal.trim().lines().next().unwrap_or("");
+                    failures.push(format!("{at} {e}\n    | {first}"));
                 }
-                lang = line
-                    .trim_start()
-                    .strip_prefix("```")
-                    .map(|s| s.split_whitespace().next().unwrap_or("").to_string())
-                    .filter(|s| !s.is_empty());
-                buf.clear();
-                fence_line = idx + 1;
-            } else {
-                buf.push_str(line);
-                buf.push('\n');
             }
         }
     }
@@ -643,11 +835,58 @@ fn skip_marker_requires_a_reason() {
 }
 
 #[test]
+fn a_skip_marker_is_found_above_other_comments() {
+    let text = "<!-- doc-check: skip reason=\"a signature\" -->\n\
+                <!-- doc-run: cypher -->\n\n```cypher\nCALL f(x [, y])\n```\n\n```locy\nx\n```\n";
+    let skips: Vec<Skip> = fences(text).into_iter().map(|f| f.skip).collect();
+    assert_eq!(
+        skips,
+        vec![Skip::Justified("a signature".to_string()), Skip::No]
+    );
+}
+
+#[test]
 fn fence_language_is_case_insensitive() {
     assert_eq!(classify("Cypher"), Some(Lang::Cypher));
     assert_eq!(classify("LOCY title=\"x\""), Some(Lang::Locy));
     assert_eq!(classify("python"), None);
     assert_eq!(classify(""), None);
+}
+
+#[test]
+fn a_misplaced_time_travel_clause_is_an_error() {
+    // Each line parses alone, so splitting before `RETURN` accepted the block.
+    for block in [
+        "MATCH (n:Person) TIMESTAMP AS OF '2026-01-01T00:00:00Z'\nRETURN n.name, n.age",
+        "MATCH (n:Person) VERSION AS OF 'x'\nWHERE n.age > 1\nRETURN n",
+        "MATCH (n:Person) TIMESTAMP AS OF '2026-01-01T00:00:00Z'\n\nRETURN n.name",
+    ] {
+        assert!(parses(block, Lang::Cypher).is_err(), "{block}");
+    }
+    let right = "MATCH (n:Person)\nRETURN n.name, n.age TIMESTAMP AS OF '2026-01-01T00:00:00Z'";
+    assert_eq!(parses(right, Lang::Cypher), Ok(()));
+}
+
+#[test]
+fn a_block_splits_only_into_complete_statements() {
+    for right in [
+        "CREATE LABEL A (n STRING)\nCREATE INDEX i FOR (a:A)\nON (a.n)\nSHOW INDEXES",
+        "MATCH (n) RETURN n\nCALL uni.schema.labels()\nYIELD label\nRETURN label",
+        "// First\nMATCH (n) RETURN n\n\n// Second\nMATCH (m)\nDELETE m",
+    ] {
+        assert_eq!(parses(right, Lang::Cypher), Ok(()), "{right}");
+    }
+    for wrong in [
+        "CREATE LABEL A (n STRING)\nMATCH (n) RETURN n",
+        "CREATE LABEL A (n STRING)\n\nMATCH (n:A)",
+        "MATCH (n) RETURN n;\n\nMATCH (m) RETURN m",
+        "MATCH (n:A)",
+        "UNWIND [1] AS x\nCALL uni.schema.labels() YIELD label RETRUN label",
+    ] {
+        assert!(parses(wrong, Lang::Cypher).is_err(), "{wrong}");
+    }
+    let commands = "CREATE RULE r AS MATCH (n) YIELD KEY n\n\nQUERY r\nDERIVE r";
+    assert_eq!(parses(commands, Lang::Locy), Ok(()));
 }
 
 #[test]

@@ -237,7 +237,9 @@ negates (facts sharing a KEY are alternatives). A rule referencing it, positivel
 composes that formula; it does not read the fact as an independent variable. The fact's own
 `PROB` value, queried directly, is that formula's probability in exact mode: a row derived
 more than one way, or whose referenced facts share evidence with it, is recomputed, and
-`SharedProbabilisticDependency` reports it in default mode. For example, `MATCH (a)-[e]->(b) WHERE
+`SharedProbabilisticDependency` reports it in default mode: with two parallel edges of
+probability 0.5, `YIELD KEY a, KEY b, e.p AS p PROB` derives the row `(a, b, 0.5)` twice, which is
+0.5 with the warning by default and `1 - 0.5 × 0.5 = 0.75` in exact mode. Another example: `MATCH (a)-[e]->(b) WHERE
 a IS reach TO b YIELD KEY a, KEY b, e.p AS p PROB` is `e.p` (the edge implies the reachability),
 not `e.p × reach(a, b)`. Over the same graph,
 with `edge(a, b)` such a rule, `reach(s, t) AND NOT edge(s, t)` is

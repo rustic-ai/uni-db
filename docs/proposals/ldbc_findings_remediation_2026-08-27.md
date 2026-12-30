@@ -1,5 +1,7 @@
 # Remediation plan for the LDBC SNB findings — 2026-08-27
 
+> **State on 2026-12-29:** Shipped in 4.0.0, except the comparison with a reference engine (track 0), which was not started.
+
 Running LDBC SNB Interactive against SF1 found more defects than percentiles.
 This ordered what remained.
 

@@ -56,6 +56,14 @@
 - For TCK compliance runs, use `scripts/run_tck_with_report.sh`.
 - For filtered TCK subsets, use `scripts/run_tck_with_report.sh "~Match1"` (replace filter as needed).
 - TCK run artifacts are written under `target/cucumber/` (results/report) and synced into `compliance_reports/` by mode.
+- **The documentation is tested.** `bindings/uni-db/tests/test_doc_examples.py` runs the
+  Python examples of each covered page in one namespace, and its Cypher blocks after a
+  `<!-- doc-run: cypher -->` marker (the file's docstring lists the markers; a skip needs a
+  reason). `crates/uni-cypher/tests/docs_snippets.rs` parses every Cypher and Locy block:
+  one complete statement, or several with a blank line between them.
+- **A name in backticks in this file or the Black Book must be in the code**
+  (`scripts/ci/check_doc_symbols.py`). Correct the name; an exception needs a line with a
+  reason in `scripts/ci/doc_symbol_exceptions.txt`.
 
 ## Commit & Pull Request Guidelines
 - Use Conventional Commits as in history: `feat: ...`, `fix: ...`, `docs: ...`, `chore: ...`.
@@ -163,9 +171,17 @@
   (`lance_directory`). Through any other, Lance writes the ref into a
   percent-encoded copy of the table's path first: beside the table, under a name
   that may be too long. A ref has `fork::MAX_REF` bytes at most.
+- **Never make a table's name from another's** (`{table}_copy`): it is the name
+  of another label's table. The table of label `X_staging` was dropped as an old
+  copy of that of `X`. Rule `file-name` checks it. An index name that starts with
+  `__lance` is the storage engine's (`Schema::index_name_clash` refuses it).
 - **A file or ref never needs the whole name.** Long ones are cut behind a hash
   (`table_names::cut`), so `table_of` knows only names asked for before: call
   `StorageManager::learn_file_names` with the names you compare a listing with.
+- **Whether a name is declared is asked with `Schema::declares_label` / `declares_edge_type`**:
+  `resolve_*` finds the record of a dropped name too. A route that declares a name calls
+  `Writer::forget_dropped` before it announces its change, so that a name used again starts
+  without the old columns, constraints and indexes.
 
 ## Failed lookups — invariant
 - **A failed lookup is an error, never absence.** Propagate it with its type; only
@@ -174,12 +190,51 @@
   its previous state. `check_source_patterns.py` (rules `swallowed-lookup`,
   `silent-default`) enforces it; an exception needs an allowlist entry with a reason.
 
+## Stored files — invariant
+- **What an open reads is data, and may be damaged.** Parse a file the store keeps
+  beside its tables with `store_utils::parse_stored` (`uni_common::core::stored`),
+  whose error names the file; damage (`DamagedFile`) and a failed read are not the
+  same. Nothing on the open path panics (`check_source_patterns.py`, rule
+  `open-path-panic`), falls back to an older state without a word, or takes an empty
+  file for an absent one. `storage::damaged_small_files` damages every file it finds
+  in a store: a new kind of file is covered, and has to pass.
+- **A manifest is synced before `latest` names it** (`SnapshotManager::sync_manifest`).
+- **What records that a repair of stored rows is done is a `StoreMark`**, never an
+  ordinary writer feature: every save stamps those, also one before the repair ran,
+  and `register_missing_uids` was skipped for good that way. Only the finished repair
+  publishes its mark (`StorageManager::publish_repaired`). Repairs at open live in
+  `uni-store/src/storage/repairs.rs`; one may run twice, writes nothing on a read-only
+  handle, and does not run where the damage cannot be.
+
 ## Plugin calls — invariant
 - **`uni_plugin::call` alone decides** how many arguments a call takes, what an
   omitted one is and what a null does; `uni_plugin::convert` decides what a value
   converts to. A new call path uses both, and never checks a count or skips a null
   itself. A declared field nothing reads is wired or removed, never discarded with
   `let _ = &value.field;` (`check_source_patterns.py`, rule `discarded-field`).
+- **A qualified name given as text is matched as a whole** (`QName::same_name`) **or
+  through `QName::candidate_splits`**, never split at its last dot and compared by
+  parts: `uni.system.ttl_sweep` is registered as `uni` + `system.ttl_sweep`. A name
+  that nothing provides is refused where it is given. `check_source_patterns.py`
+  (rule `name-split`) lists the sites that take a name apart.
+
+## Waits and intervals a caller chooses — invariant
+- **Never add a caller's duration to the present instant, or start a timer with it,
+  as it is.** `Instant + Duration` panics where the clock ends, a timer on zero too;
+  in a background task nobody sees it. Take `uni_common::deadline::bounded_wait` or
+  `deadline_after`; refuse an impossible interval in `UniConfig::unsupported_option`,
+  and give a new interval a line in `accepted_inputs::config_durations`.
+  `check_source_patterns.py` (rule `user-wait`) lists the timers.
+
+## Answers that a bound cuts — invariant
+- **A bound that cuts an answer tells the statement, or is an error; the log alone is
+  not enough.** An algorithm calls `uni_algo::algo::notices::notice`, an operator
+  `GraphExecutionContext::push_warning`, a Locy command `LocyExecutionContext::notice`;
+  the text names the option to raise. Look for one row more than the bound, so that an
+  answer of exactly that many does not warn. `check_source_patterns.py` (rule
+  `answer-bound`) wants a line in `scripts/ci/answer_bounds.txt` for each constant.
+- **An `AlgoProcedure` is run with `execute_with_notices`**, and the notices are read
+  when its stream has ended.
 
 ## PROFILE metrics — invariant
 - **Every custom `ExecutionPlan` is metered, and unmeasured is `None`.** `execute`
@@ -254,6 +309,10 @@
   CypherValue codec bytes, never as JSON in `LargeBinary`.
 - **The column's `CellType` or the codec's tag decides what a cell is.** Map keys
   and text never do: a path is recognised by its exact struct layout only.
+- **A map is an element only as the engine itself writes one**, `_vid` with
+  `_labels` or `_eid` with a type or an endpoint: ask `Value::entity_ref`, and add
+  no other spelling (`_id`, `eid`, `src`, text ids). Hide reserved names only from an
+  element's keys. `arch_entity_identity` counts the sites that read these fields.
 - **What a target cannot hold is a typed error**, never null, text or a default.
 - **A null is an Arrow null**, never an encoded null cell. Stores up to 6.0.0
   hold such cells; `columnar_scan` reads them as null.
@@ -297,8 +356,17 @@
   table (`find`, `is_function`, `is_aggregate`, `result_type`, `check_arity`); never
   list names elsewhere (rule `function-dispatch`). `uni_plugin::call` words the
   refusal of a wrong number of arguments for built-ins and plugins alike.
+- **What varies between two calls says `functions::is_repeatable`.** A plan that is
+  kept holds no value of such a function: a `LIMIT` over `rand()` stays a
+  `CountExpr::Param`, drawn by each execution.
 - **Evaluate an expression for a row with `row_eval::eval` over a `RowEnv`.** Only
   the executor walks by itself, and answers each node with `row_eval::node`.
+- **A null or a wrong type means the same in a column as in a row.** A UDF of a
+  Cypher function calls the row function; it has no match on types of its own. A
+  list expression takes its list through `df_graph::common::loop_lists`, all others
+  through `row_eval::node::elements`; `node::is_absent` says what is a null entity.
+  An omitted argument is `None`, never a null. A new function needs a line in the
+  matrix of `value_semantics::arguments`.
 - **A condition is `true`, `false`, null or a type error** (`semantics::truth`,
   `as_condition`); never `as_bool().unwrap_or(false)` (rule `silent-truth`).
 - **Read the time with `statement_limits::statement_time`**, not `Utc::now()`.
@@ -317,7 +385,9 @@
   it is still copied, so the batch must stay bounded.
 - **An expression evaluated against an expanded batch copies only the outer columns
   its body reads** (`common::repeat_outer_columns`); an expression that reads the
-  batch by name must have no children, so `outer_column_refs` takes it to read all.
+  batch by name (a subquery, a pattern predicate, `similar_to`) names those columns in
+  `children()` with `common::columns_read_by_name`, a subquery all of them. DataFusion's
+  `CASE` drops every other column, and a subquery without its outer `a` matches any node.
 - **Do not copy a value to look at it.** The row evaluator (`executor/evaluate.rs`)
   answers with `Cow<Value>`; add a new access form beside `Property` and
   `ArrayIndex` with `part`, and a case in `memory::per_row_copies`. Statement
@@ -401,6 +471,10 @@
   main L0. A commit's durability is `WriteAheadLog::flush_commit(ticket)`, its
   own answer; never restore a failed batch wholesale, and log an L0 mutation
   only after it has applied.
+- **A writable open that replays a log calls `Writer::set_aside_torn_wal_tail`
+  before its first write**, primary and fork alike. A segment is a torn tail only
+  while it is the last one; with the next commit behind it, it is damage in the
+  middle and the store no longer opens. A failure to move it fails the open.
 - **A commit no WAL holds must not be lost by a rollback at open.** Use
   `open_unit_keeping` for it (bulk), or make the recovery that completes it record it.
 
@@ -469,6 +543,11 @@
   `Writer::write_vertex_row` carries it into the L0 row (batched for SET/REMOVE
   through `carry_stored_created_at`). Do not stamp an update with `now` when no
   buffer knows the vertex.
+- **A label table holds a live row exactly for the vertices that carry the
+  label.** `MATCH (n:L)` reads that table alone, and so do the writes on what it
+  finds. Whatever changes the labels of a flushed vertex appends a tombstone to
+  the table of every label it left, asked of storage and not of the write set;
+  never make it depend on what else was written in the same window.
 
 ## Expression identity — invariant
 - **An expression is never identified by the text it is shown as.**
@@ -478,6 +557,25 @@
   `Expr::column_name`, which no variable or property can have
   (`check_source_patterns.py`, rule `expression-text`). What an expression above
   an `Aggregate` reads of it goes through `over_groups`.
+
+## What an expression reads — invariant
+- **Ask with a scope: `uni_cypher::visit::reads_of(expr, scope)`**, before a filter
+  is moved, a column dropped or a value folded. `Expr::free_variables` leaves out
+  what a subquery or a pattern comprehension reads and says so in `complete`; its
+  `names` alone moved `EXISTS { (y)-->() }` below the step that binds `y`.
+  `reads_only` asks whether an expression reads nothing else, `unbound_name` finds a
+  name to refuse (`check_source_patterns.py`, rule `free-variables`).
+- **A value with a subquery reads the graph**, whatever it names: it never moves
+  before a write, nor into a scan or a walk.
+
+## Write targets — invariant
+- **A write that cannot be done is an error, never a row that is skipped.** `SET`,
+  `REMOVE`, `DELETE` and the `SET`s of a `MERGE` are checked in the planner by one
+  function each (`validate_set_item`, `validate_remove_item`,
+  `validate_delete_item`), in the body of a `FOREACH` too. The executor takes a
+  target with `property_target` and the properties of a pattern with
+  `pattern_properties` (`check_source_patterns.py`, rule `write-target`). Only a null
+  target is no target.
 
 ## Constraint keys — invariants
 - **`uni_store::runtime::constraints` alone decides which key a row has and
@@ -526,48 +624,223 @@
   conversion. Outside a scope it is `Strict` (fail closed); never default a
   read to `Lenient`.
 
-## Fork system — current invariants (post Phase 7)
+## Forks: invariants
 
-The fork track shipped phases 0 through 7. This block captures the
-*current* contract an agent needs to honor when touching fork code.
-The phase-specific blocks below preserve the rationale and gotchas
-from each phase for deeper context.
-
-- **Registry single-writer rule.** Every mutation to
-  `catalog/fork_registry.json`, `catalog/fork_schemas/*`,
-  `catalog/fork_tombstones/*`, and `catalog/forks/{id}/id_allocator.json`
-  goes through `ForkRegistryHandle`. The 2PC state machine in
-  `crates/uni-store/src/fork/registry.rs` is the only writer; never
+### Registry and lifecycle
+- **`ForkRegistryHandle` is the only writer** of `catalog/fork_registry.json`,
+  `catalog/fork_schemas/*`, `catalog/fork_tombstones/*` and
+  `catalog/forks/{fork_id}/id_allocator.json`. The 2PC state machine
+  (`crates/uni-store/src/fork/registry.rs`) assumes single-writer access; never
   patch the JSON files directly.
-- **Reads are routed through `BranchedBackend`.** A forked session's
-  `Session::query` and `Session::tx` go through the fork's branched
-  backend, which chains Lance `base_paths` from the fork's branch
-  up to main. Never bypass it to read fork data — the branch
-  resolution is what gives the fork its isolated view.
+- **Creating a fork holds no global lock during `lance_branch::create_branch`.** The
+  registry mutex covers metadata writes only: fork creation must not block primary.
+- **`lance::Dataset::create_branch` is not idempotent** at the same `parent_version`.
+  Recovery calls `lance_branch::delete_branch` (force-delete wrapper) before it tries again.
+- **`create_fork_2pc` flushes the parent before it reads a branch tip.** A nested child
+  branches off the parent's stored tip, so a parent's write still in L0 would be missing.
+  The flush comes before `current_version_on_branch`; do not remove it without an
+  equivalent guarantee.
+- **A nested fork branches with `create_branch_from`, not `create_branch`.**
+  `build_datasets_for_fork` reads the parent branch's version with
+  `current_version_on_branch` and creates the child with
+  `create_branch_from(uri, child, parent_branch, version)`, so that `base_paths` chains
+  child, parent branch, main. Never branch a nested child off main when the parent has a
+  branch: the child would miss the parent's writes and lose its isolation from later ones.
+- **The per-fork allocator** (`catalog/forks/{fork_id}/id_allocator.json`) starts at
+  primary's in-memory high-water mark. Never let it start at 0 against a non-empty primary:
+  the fork's writes would be shadowed by primary's rows in the merged read.
+- **The per-fork WAL** lives at `wal_forks/{fork_id}/`, not under `wal/`: that prefix is
+  part of primary's listing under the recursive `ObjectStore::list`
+  (`crates/uni-store/src/fork/wal.rs`).
+- **Sessions of one fork share an `Arc<UniInner>`** through `UniInner.fork_inners` (cached
+  as `Weak`), so a commit on one is visible to the others at once. Preserve this in
+  `ForkBuilder::build` and `Uni::drop_fork`.
+- **A reopened fork resumes its version floor from its own snapshot.**
+  `UniInner::at_fork` starts the fork writer at the greater of `fork_point_version_hwm`
+  and the `version_high_water_mark` of the fork's latest snapshot plus one.
+  Starting at the fork point alone let a reopened fork stamp a write at or
+  below a version it had already flushed, so a delete or update of a
+  fork-flushed row lost to the older row (declared and schemaless alike).
+- **A fork's writer gets the Xervo runtime, as primary's does.**
+  `UniInner::at_fork` calls `set_xervo_runtime` on the fork writer before
+  its WAL replay. Without it, fork writes to an auto-embedded label fail
+  with "runtime not configured" while fork reads work.
+- **`Uni::drop_fork` checks `inflight_tx_count` before `begin_drop`** and returns
+  `ForkInflightTx`: the transition to Tombstoned cannot be rolled back. The counter is on
+  `UniInner`, incremented in `Transaction::new` and decremented in `Transaction::drop`,
+  both unconditionally.
+- **`drop_fork` refuses a parent that has children.** `drop_fork_cascade(name)` removes the
+  subtree; it checks every node for `ForkInUse` / `ForkInflightTx` before it tombstones
+  any, so a refused cascade leaves no orphans.
+- **A tagged fork cannot be dropped.** Lance refuses to delete a branch
+  a tag references, even forced, so `drop_fork` / `drop_fork_cascade`
+  check for tags before `begin_drop` and return `ForkTagged`; nothing is
+  tombstoned. Recovery leaves a Tombstoned fork in place (no
+  `finish_drop`) when any branch delete fails, and logs the blocking
+  tags. Lance tags are dataset-wide: every fork tag operation filters on
+  the tag's branch (`BranchTag::branch`).
+- **`Uni::tag_fork` names its tags `fork_{fork_id}_{tag}_{dataset}`**; the
+  `fork_{tag}_{dataset}` of older stores is still read. It flushes the fork first and fails
+  at stage `tag` when the fork has no branched dataset. A tag pins the branch's version at
+  that point; later writes do not move it, and it survives version cleanup.
+  `Uni::list_fork_tags` strips the prefix for the user; never strip it elsewhere.
+- **A drop deletes `recovery::branches_to_delete`**, not `ForkInfo::datasets` alone: a crash may leave a branch that was not recorded.
+- **`max_forks` counts Active, Pending and Tombstoned forks.** A tombstoned fork holds its
+  branches on disk until recovery is done.
+- **A forked session's cancellation token is `parent_token.child_token()`**; never make one
+  from scratch. Cancelling the parent cancels the children, not the reverse.
+  `Session::cancel()` cancels the token it holds and replaces it: a test that observes
+  propagation clones the tokens before the call.
+- **Tests that race a TTL set `UniConfig::disable_fork_sweeper`.** Every
+  `fork_sweeper_interval` (60 s by default) the sweeper calls `drop_fork_cascade` on each
+  fork whose `ttl_expires_at` is past. `fork_ttl.rs` runs the sweeper on purpose, on the
+  multi-threaded runtime.
+- **Forks are not compacted.** Drop and recreate a long-lived fork with many writes. The
+  `uni_fork_l1_flushes` gauge and the `fork_fragment_warn_threshold` warning show the need.
+
+### Reading and writing through a fork
+- **Everything a fork reads goes through `BranchedBackend`**, whose branches chain Lance's
+  `base_paths` from the fork up to main. Never bypass it: the branch resolution is the
+  fork's isolation.
+- **A table the fork has no branch of is empty in the fork.** `scan`, `scan_stream`,
+  `count_rows`, `vector_search` and `full_text_search` answer with no rows, `table_exists`
+  with false. Never fall back to primary's table: that would show the fork rows primary
+  wrote after the fork point. What the fork itself has not flushed yet comes from its L0.
 - **A failed read of a branch goes through `BranchRead::explain`**
   (`uni_store::fork::check`), the items of a stream included, so that files
   that are not there surface as `ForkDamaged`. Keep Lance's error as the
   source (`store_utils::carrying` / `explained`), never only its text. A fork
   is never refused for damage up front: what still reads can be saved.
+- **Creating a dataset from a fork keeps main empty.**
+  `BranchedBackend::ensure_branch_for_new` makes an empty parent on `main`, branches from
+  it and writes the batches to the branch. Calling `create_dataset_then_branch` with the
+  batches would put fork data into primary's view.
+- **`StorageManager::pinned()` keeps `fork_scope`.** A pinned forked session reads through
+  the fork's branches at the pinned version; `Session::is_pinned` refuses writes at the API.
+- **A fork's label index is a copy of its parent's only when just created.**
+  The parent's `VidLabelsIndex` lacks the vertices the fork flushed and holds
+  the parent's own under the same VIDs. `UniInner::at_fork`, once the fork's
+  recoveries are done, reads again from the fork's branch what either wrote
+  since the fork point (`StorageManager::follow_fork_point`), unless the
+  parent's `vertices` is still at the version the fork was branched at. Without it a reopened fork lost its
+  relationships of undeclared types between labeled vertices.
+
+### Branches, pins and files
+- **`lance_branch::{create_branch, delete_branch}` alone make and delete branches off main; they pin first and unpin last.** A pin is a Lance tag on main, `fork::pin_name(branch)`, at the version the branch starts from. Version cleanup keeps tagged versions; the branch itself it recognizes only by the path it was made under, as text. A pin that stands at another version is moved only by the pass over existing forks. `create_branch_from` makes none: the ancestor's pin covers its files. Verified by `fork_point_pins` and `lance_branch_retention.rs`.
+- **Old versions are deleted only in `LanceDbBackend::prune_old_versions`**, which skips the table while a branch without a pin may read files of it.
+- **Whoever reads a table's version to branch from it holds `StorageBackend::hold_cleanup` from before that read until the branch exists.** The method has no default body: a wrapper of the backend forwards it.
+- **Listing and deleting refs of a table takes its `RefLocks` lock**: Lance lists the refs and then reads each, and fails on one deleted in between. Making a ref takes none.
+- **Pins for forks that have none are made at the first writable open, before background compaction starts** (`recovery::pin_fork_points`, recorded in `ForkRegistryFile::fork_points_pinned`). Nothing that can clean up may start earlier.
+- **A local path becomes a store's address only through `location::real_dir`** (absolute, links resolved). It must not take effect without the pins: on its own it changes the address of stores opened through a link.
+
+### Schema
+- **A fork-local declaration goes through `Session::fork_schema()`** and is stored in
+  `catalog/fork_schemas/{fork_id}.json` with `ForkRegistryHandle::update_schema_overlay`.
+- **A fork's merged view (`SchemaManager::with_overlay`) refuses both `transact` and
+  `save`**: it shares primary's catalog path and store, so saving it would write the
+  fork's view over primary's `catalog/schema.json`. The executor refuses index DDL on
+  a forked session up front. Index creation is DDL too:
+  `IndexManager::record_index` transacts a new definition, and applies
+  in place only a build-status update of an index the catalog already
+  records (the flush records those, and must not take the DDL order).
+- **`StorageManager::at_fork_with_schema` gets the merged schema** from
+  `UniInner::at_fork`, so that the fork's storage and its `UniInner` share one
+  `Arc<SchemaManager>` and a write sees a fork-local label. `at_fork`, without a schema,
+  takes primary's manager: the strict-schema check would see primary's view.
+- **Overlays compose through nested `at_fork` calls.** `with_overlay` clones the current
+  manager, so a nested fork sees primary, the parent's overlay and its own.
+- **Schema growth on primary is safe for its forks, property additions included.** The DDL
+  widens primary's table with `add_columns(NewColumnTransform::AllNulls)` (metadata only,
+  no data rewrite), then every live fork branch: a branch is a shallow clone with its own
+  copy of the schema, and Lance's projection fails with `No field named ..` on one that
+  lacks the column.
+- **A `NOT NULL` property declared on a populated label or edge type
+  is stored nullable and enforced forward.** Rows already there have no
+  value for it; `SchemaBuilder::property`
+  defaults to `NOT NULL`, so rejecting would break the most common
+  builder call. The column is stored nullable (`PropertyMeta::nullable`)
+  and the declaration is recorded as `PropertyMeta::required_for_writes`;
+  every write check reads `PropertyMeta::required_on_write()`, never
+  `nullable` alone, so every write after the declaration (insert or
+  update) must supply the value. Only a fork's view of a property its
+  parent declared after the fork clears the flag (the fork did not
+  declare it; promote is held to it by primary).
+- **A label primary declares after a fork was created is migrated at
+  the fork's next open.** The fork's rows of it were written schemalessly
+  into its branch of the main table; once the merged schema declares it,
+  reads go to the label table, which the fork has not branched. A
+  writable open backfills the fork's own branch of each such label table
+  (`migrate_post_fork_labels`, labels with `created_at` at or after the
+  fork's and no fork branch); a read-only view, which cannot write, drops
+  them from its never-saved merged schema and reads them as schemaless
+  (`read_post_fork_labels_schemaless`). Never read such a label through an
+  unbranched label table on a fork.
+- **Schemaless edge types are identified by NAME across a fork's
+  lifetime, never by id.** A schemaless id (bit 31 set) comes from the
+  in-memory `SchemalessEdgeTypeRegistry`; a fork's registry lives in its
+  merged schema, which is never saved, and is rebuilt on every open from
+  primary's *current* registry, where the fork's old id may since name
+  a different type. So: (1) `SchemaDelta.added_schemaless_edge_types`
+  records every name the fork interned (written after each fork commit
+  and after the fork's WAL replay, via
+  `ForkScope::record_schemaless_edge_types` →
+  `ForkRegistryHandle::update_schema_overlay`), and `with_overlay`
+  re-interns them, assigning fresh ids; (2) WAL replay
+  (`Writer::remap_replayed_edge_types`) re-derives every replayed edge
+  mutation's type id from the record's type name (`InsertEdge` and
+  `DeleteEdge` both carry `edge_type_name`), on primary too, whose open
+  then saves the catalog if replay interned a name.
+- **Fork candidate datasets include schemaless edge types.**
+  `fork_candidate_dataset_names` lists `deltas_/adjacency_{type}_*` for
+  declared *and* schemaless edge types. A type's tables left
+  unbranched at fork creation have no rows in the fork.
+- **A schemaless edge type name is provisional until committed.** The
+  per-row write path interns it into the shared registry (the id is shared
+  at once, so concurrent writers converge), but it is listed and saved only
+  once an edge of its type is committed: a commit's merge, a main-L0 write,
+  WAL replay and `with_overlay` publish it. Never delete a name on
+  rollback (another open transaction may hold its id), and use
+  `SchemalessEdgeTypeRegistry::all_names` where a type a running
+  transaction may still commit must be covered (fork dataset candidates).
+
+### Indexes
+- **Fork-local index files live under the fork's branch directory**: Lance writes them
+  there when `create_index` runs on a dataset checked out at the branch, for scalar, vector
+  and text indexes alike. Dropping the fork removes them; never special-case index files in
+  the drop path. A text index needs `InvertedIndexParams`:
+  `ScalarIndexParams::for_builtin(Inverted)` lacks the required `base_tokenizer`.
+- **`ForkScope::register_fork_local_index` is called only after a successful build**, by the
+  background builder and by `Session::build_fork_local_index` alike, so that a failed build is
+  tried again at the next tick. `ForkScope.fragment_counts` is in memory only: it decides
+  when to build, and a restart sets it to 0. Do not persist it.
+- **The background builder follows primary's indexes**: a single-column scalar index without
+  a key becomes `ScalarBtree`, and `Vector`, `FullText` and `Sparse` follow their primary
+  index (`index_builder_tick` in `crates/uni/src/api/fork_maintenance.rs`). `Sorted` and
+  `VidUid` are built only when asked for.
+- **`VidUid` and `Sparse` are markers, not files.** They change the plan `EXPLAIN` shows; the
+  branch's `base_paths` chain, or a scan of the branch, does the reading.
+- **The fusion rewrite runs in `PlannerEnv::finish`, once per execution** and never cached
+  with the plan. `rewrite_for_fork_fusion` asks `ForkIndexLookup::fork_index_has(label, column,
+  kind)`. The CALL forms are recognized by procedure name and the first two arguments.
+  `FusedIndexScan` and `FusedIndexScanWrapped` decay to the original operator in the physical
+  planner: reading the branch already gives fused rows. They exist so that `EXPLAIN` and
+  the statistics show the fusion. Whatever executes a plan it made itself calls `finish` on it.
 - **Where a fork finds an inherited index is corrected only by
   `ForkBranching::repair_inherited_indexes`**, in `UniInner::at_fork` on a
   writable handle. A failed listing is an error, never "no files".
-- **`UidIndex` is NOT branch-isolated.** The shared
-  `indexes/uni_id_to_vid/{label}/index.lance` dataset accumulates
-  entries from both primary and fork branches. Anything that
-  resolves UID → primary VID must verify the candidate via
-  `MATCH (n:Label) WHERE id(n) = $vid` on a primary session. The
-  `batch_resolve_primary_vids` helper in `crates/uni-fork/src/diff.rs`
-  is the canonical implementation. A label undeclared on primary
-  (schemaless) has no UidIndex at all — the flush registers UIDs only
-  for declared labels — so that helper resolves it by a content scan
-  of the label on primary instead; never treat "no index hit" as
-  "absent" for such a label, or promote duplicates every primary row.
-- **Diff identity is content UID, not VID.** Vertex pairing is by
-  `compute_vertex_uid(label, ext_id, properties)`; edge pairing is
-  by `compute_edge_uid(src_uid, dst_uid, type, properties)`. Both keys
+- **The postings of inverted and sparse indexes are not branched, and only primary writes them.** An `IndexManager` comes from `StorageManager::index_manager()` or `rebuild_index_manager()` (which may rewrite a table on a fork too), never from `IndexManager::new` (`check_source_patterns.py`, rule `fresh-construction`): one built by hand did not know that it served a fork. No read on a fork uses them either: sparse search and an `ANY(.. IN ..)` filter scan the fork's rows.
+- **A fork's queue of background index rebuilds is its own**, `catalog/forks/{fork_id}/index_rebuild_state.json`; primary's list stays `index_rebuild_state.json`.
+- **Recall is measured by `crates/uni/tests/common/fork/fork_index_recall_bench.rs`**, on so
+  few rows that Lance searches them exhaustively. It says nothing about recall at 100,000
+  rows and more.
+
+### Diff and promote
+- **Diff identity is content UID, not VID.** `compute_diff` (`crates/uni-fork/src/diff.rs`,
+  driven from `crates/uni/src/api/fork_admin.rs`) pairs vertices by
+  `compute_vertex_uid(label, ext_id, properties)` and edges
+  by `compute_edge_uid(src_uid, dst_uid, type, properties)`. Both
   hash every property, so an edited row has a new UID on the side that
-  edited it. VIDs on `DiffVertex` are informational. Two unrelated
+  edited it. `DiffVertex.vid` is informational. Two unrelated
   forks with overlapping VIDs still pair correctly.
 - **Edited rows pair into `changed` by `(label, ext_id)`, and by id
   only under shared lineage.** `compute_diff_with_lineage` pairs an
@@ -578,67 +851,68 @@ from each phase for deeper context.
   fork's own, reuse ids from the same high-water mark.
   `Uni::shared_lineage` derives the floors from the registry; never
   pass a `SharedLineage` for views that do not descend from one another.
-  A fork created before the marks existed has zero floors (ext_id
-  pairing only).
-- **A fork's label index is a copy of its parent's only when just created.**
-  The parent's `VidLabelsIndex` lacks the vertices the fork flushed and holds
-  the parent's own under the same VIDs. `UniInner::at_fork`, once the fork's
-  recoveries are done, reads again from the fork's branch what either wrote
-  since the fork point (`StorageManager::follow_fork_point`), unless the
-  parent's `vertices` is still at the version the fork was branched at. Without it a reopened fork lost its
-  relationships of undeclared types between labeled vertices.
-- **A tagged fork cannot be dropped.** Lance refuses to delete a branch
-  a tag references, even forced, so `drop_fork` / `drop_fork_cascade`
-  check for tags before `begin_drop` and return `ForkTagged`; nothing is
-  tombstoned. Recovery leaves a Tombstoned fork in place (no
-  `finish_drop`) when any branch delete fails, and logs the blocking
-  tags. Lance tags are dataset-wide: every fork tag operation filters on
-  the tag's branch (`BranchTag::branch`), and new tags are named
-  `fork_{fork_id}_{tag}_{dataset}` while the older `fork_{tag}_{dataset}`
-  is still read.
-- **Promote is atomic across patterns.** `Uni::promote_from_fork`
-  opens one primary transaction, runs every pattern (vertex first,
-  then edge — within-call vertex inserts feed the edge endpoint
-  cache), and commits once. Don't split into per-pattern
-  transactions.
-- **Promote flushes the fork.** `Uni::promote_from_fork` calls
-  `fork.flush().await?` on the fresh fork session it opens.
-  Vertices happen to be visible without flush in practice but
-  edges may not be from a now-dropped earlier session — relying on
-  the asymmetry would silently miss promotion targets.
-- **Schema growth on primary is safe, including property
-  additions.** Adding a new label or edge type on primary does not
-  break existing forks. Adding a *property* to an existing primary
-  label is supported as of issue #249: the DDL widens primary's
-  Lance dataset with `add_columns(NewColumnTransform::AllNulls)`
-  — metadata-only, no data rewrite — and then widens every live
-  fork branch, because a branch is a shallow clone carrying its own
-  schema copy and a read through one that lacks the column fails
-  with `No field named …` from Lance's projection. Dropping and
-  recreating the fork is no longer required.
-  (The previous note here said such an add would "leak to primary or
-  break branch read-merge". The outcome was real but the mechanism
-  named was wrong — the failure is *projection*, not read-merge —
-  and it was a primary-side bug, not a fork limitation: primary
-  wedged too.)
-- **A `NOT NULL` property declared on a populated label or edge type
-  is stored nullable and enforced forward.** Pre-existing rows have no
-  value for it and cannot satisfy the constraint; `SchemaBuilder::property`
-  defaults to `NOT NULL`, so rejecting would break the most common
-  builder call. The column is stored nullable (`PropertyMeta::nullable`)
-  and the declaration is recorded as `PropertyMeta::required_for_writes`;
-  every write check reads `PropertyMeta::required_on_write()`, never
-  `nullable` alone, so every write after the declaration (insert or
-  update) must supply the value. Only a fork's view of a property its
-  parent declared after the fork clears the flag (the fork did not
-  declare it; promote is held to it by primary).
+  A fork without the marks has zero floors (ext_id pairing only).
+- **Diff and promote see schemaless types.** `compute_diff` scans the union of each side's
+  declared labels / edge types and those found in the data
+  (`MATCH (n) RETURN DISTINCT labels(n)`, `MATCH ()-[r]->() RETURN DISTINCT type(r)`);
+  `edges_skipped` counts over the same set.
+- **`UidIndex` is not branch-isolated.** Primary and every fork write UID→VID entries into
+  one dataset, `indexes/uni_id_to_vid/{label}/index.lance`, so `UidIndex::get_vid` returns
+  any registered VID. Resolve a UID to a primary VID only with
+  `batch_resolve_primary_vids` (`crates/uni-fork/src/diff.rs`): it verifies each candidate
+  with `MATCH (n:Label) WHERE id(n) = $vid` on a primary session, and looks up what the
+  index misses by a content scan of the label on primary
+  (`resolve_primary_vids_by_scan`), which reads L0. The scan covers primary's unflushed
+  rows and labels primary has not declared, for which there is no index at all. "No index hit"
+  never means absent, or promote duplicates primary's rows.
+- **Promote runs in one primary transaction.** `Uni::promote_from_fork` opens one, runs every
+  pattern (vertices first: their inserts feed the endpoint cache of the edges) and commits
+  once; a failure on one pattern rolls back all. Do not split it.
+- **Promote flushes the fork session it opens before it scans** (`fork.flush().await?`).
+  Vertices are visible without it, edges committed by an earlier session may not be.
+- **An edge needs both endpoints on primary.** `run_promote` asks what the call
+  inserted or matched (`just_inserted`, `matched`: an updated row's fork UID is not on
+  primary before the commit), then `resolve_endpoints`. A missing endpoint is counted in
+  `edges_skipped_no_endpoint`; give `PromotePattern::label(..)` and
+  `PromotePattern::edge_type(..)` in one call to promote both.
+- **Promote checks its targets before it opens the transaction.** A target is accepted when
+  primary declares it, or when neither side does (the promote sink, `ForkPromoteSink for
+  Transaction`, inserts it schemalessly through crate-private paths; the public
+  `bulk_insert_*` stay strict). One the fork declares and primary lacks is
+  `UniError::LabelNotFound` / `EdgeTypeNotFound`: schemaless rows would lose the
+  declaration. Declare it on primary first.
+- **Values a writer fills in must be in their declared form.** The flush
+  hashes the L0 property map into the content UID it registers, and
+  `compute_vertex_uid` renders a `Vector` as its width but a `List` as its
+  numbers. A path that inserts a property itself (auto-embed, derived
+  columns) must insert `Value::Vector` / a list of `Value::Vector`, not
+  float lists, as `Writer::put_in_declared_form` does for Cypher writes; otherwise the
+  UID never matches the stored row and promote duplicates the vertex and
+  skips edges to it.
+
+### Python bindings of forks
+- **A fork API in Rust has a `Database` / `Session` and an `AsyncDatabase` / `AsyncSession`
+  wrapper** in `bindings/uni-db/src/{sync_api.rs,async_api.rs}` and a stub in
+  `bindings/uni-db/uni_db/__init__.pyi`.
+- **Fork builders return at once; only `.build()` / `.apply()` is awaited**, so that
+  `await session.fork(name).ttl(td).build()` reads as one chain. `AsyncForkBuilder` and
+  `AsyncForkSchemaBuilder` take the wrapped session with `try_lock` and raise a clear
+  error when it is held, instead of blocking.
+- **Typed exception payloads are set with `setattr` after `new_err`** (`exceptions.rs`),
+  since `create_exception!` has no attribute fields (`holder_count`, `children`,
+  `blockers`, `current` / `max`, `name`, `stage`). Do not switch to
+  `#[pyclass(extends=PyException)]`; it does not compose with that hierarchy.
+- **`Uni.in_memory()` returns the database itself.** Fork configuration
+  (`disable_fork_sweeper`, `max_forks`) goes through `Uni.builder()`.
+
+## Catalog changes (DDL): invariants
 - **Every catalog change that alters a label's property set must
-  widen storage before the property enters the live catalog** — not
+  widen storage before the property enters the live catalog**, not
   merely before its own `SchemaManager::save`, because any commit's
   `save_if_dirty` persists a dirty catalog. Storage first,
   catalog second: a Lance column the catalog does not know about is
   invisible and harmless, while a catalog column Lance lacks is a
-  hard read failure — and there is no WAL record for schema DDL, so
+  hard read failure, and there is no WAL record for schema DDL, so
   ordering is the only recovery lever. This is deliberately the
   opposite of the index path's order, which is how an index can end
   up recorded `Online` with no artifact on disk.
@@ -649,7 +923,7 @@ from each phase for deeper context.
   `SchemaDraft`, `widen` gets the draft's `SchemaChangeSet`, the draft
   is saved (CAS), and only then replaces the live catalog. An `Err`
   anywhere leaves the live catalog and `schema_version` untouched, so a
-  later commit's `save_if_dirty` cannot persist half a DDL (#366 K1).
+  later commit's `save_if_dirty` cannot persist half a DDL.
   Validation runs on the draft before any label table is written: a new
   label's backfill runs only after its catalog save, so a refused or
   crashed declaration leaves no orphan `vertices_{label}` table for a later
@@ -664,148 +938,31 @@ from each phase for deeper context.
   (`recover_interrupted_change`). A new place that stores properties by name
   must be added to `property_change::change_tables`. A label and an edge type
   of one name share their properties: handle both, never pick one kind by name
-  (what is declared about a node comes from `Schema::label_properties` /
-  `typing_labels`, not `schema.properties` by the name of a label that may be
-  undeclared)
-  (`StorageManager::property_tables_for`). It is refused while any
+  (`StorageManager::property_tables_for`). What is declared about a node comes from
+  `Schema::label_properties` / `typing_labels`, not from `schema.properties` by the name
+  of a label that may be undeclared. It is refused while any
   fork exists: a branch keeps the columns it was created with. It and a
   restore run in a task of their own (`runtime::attended`): from
   `Caller::begin` on they do not stop for a deadline, a cancel or a dropped
   future. Nothing else may replace the state of the store in its caller's future.
-- A fork's merged view (`with_overlay`) refuses both `transact` and
-  `save`: it shares primary's catalog path, and saving it wrote the
-  fork's view over primary's catalog file (Cypher DDL and index DDL on
-  a forked session did exactly that). The executor refuses index DDL on
-  a forked session up front. Index creation is DDL too:
-  `IndexManager::record_index` transacts a new definition, and applies
-  in place only a build-status update of an index the catalog already
-  records (the flush records those, and must not take the DDL order).
-- **Fork-local index files live under the fork's branch.** Drop
-  and `drop_fork_cascade` clean them up automatically — never
-  special-case index file deletion in the fork drop path.
-- **`UidIndex` registers UIDs from forks too,** which is why every
-  Phase 5 fusion type and every Phase 6/6b promote dedup uses
-  `batch_resolve_primary_vids` rather than raw `UidIndex::get_vid`.
-- **Schemaless edge types are identified by NAME across a fork's
-  lifetime, never by id.** A schemaless id (bit 31 set) comes from the
-  in-memory `SchemalessEdgeTypeRegistry`; a fork's registry lives in its
-  merged schema, which is never saved, and is rebuilt on every open from
-  primary's *current* registry — where the fork's old id may since name
-  a different type. So: (1) `SchemaDelta.added_schemaless_edge_types`
-  records every name the fork interned (written after each fork commit
-  and after the fork's WAL replay, via
-  `ForkScope::record_schemaless_edge_types` →
-  `ForkRegistryHandle::update_schema_overlay`), and `with_overlay`
-  re-interns them, assigning fresh ids; (2) WAL replay
-  (`Writer::remap_replayed_edge_types`) re-derives every replayed edge
-  mutation's type id from the record's type name — `InsertEdge` and
-  `DeleteEdge` both carry `edge_type_name` — on primary too, whose open
-  then saves the catalog if replay interned a name.
-- **Fork candidate datasets include schemaless edge types.**
-  `fork_candidate_dataset_names` lists `deltas_/adjacency_{type}_*` for
-  declared *and* schemaless edge types. A schemaless type's tables left
-  unbranched at fork creation made the fork read primary's live table
-  (post-fork primary edges leaked in) and branch it at primary's
-  current version on the fork's first write.
-- **A label primary declares after a fork was created is migrated at
-  the fork's next open.** The fork's rows of it were written schemalessly
-  into its branch of the main table; once the merged schema declares it,
-  reads go to the label table, which the fork has not branched. A
-  writable open backfills the fork's own branch of each such label table
-  (`migrate_post_fork_labels`, labels with `created_at` at or after the
-  fork's and no fork branch); a read-only view, which cannot write, drops
-  them from its never-saved merged schema and reads them as schemaless
-  (`read_post_fork_labels_schemaless`). Never read such a label through an
-  unbranched label table on a fork.
-- **A reopened fork resumes its version floor from its own snapshot.**
-  `UniInner::at_fork` starts the fork writer at
-  `max(fork_point_version_hwm, fork_latest.version_high_water_mark + 1)`.
-  Starting at the fork point alone let a reopened fork stamp a write at or
-  below a version it had already flushed, so a delete or update of a
-  fork-flushed row lost to the older row (declared and schemaless alike).
-- **A schemaless edge type name is provisional until committed.** The
-  per-row write path interns it into the shared registry (the id is shared
-  at once, so concurrent writers converge), but it is listed and saved only
-  once an edge of its type is committed: a commit's merge, a main-L0 write,
-  WAL replay and `with_overlay` publish it. Never delete a name on
-  rollback (another open transaction may hold its id), and use
-  `SchemalessEdgeTypeRegistry::all_names` where a type a running
-  transaction may still commit must be covered (fork dataset candidates).
-- **A fork's writer gets the Xervo runtime, as primary's does.**
-  `UniInner::at_fork` calls `set_xervo_runtime` on the fork writer before
-  its WAL replay. Without it, fork writes to an auto-embedded label fail
-  with "runtime not configured" while fork reads work.
-- **Values a writer fills in must be in their declared form.** The flush
-  hashes the L0 property map into the content UID it registers, and
-  `compute_vertex_uid` renders a `Vector` as its width but a `List` as its
-  numbers. A path that inserts a property itself (auto-embed, derived
-  columns) must insert `Value::Vector` / a list of `Value::Vector`, not
-  float lists, as `to_declared_form` does for Cypher writes; otherwise the
-  UID never matches the stored row and promote duplicates the vertex and
-  skips edges to it.
 
-## Fork invariants (Phase 2)
-- **Registry edits go through `ForkRegistryHandle`.** Never write `catalog/fork_registry.json`, `catalog/fork_schemas/*`, `catalog/fork_tombstones/*`, or `catalog/forks/{fork_id}/id_allocator.json` directly — the 2PC state machine assumes single-writer access through the handle.
-- **Fork creation must not hold any global lock during `lance_branch::create_branch`.** The registry mutex covers metadata PUTs only. Spec §10 requires fork creation not to block primary.
-- **`lance::Dataset::create_branch` is not idempotent** at the same `parent_version`. Recovery must call `lance_branch::delete_branch` (force-delete wrapper) before re-attempting. Day 1 spike confirmed this contract.
-- **`lance_branch::{create_branch, delete_branch}` alone make and delete branches off main; they pin first and unpin last.** A pin is a Lance tag on main, `fork::pin_name(branch)`, at the version the branch starts from. Version cleanup keeps tagged versions; the branch itself it recognizes only by the path it was made under, as text. A pin that stands at another version is moved only by the pass over existing forks. `create_branch_from` makes none: the ancestor's pin covers its files. Verified by `fork_point_pins` and `lance_branch_retention.rs`.
-- **Old versions are deleted only in `LanceDbBackend::prune_old_versions`**, which skips the table while a branch without a pin may read files of it.
-- **Whoever reads a table's version to branch from it holds `StorageBackend::hold_cleanup` from before that read until the branch exists.** The method has no default body: a wrapper of the backend forwards it.
-- **Listing and deleting refs of a table takes its `RefLocks` lock**: Lance lists the refs and then reads each, and fails on one deleted in between. Making a ref takes none.
-- **Pins for forks of earlier releases are made at the first writable open, before background compaction starts** (`recovery::pin_fork_points`, recorded in `ForkRegistryFile::fork_points_pinned`). Nothing that can clean up may start earlier.
-- **A drop deletes `recovery::branches_to_delete`**, not `ForkInfo::datasets` alone: a crash may leave a branch that was not recorded.
-- **A local path becomes a store's address only through `location::real_dir`** (absolute, links resolved). It must not take effect without the pins: on its own it changes the address of stores opened through a link.
-- **Per-fork allocator** lives at `catalog/forks/{fork_id}/id_allocator.json` and is bootstrapped from primary's in-memory HWM at fork creation. Never let it start at 0 against a non-empty primary — Lance read-merge would shadow the fork's writes.
-- **Per-fork WAL** lives at `wal_forks/{fork_id}/`, NOT under `wal/` — that prefix collides with primary's listing under recursive `ObjectStore::list`. See `crates/uni-store/src/fork/wal.rs` rustdoc.
-- **Same-fork sessions share an `Arc<UniInner>`** via `UniInner.fork_inners` (cached as `Weak`). A commit on one session is immediately visible to siblings — preserve this when refactoring `ForkBuilder::build` or `Uni::drop_fork`.
-- **`Uni::drop_fork` must check `inflight_tx_count` before `begin_drop`.** The registry transition to Tombstoned cannot be cleanly rolled back; surfacing `ForkInflightTx` early is the contract. The counter is on `UniInner` and paired with `Transaction::new` / `Transaction::drop` (incremented and decremented unconditionally).
-- **On-the-fly fork dataset creation must keep main empty.** `BranchedBackend::ensure_branch_for_new` materializes an empty parent on `main`, branches from it, then writes the actual batches to the branch. Calling `create_dataset_then_branch` directly with the batches would leak fork data into primary's view.
-- **Forks are not compacted.** Long-lived heavy-write forks should be `drop_fork`-and-recreate. The `uni_fork_l1_flushes` gauge plus `fork_fragment_warn_threshold` warn surface the risk operationally.
-- **Fork-local schema additions go through `Session::fork_schema()`.** Never call `SchemaManager::save()` from a fork code path — the fork's `SchemaManager` shares primary's `path` and `store` (per `with_overlay`'s implementation), so a `save()` would overwrite primary's `catalog/schema.json` with the fork's merged view. Persistence for fork-local additions goes via `catalog/fork_schemas/{fork_id}.json` through `ForkRegistryHandle::update_schema_overlay`.
-- **`StorageManager::at_fork_with_schema` must receive the merged schema.** `at_fork` (no-schema variant) clones primary's `schema_manager` into the fork's storage, which means `uni-query`'s strict-schema check sees primary's view, not the fork's. Always use `at_fork_with_schema(scope, merged_schema)` from `UniInner::at_fork` so the fork's storage and its `UniInner` share the same `Arc<SchemaManager>` and a fork-local `add_label` is visible to subsequent writes.
+## Rules of the source guard
+`scripts/ci/check_source_patterns.py` runs without a build; its docstring explains every
+rule. Those that no section above names:
 
-## Fork invariants (Phase 6b — diff & promote)
-- **Diff identity is content-addressed UID, not VID.** `compute_diff` in `crates/uni-fork/src/diff.rs` (driven from `crates/uni/src/api/fork_admin.rs`) buckets vertex rows by `compute_vertex_uid(label, ext_id, properties)` and edge rows by `compute_edge_uid(src_uid, dst_uid, type, properties)` — siblings off the same parent and totally unrelated forks compare correctly even when VIDs collide. `DiffVertex.vid` survives as an informational `Option<Vid>`; never pair on it outside a `SharedLineage` (ids pair only below the fork-point marks, and only when one side is the other's ancestor — see the current-invariants block).
-- **Promote runs inside one primary transaction.** `Uni::promote_from_fork` opens a single `Session::tx()` against primary, runs every pattern, and commits at the end. Partial-failure semantics inherit from the underlying tx — a failure on pattern N rolls back patterns 1..N-1. Don't refactor into per-pattern transactions without preserving that atomicity.
-- **Promote dedup covers unflushed primary rows.** `batch_resolve_primary_vids` resolves through the flushed UidIndex, then looks up the UIDs it missed by a content scan of the label on primary (`resolve_primary_vids_by_scan`), which reads L0. Without the scan, a vertex primary committed after the fork point but has not flushed is promoted again as a duplicate.
-- **Edge endpoints must exist on primary at edge-promote time.** `run_promote` checks the `just_inserted` cache (vertices added earlier in the same call) before falling back to `batch_resolve_primary_vids` (`crates/uni-fork/src/diff.rs`) (UidIndex + Cypher MATCH-by-VID verify on primary). Fork-only endpoints surface as `edges_skipped_no_endpoint`; mix `PromotePattern::label(...)` and `PromotePattern::edge_type(...)` in one call to promote endpoints together with their edges.
-- **The shared `UidIndex` is not branch-isolated.** Both primary and the fork write UID→VID entries into the same Lance dataset under `indexes/uni_id_to_vid/{label}/index.lance`. `get_vid` returns *any* registered VID (fork or primary), so always verify via `MATCH (n:Label) WHERE id(n) = $vid` on a primary session before treating the result as a primary endpoint. The helper `batch_resolve_primary_vids` (`crates/uni-fork/src/diff.rs`) does this round-trip; route every primary UID lookup through it.
-- **Promote flushes the fork before scanning.** `Uni::promote_from_fork` calls `fork.flush().await?` immediately after opening the fresh fork session. Without this, edges committed via a now-dropped earlier fork session aren't visible to the new session's read path. Vertices happen to be visible without flush in practice, but edges depend on it — relying on that asymmetry would silently miss edge promotion targets.
-- **Diff and promote see schemaless types.** `compute_diff` scans the union of each side's declared labels/edge types and those discovered in data (`MATCH (n) RETURN DISTINCT labels(n)`, `MATCH ()-[r]->() RETURN DISTINCT type(r)`); `edges_skipped` counts over the same set. Note `MATCH (n) UNWIND labels(n) AS l …` returns no rows today — use the `RETURN DISTINCT labels(n)` form.
-- **Promote's gate runs before opening the tx.** A target is accepted when declared on primary, or undeclared on both sides (schemaless — the promote sink, `ForkPromoteSink for Transaction`, inserts it schemalessly through crate-private paths; the public `bulk_insert_*` stay strict). A label / edge type the fork *declared* in its overlay but primary lacks is refused with `UniError::LabelNotFound` / `EdgeTypeNotFound`, since promoting it schemalessly would silently drop the declaration: `db.schema().label(...).apply()` it on primary first.
-
-## Fork invariants (Phase 5b — vector + FTS fork-local fusion)
-- **Per-branch vector + FTS index builds use Lance's native API.** Confirmed by the Phase 5b spike (`crates/uni-store/src/backend/lance_branch.rs::tests::phase5b_spike_per_branch_vector`): `Dataset::create_index` against a branch-checked-out dataset writes a branch-local vector index — main sees zero, branch sees one. Same pattern as Phase 5a's scalar BTree spike. FTS uses the same `IndexType::Inverted` path as primary's `IndexManager::create_fts_index` (with `InvertedIndexParams::default` — `ScalarIndexParams::for_builtin(Inverted)` is missing the required `base_tokenizer` field and will fail).
-- **`BranchedBackend::vector_search` and `full_text_search` route through the fork's branch when one exists.** Phase 5b lifted the Phase 1 stub. `lance_branch::vector_search_on_branch` and `full_text_search_on_branch` open the branch and call Lance's native nearest-K / FTS — the `base_paths` chain on the branch surfaces both fork-local and parent-inherited rows in one scan, giving fused results. When the fork has no branch for the table (label never written through the fork), the BranchedBackend falls back to primary's path.
-- **`FilterExpr` pushdown is dropped on the branch path.** Phase 5b's MVP doesn't push predicates through to `lance::Dataset::scan`; the caller above re-applies. Tighten in a 5b-followup if filter pushdown shows up in benchmarks.
-- **Phase 5b doesn't add bespoke `FusedVectorSearchExec` / `FusedFullTextSearchExec` operators.** Lance's per-branch reads via `base_paths` are sufficient for the MVP. The runtime fusion happens at the `BranchedBackend` layer; bespoke physical operators are reserved for the case where recall benchmarks demand an explicit two-side merge with exact rerank.
-- **Planner emission for vector/FTS uses `LogicalPlan::FusedIndexScanWrapped`** — a thin wrapper variant that carries `Box<LogicalPlan>` for the original operator (`VectorKnn` or a `ProcedureCall` to `uni.vector.query` / `uni.fts.query`) plus a `kind: FusionKind`. The physical planner unwraps and recurses on `inner`; runtime behavior is identical to the unwrapped node. The wrap is purely for explain-plan and runtime-stats observability so users can see that fusion is engaged. **The CALL-style invocations land as `ProcedureCall` not `VectorKnn`** — the rewrite in `planner.rs::procedure_call_fusion_kind` matches by procedure name and the shape of the first two arguments.
-- **Recall is measured at `crates/uni/tests/common/fork/fork_index_recall_bench.rs`.** Phase 5b's MVP test (n=1000+100, q=20, K=10) shows recall@10 = 1.000 because Lance falls back to brute-force on small datasets. For spec §8.2's 95% recall@K target on N=100k+ items, write a Criterion bench at `crates/uni/benches/fork_index.rs` and capture in `compliance_reports/fork_index_<date>.md` — the test scaffold is the on-ramp.
-
-## Fork invariants (Phase 5a-impl — fork-local index fusion)
-- **Fork-local index files live under the fork's branch directory.** Confirmed by the Phase 5a spike (`crates/uni-store/src/backend/lance_branch.rs::tests::phase5a_spike_per_branch_index`): Lance writes index files branch-locally when `create_index_builder` runs against a branch-checked-out dataset. `drop_fork`/`drop_fork_cascade` cleans them up automatically — never special-case index file deletion in the fork drop path.
-- **`ForkScope.fork_local_indexes` is registered ONLY after a successful build.** The `IndexRebuildManager`-style auto-builder and the manual `Session::build_fork_local_index` trigger both call `scope.register_fork_local_index` only on success; a failed build leaves the registry untouched so the trigger fires again on the next tick.
-- **`VidUid` fork-local "index" is a planner marker, not a Lance file.** Lance's `base_paths` chain on the fork's branch already provides fork-first lookup semantics. The registry entry tells the planner to emit `FusedIndexScan { kind: VidUidForkFirst }`; no on-disk artifact is written. Don't add Lance build code for VidUid.
-- **The planner emits `FusedIndexScan` only when the active session is forked AND `StorageManager::fork_index_exists(label, column)` returns `Some(_)`.** The rewrite happens in `uni_query::rewrite_for_fork_fusion`, called once after `planner.plan(ast)` at every query call site in `crates/uni/src/api/impl_query.rs`. Anywhere else in the codebase that constructs a logical plan from Cypher must apply the same rewrite — otherwise fork-local indexes silently won't fuse.
-- **Phase 5a-impl decays `FusedIndexScan` to `Scan` in the physical planner.** This is intentional: Lance's per-branch index reads via `base_paths` produce correct fused results without bespoke physical operators. Phase 5b kept the decay: it added no bespoke physical operators (see the Phase 5b block).
-- **The auto-builder (`crates/uni-fork/src/maintenance.rs`, driven from `crates/uni/src/api/fork_maintenance.rs`) only builds `ScalarBtree` for now.** `Sorted` and `VidUid` are explicit-only (manual trigger) — the auto-builder doesn't know if the user wants ORDER BY semantics or fork-first lookup semantics on a given column. Tests that need those kinds use `Session::build_fork_local_index` directly.
-- **`ForkScope.fragment_counts` is in-memory only.** A process restart resets it to 0, and the trigger re-fires on the next flush. Don't try to persist it — Lance's per-fragment row counts on disk are the ground truth; the in-memory counter is a flush-time accumulator that drives the *trigger heuristic*, not the build itself.
-
-## Fork invariants (Phase 4b — Python bindings)
-- **Cross-language symmetry contract.** Any new fork API added to the Rust surface must land matching `Database` *and* `AsyncDatabase` (or `Session`/`AsyncSession`) wrappers in `bindings/uni-db/src/{sync_api.rs,async_api.rs}` plus a stub in `bindings/uni-db/uni_db/__init__.pyi`. The Phase 4b binding pairs are the template — sync calls `get_runtime().block_on(...)`, async wraps `future_into_py(...)`.
-- **Fork builders return synchronously from the Python facade — only `.build()` / `.apply()` is awaitable.** This keeps the `await session.fork(name).ttl(td).build()` chain ergonomic; rebuilding the chain through awaitable factory methods (`(await session.fork(name)).build()`) confused early test users. `AsyncForkBuilder` / `AsyncForkSchemaBuilder` rely on `tokio::sync::Mutex::try_lock` to grab the wrapped session synchronously — surface a clear error if the lock is held instead of blocking.
-- **Typed exception payloads use `setattr` after `create_exception!`.** PyO3's `create_exception!` macro doesn't support attribute fields; the pattern in `exceptions.rs` is to construct via `new_err(msg)` then `Python::attach(|py| err.value(py).setattr(...))` to attach typed payloads (`holder_count`, `children`, `blockers`, `current`/`max`, `name`, `stage`). Don't switch to `#[pyclass(extends=PyException)]` — it doesn't compose with the existing `create_exception!`-based hierarchy.
-- **`Uni.in_memory()` returns the database directly; use `Uni.builder()` for config.** Tests and examples that need fork-config kwargs (`disable_fork_sweeper`, `max_forks`, etc.) must go through the builder — `in_memory()` skips the config plumbing.
-
-## Fork invariants (Phase 4a — lifecycle & admin)
-- **`UniConfig::disable_fork_sweeper` must be `true` in tests that race against TTL.** The sweeper runs every `fork_sweeper_interval` (default 60s) and calls `drop_fork_cascade` on any fork whose `ttl_expires_at` is in the past. Tests that don't disable the sweeper *and* set short intervals will produce flakes when timing slips. The Phase 4a TTL tests (`fork_ttl.rs`) intentionally exercise the sweeper end-to-end and use the multi-threaded tokio flavor so the sweeper makes progress.
-- **`Uni::tag_fork` writes Lance tags namespaced `fork_{fork_id}_{tag}_{dataset}`** (earlier releases wrote `fork_{tag}_{dataset}`, which is still read). It flushes the fork first and errors at stage `tag` when the fork has no branched datasets. Each tag pins the fork branch's version at that point; subsequent fork writes do not move the tag. Tagged refs survive Lance compaction's GC sweep. A tagged branch cannot be deleted, so `drop_fork` refuses a tagged fork with `ForkTagged` before tombstoning: untag first. Never strip the namespace prefix when listing user-visible tags; `Uni::list_fork_tags` already does this.
-- **`max_forks` budget counts Active + Pending + Tombstoned.** Tombstoned forks still hold branch state on disk until recovery completes, so counting them prevents create/drop churn from slipping past the cap.
-- **Cancellation: forked sessions hold `parent_token.child_token()` — never rebuild the token from scratch in a forked-session code path.** Cancelling the parent cascades to children; cancelling a child does not affect the parent. `Session::cancel()` cancels the currently-held token and replaces it with a fresh one — to observe propagation in tests, capture token clones BEFORE calling cancel.
-- **`StorageManager::pinned()` now preserves `fork_scope`.** Phase 4a lifted the Phase 1 debug_assert that forbade pin+fork. A pinned forked session reads through both the fork's branches (`fork_scope`) and at the pinned version (`pinned_snapshot`); writes are gated by `Session::is_pinned` at the API layer.
-
-## Fork invariants (Phase 3 — nested forks)
-- **`drop_fork` refuses parents with children.** Use `drop_fork_cascade(name)` to remove the whole subtree; that path pre-validates every node for `ForkInUse`/`ForkInflightTx` *before* tombstoning anything so a partial cascade never leaves orphans.
-- **Nested fork branch lineage runs through `create_branch_from`, not `create_branch`.** When the parent is a forked session, `build_datasets_for_fork` reads the parent branch's version with `current_version_on_branch` and creates the child branch with `create_branch_from(uri, child, parent_branch, version)` so Lance's `base_paths` chains `child → parent_branch → main`. Never branch a nested child off main when the parent has a branch — the child would skip the parent's writes and lose snapshot isolation against post-creation parent writes.
-- **`create_fork_2pc` auto-flushes the parent fork's L0.** A nested child branches off the parent's Lance tip; if the parent's writes are still buffered in L0, the child sees a stale view. The flush is inside the create path, *before* `current_version_on_branch` reads the parent branch's tip. Don't remove this without an equivalent guarantee elsewhere.
-- **Schema overlay composition is implicit through chained `at_fork`.** `SchemaManager::with_overlay` clones the *current* manager into a new merged snapshot, so nesting at_fork onto a fork-scoped UniInner produces `primary ⊕ parent_overlay ⊕ child_overlay` for free. `SchemaDelta::merge_atop` is available as a primitive but is not on this hot path.
+| Rule | What it refuses |
+|---|---|
+| `binding-lock` | a blocking `Mutex` field in `bindings/uni-db/src` outside `shared.rs`: held while the interpreter lock is released, it deadlocks. Use `Shared<T>` |
+| `binding-future` | an async call made with `pyo3_async_runtimes::tokio::future_into_py`: the interpreter's exit does not wait for its threads, and crashes. Use `crate::completion::future_into_py` |
+| `cancel-lock` | `cancel`, `cancellation_token` or `__aexit__` of the async session and transaction waiting for a lock before they have cancelled |
+| `exhaustive-match` | a function of `scripts/ci/exhaustive_fns.txt` that is gone or lost its `#[deny(clippy::wildcard_enum_match_arm)]` |
+| `failpoint-registry` | a `fail_point!` / `fail::eval` name missing from `crates/uni/tests/common/fault_model/failpoints.txt`, and a listed name no source has |
+| `name-lookup` | a label or type looked up in the schema's maps directly, or compared without its case (see Names) |
+| `notify-order` | `.notified()` without `.enable()` in a file that calls `notify_waiters`: a wake-up in between is lost |
+| `ogm-state` | the state an OGM session keeps of an entity written outside `_core.py` and `base.py` |
+| `plugin-scope` | the plugin task-locals installed or read except through `uni_query::PluginContext` and `resolve_plugin_in_scope` |
+| `pyclass-borrow` | `.borrow()` of a Python object, or a `&mut self` method that releases the interpreter lock, in `bindings/uni-db/src` |
+| `query-text` | statement or filter text built from values: hand-written escaping, `FilterExpr::Raw`, a `format!` of a statement. Use `uni_common::cypher_text` |
+| `raw-seconds` | `Duration::from_secs_f64` in `bindings/uni-db/src`, which panics on a negative or huge value. Use `duration_from_seconds` |
+| `statement-thread` | a bare thread or task spawned by code that runs statements: it loses the principal, the session's plugins and the CRDT read mode. Use `StatementScope::on_thread` |
+| `text-classifier` | `fn .._from_message(..)`: a typed error is never parsed back from its text. Keep it as the source (`uni_common::carry`) |

@@ -168,34 +168,29 @@ fn create_test_schema_with_label(label: &str, label_id: u16) -> Schema {
     schema
 }
 
+/// The comparison used to leave the predicate for a lookup that nothing did.
 #[test]
-fn test_index_aware_uid_extraction() {
-    // Test that _uid = 'valid_base32' is recognized
-    // Note: We can't test actual UID lookup without a valid Base32Lower multibase string
-    // but we can verify the pattern detection
-
+fn a_comparison_with_a_valid_uid_stays_in_the_predicate() {
     let schema = create_test_schema_with_label("Person", 1);
+    let uid = uni_common::core::id::UniId::from_bytes([7; 32]).to_multibase();
+    for value in [uid, "not-a-valid-uid".to_string()] {
+        let expr = Expr::BinaryOp {
+            left: Box::new(Expr::Property(
+                Box::new(Expr::Variable("n".to_string())),
+                "_uid".to_string(),
+            )),
+            op: BinaryOp::Eq,
+            right: Box::new(Expr::Literal(CypherLiteral::String(value.clone()))),
+        };
 
-    // Create a predicate: n._uid = 'invalid_format'
-    // This should NOT be extracted (invalid UID format)
-    let expr = Expr::BinaryOp {
-        left: Box::new(Expr::Property(
-            Box::new(Expr::Variable("n".to_string())),
-            "_uid".to_string(),
-        )),
-        op: BinaryOp::Eq,
-        right: Box::new(Expr::Literal(CypherLiteral::String(
-            "not-a-valid-uid".to_string(),
-        ))),
-    };
+        let strategy = IndexAwareAnalyzer::new(&schema).analyze(&expr, "n", 1);
 
-    let analyzer = IndexAwareAnalyzer::new(&schema);
-    let strategy = analyzer.analyze(&expr, "n", 1);
-
-    // Invalid UID should not be extracted
-    assert!(strategy.uid_lookup.is_none());
-    // Should become residual since _uid column doesn't exist in Lance
-    assert!(!strategy.residual.is_empty() || !strategy.lance_predicates.is_empty());
+        assert_eq!(
+            strategy.residual.len() + strategy.lance_predicates.len(),
+            1,
+            "{value}"
+        );
+    }
 }
 
 #[test]

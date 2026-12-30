@@ -9,6 +9,7 @@
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::Algorithm;
 use crate::algo::interrupt::checkpoint;
+use crate::algo::notices::unsettled;
 use uni_common::core::id::Vid;
 
 pub struct KatzCentrality;
@@ -57,6 +58,7 @@ impl Algorithm for KatzCentrality {
         let mut x = vec![config.beta; n]; // Start with beta
         let mut next_x = vec![0.0; n];
         let mut iterations = 0;
+        let mut settled = false;
 
         for iter in 0..config.max_iterations {
             checkpoint();
@@ -92,8 +94,12 @@ impl Algorithm for KatzCentrality {
             x.copy_from_slice(&next_x);
 
             if diff < config.tolerance {
+                settled = true;
                 break;
             }
+        }
+        if !settled {
+            unsettled(iterations, config.tolerance);
         }
 
         let scores = x

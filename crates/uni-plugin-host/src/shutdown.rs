@@ -285,7 +285,7 @@ impl ShutdownHandle {
     /// Returns the number of tasks still running when it returned.
     pub fn shutdown_and_wait_blocking(&self, timeout: Duration) -> usize {
         self.shutdown_blocking();
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = std::time::Instant::now() + uni_common::deadline::bounded_wait(timeout);
         loop {
             let live = self.live_task_count();
             if live == 0 || std::time::Instant::now() >= deadline {

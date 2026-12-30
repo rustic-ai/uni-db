@@ -12,11 +12,11 @@ Teams run vulnerability scanners (Qualys, Nessus, Tenable) on a schedule, export
 
 ## With Uni and Locy
 
-Declarative rules define what "compliant" and "non-compliant" mean: a service that is internet-reachable through its dependency chain and carries a high-severity vulnerability is a gap. The rules combine transitive exposure (a service reachable from the internet directly or via the services it depends on) with a severity threshold, then materialize every gap as a concrete finding with a remediation action. The output is a list of non-compliant services, each derived from the same rule set rather than assembled from disconnected spreadsheets.
+Declarative rules define what "compliant" and "non-compliant" mean: a service that is internet-reachable through its dependency chain and carries a high-severity vulnerability is a gap. The rules combine transitive exposure (a service reachable from the internet directly or via the services it depends on) with a severity threshold, then materialize every gap as a concrete finding with a remediation action. The output is a list of non-compliant services in order of severity, each derived from the same rule set rather than assembled from disconnected spreadsheets.
 
 ## What You'll See
 
-- A remediation list of non-compliant services, each with a concrete remediation action
+- A prioritized remediation list of non-compliant services, highest vulnerability score first, each with a concrete remediation action
 - Automated gap detection combining transitive internet exposure with a vulnerability-severity threshold
 - Services that are vulnerable but not internet-reachable correctly excluded, so the team fixes what is actually exposed
 

@@ -9,6 +9,7 @@
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::{Algorithm, Scc, SccConfig, on_growing_stack};
 use crate::algo::interrupt::checkpoint;
+use crate::algo::notices::notice;
 use std::collections::{HashMap, HashSet};
 use uni_common::core::id::Vid;
 
@@ -44,155 +45,214 @@ impl Algorithm for ElementaryCircuits {
     }
 
     fn run(graph: &GraphProjection, config: Self::Config) -> Self::Result {
-        // 1. Decompose into SCCs
-        // We only care about SCCs with size > 1 or self-loop.
-        let scc_res = Scc::run(graph, SccConfig::default());
-
-        let mut scc_map: HashMap<u64, Vec<u32>> = HashMap::new();
-        let mut component = vec![0u64; graph.vertex_count()];
-        for (vid, cid) in scc_res.components {
-            if let Some(slot) = graph.to_slot(vid) {
-                scc_map.entry(cid).or_default().push(slot);
-                component[slot as usize] = cid;
-            }
-        }
-
-        let mut cycles = Vec::new();
-        let mut count = 0;
-
-        for (&cid, nodes) in &scc_map {
-            if nodes.len() < 2 {
-                // Check self loop
-                if nodes.len() == 1 {
-                    let u = nodes[0];
-                    if graph.out_neighbors(u).contains(&u) && config.min_length <= 1 {
-                        cycles.push(vec![graph.to_vid(u)]);
-                        count += 1;
-                    }
-                }
-                continue;
-            }
-
-            if count >= config.limit {
-                break;
-            }
-
-            // Run Johnson's on this SCC
-            // Subgraph induced by `nodes`.
-            // We need mapping from global slot to local index 0..sub_n
-            // Or just work with global slots but filtered.
-
-            // To properly implement Johnson, we need to order nodes.
-            let mut scc_nodes = nodes.clone();
-            scc_nodes.sort(); // Process in order
-
-            for &start_node in &scc_nodes {
-                if count >= config.limit {
+        let mut search = Search::new(graph, &config);
+        // Every circuit is in one strongly connected component. They are taken
+        // in the order of their least slots, so that a cut answer is the same
+        // each time.
+        for nodes in &components(graph, &mut search.component) {
+            search.enter(nodes);
+            // The circuits whose least node is `start`: those through it and
+            // nodes above it.
+            for &start in nodes {
+                if search.is_done() {
                     break;
                 }
-
-                // DFS state
-                let mut stack = Vec::new();
-                let mut blocked = HashSet::new();
-                let mut block_map: HashMap<u32, HashSet<u32>> = HashMap::new();
-
-                let mut ctx = CircuitCtx {
-                    graph,
-                    component: &component,
-                    scc: cid,
-                    stack: &mut stack,
-                    blocked: &mut blocked,
-                    block_map: &mut block_map,
-                    cycles: &mut cycles,
-                    config: &config,
-                    count: &mut count,
-                };
-
-                circuit(start_node, start_node, &mut ctx);
-            }
-        }
-
-        ElementaryCircuitsResult { cycles }
-    }
-}
-
-struct CircuitCtx<'a> {
-    graph: &'a GraphProjection,
-    /// The strongly connected component of every slot.
-    component: &'a [u64],
-    /// The component being searched.
-    scc: u64,
-    stack: &'a mut Vec<Vid>,
-    blocked: &'a mut HashSet<u32>,
-    block_map: &'a mut HashMap<u32, HashSet<u32>>,
-    cycles: &'a mut Vec<Vec<Vid>>,
-    config: &'a ElementaryCircuitsConfig,
-    count: &'a mut usize,
-}
-
-impl CircuitCtx<'_> {
-    /// Whether `v` is in the subgraph searched from `start_node`: the slots of
-    /// this component from `start_node` up.
-    fn contains(&self, v: u32, start_node: u32) -> bool {
-        v >= start_node && self.component[v as usize] == self.scc
-    }
-}
-
-fn circuit(u: u32, start_node: u32, ctx: &mut CircuitCtx) -> bool {
-    checkpoint();
-    if *ctx.count >= ctx.config.limit {
-        return false;
-    }
-
-    let vid = ctx.graph.to_vid(u);
-    ctx.stack.push(vid);
-    ctx.blocked.insert(u);
-    let mut found = false;
-    // Tracks whether a valid neighbor went unexplored SOLELY because the
-    // `max_length` depth bound was hit. In depth-bounded Johnson's algorithm,
-    // a node reached only via a too-deep path has not been proven to lack an
-    // in-budget cycle, so it must not stay blocked — otherwise a shorter cycle
-    // reaching it via a different route is silently missed. Unblocking is always
-    // safe (it only costs extra work), whereas over-blocking loses cycles.
-    let mut truncated = false;
-
-    // Neighbors in SCC
-    for &v in ctx.graph.out_neighbors(u) {
-        if !ctx.contains(v, start_node) {
-            continue;
-        }
-
-        if v == start_node {
-            if ctx.stack.len() >= ctx.config.min_length && ctx.stack.len() <= ctx.config.max_length
-            {
-                ctx.cycles.push(ctx.stack.clone());
-                *ctx.count += 1;
-                found = true;
-            }
-        } else if !ctx.blocked.contains(&v) {
-            if ctx.stack.len() < ctx.config.max_length {
-                if on_growing_stack(|| circuit(v, start_node, ctx)) {
-                    found = true;
+                if search.rest[start as usize] {
+                    search.circuit(start, start);
+                    search.blocked.clear();
+                    search.block_map.clear();
+                    search.leave_out(start);
                 }
-            } else {
-                // Could not descend into `v` only because of the depth bound.
-                truncated = true;
+            }
+        }
+        search.finish()
+    }
+}
+
+/// The nodes of each strongly connected component in ascending order, the
+/// components by their least node. `of` gets every slot's index in the result.
+fn components(graph: &GraphProjection, of: &mut [usize]) -> Vec<Vec<u32>> {
+    let mut ids = vec![0u64; graph.vertex_count()];
+    for (vid, id) in Scc::run(graph, SccConfig::default()).components {
+        if let Some(slot) = graph.to_slot(vid) {
+            ids[slot as usize] = id;
+        }
+    }
+    let mut nodes: Vec<Vec<u32>> = Vec::new();
+    let mut index_of: HashMap<u64, usize> = HashMap::new();
+    for (slot, id) in (0u32..).zip(ids) {
+        let next = nodes.len();
+        let index = *index_of.entry(id).or_insert(next);
+        if index == next {
+            nodes.push(Vec::new());
+        }
+        nodes[index].push(slot);
+        of[slot as usize] = index;
+    }
+    nodes
+}
+
+struct Search<'a> {
+    graph: &'a GraphProjection,
+    config: &'a ElementaryCircuitsConfig,
+    /// One more than `limit`, which shows that there are more.
+    wanted: usize,
+    cycles: Vec<Vec<Vid>>,
+    /// Whether `max_length` ended a way that could have gone on.
+    cut_by_length: bool,
+    /// The strongly connected component of every slot.
+    component: Vec<usize>,
+    /// Whether a slot is part of what is still searched.
+    rest: Vec<bool>,
+    /// How many edges of that part lead to a slot.
+    incoming: Vec<u32>,
+    stack: Vec<Vid>,
+    blocked: HashSet<u32>,
+    block_map: HashMap<u32, HashSet<u32>>,
+}
+
+impl<'a> Search<'a> {
+    fn new(graph: &'a GraphProjection, config: &'a ElementaryCircuitsConfig) -> Self {
+        let n = graph.vertex_count();
+        Self {
+            graph,
+            config,
+            wanted: config.limit.saturating_add(1),
+            cycles: Vec::new(),
+            cut_by_length: false,
+            component: vec![0; n],
+            rest: vec![false; n],
+            incoming: vec![0; n],
+            stack: Vec::new(),
+            blocked: HashSet::new(),
+            block_map: HashMap::new(),
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.cycles.len() >= self.wanted
+    }
+
+    /// Makes the component of `nodes` the part that is searched.
+    fn enter(&mut self, nodes: &[u32]) {
+        for &u in nodes {
+            self.rest[u as usize] = true;
+            for &v in self.graph.out_neighbors(u) {
+                if self.component[v as usize] == self.component[u as usize] {
+                    self.incoming[v as usize] += 1;
+                }
+            }
+        }
+        // A node alone, without an edge to itself.
+        if let [only] = *nodes
+            && self.incoming[only as usize] == 0
+        {
+            self.rest[only as usize] = false;
+        }
+    }
+
+    /// Takes `u` out of the part that is searched, and with it every node that
+    /// no edge leads to any more. Such a node is on no circuit; without this,
+    /// each node of a long ring would be a start whose way ends in nothing.
+    fn leave_out(&mut self, u: u32) {
+        self.rest[u as usize] = false;
+        let mut pending = vec![u];
+        while let Some(u) = pending.pop() {
+            for &v in self.graph.out_neighbors(u) {
+                if !self.contains(v, u) {
+                    continue;
+                }
+                self.incoming[v as usize] -= 1;
+                if self.incoming[v as usize] == 0 {
+                    self.rest[v as usize] = false;
+                    pending.push(v);
+                }
             }
         }
     }
 
-    if found || truncated {
-        unblock(u, ctx.blocked, ctx.block_map);
-    } else {
-        for &v in ctx.graph.out_neighbors(u) {
-            if ctx.contains(v, start_node) {
-                ctx.block_map.entry(v).or_default().insert(u);
-            }
-        }
+    /// Whether `v` is in the part that is searched, which `from` is or was in.
+    fn contains(&self, v: u32, from: u32) -> bool {
+        self.rest[v as usize] && self.component[v as usize] == self.component[from as usize]
     }
 
-    ctx.stack.pop();
-    found
+    /// Follows every way on from `u`, the last node of the stack once pushed,
+    /// and keeps the circuits that end at `start`.
+    ///
+    /// Returns whether another way may still pass through `u`: a circuit was
+    /// found from here, whatever its length, or `max_length` ended a way
+    /// before it could show that there is none. The second matters to every
+    /// node on the way: one that stays blocked hides a shorter circuit through
+    /// it.
+    fn circuit(&mut self, u: u32, start: u32) -> bool {
+        checkpoint();
+        if self.is_done() {
+            return false;
+        }
+        self.stack.push(self.graph.to_vid(u));
+        self.blocked.insert(u);
+        let mut open = false;
+
+        let graph = self.graph;
+        for &v in graph.out_neighbors(u) {
+            if !self.contains(v, start) {
+                continue;
+            }
+            if v == start {
+                open = true;
+                let length = self.stack.len();
+                if (self.config.min_length..=self.config.max_length).contains(&length)
+                    && !self.is_done()
+                {
+                    self.cycles.push(self.stack.clone());
+                }
+            } else if !self.blocked.contains(&v) {
+                if self.stack.len() < self.config.max_length {
+                    open |= on_growing_stack(|| self.circuit(v, start));
+                } else {
+                    self.cut_by_length = true;
+                    open = true;
+                }
+            }
+        }
+
+        if open {
+            unblock(u, &mut self.blocked, &mut self.block_map);
+        } else {
+            for &v in graph.out_neighbors(u) {
+                if self.contains(v, start) {
+                    self.block_map.entry(v).or_default().insert(u);
+                }
+            }
+        }
+        self.stack.pop();
+        open
+    }
+
+    /// The circuits, with a notice of what cut them.
+    fn finish(mut self) -> ElementaryCircuitsResult {
+        let ElementaryCircuitsConfig {
+            min_length: _,
+            max_length,
+            limit,
+        } = *self.config;
+        if self.cycles.len() > limit {
+            self.cycles.truncate(limit);
+            notice(|| {
+                format!("there are more circuits than the {limit} returned; raise limit for more")
+            });
+        } else if self.cut_by_length {
+            notice(|| {
+                format!(
+                    "circuits of more than {max_length} nodes were not searched for; \
+                     raise maxLength to find them"
+                )
+            });
+        }
+        ElementaryCircuitsResult {
+            cycles: self.cycles,
+        }
+    }
 }
 
 fn unblock(u: u32, blocked: &mut HashSet<u32>, block_map: &mut HashMap<u32, HashSet<u32>>) {

@@ -1,10 +1,13 @@
 #!/bin/bash
 set -e
 
+# The paths below are relative to the repository root.
+cd "$(dirname "$0")/../.."
+
 # Ensure dependencies
-if ! python3 -c "import faker" &> /dev/null; then
+if ! python3 -c "import faker, numpy" &> /dev/null; then
     echo "Installing python dependencies..."
-    pip install faker numpy
+    python3 -m pip install faker numpy
 fi
 
 # 1. Generate Data
@@ -14,29 +17,27 @@ echo "Generating synthetic data..."
 
 # 2. Build Uni
 echo "Building Uni..."
-cargo build --release
+cargo build --release -p uni-cli
+UNI="${CARGO_TARGET_DIR:-target}/release/uni"
 
 # 3. Import Data
 echo "Importing data..."
 rm -rf demos/demo01/storage
-./target/release/uni import semantic-scholar \
+"$UNI" import semantic-scholar \
   --papers demos/demo01/data/papers.jsonl \
   --citations demos/demo01/data/citations.jsonl \
-  --output demos/demo01
+  --output demos/demo01/storage
 
 # 4. Run Queries
 echo "Running Queries..."
 
 echo "--- Query 1: Find Seed Paper ---"
-./target/release/uni query "MATCH (p:Paper) WHERE p.title = 'Attention Is All You Need' RETURN p.title, p.year" --path demos/demo01
+"$UNI" query "MATCH (p:Paper) WHERE p.title = 'Attention Is All You Need' RETURN p.title, p.year" --path demos/demo01/storage
 
 echo "--- Query 2: Structural Search (Papers cited by Seed) ---"
-./target/release/uni query "MATCH (seed:Paper)-[:CITES]->(cited:Paper) WHERE seed.title = 'Attention Is All You Need' RETURN cited.title, cited.year LIMIT 5" --path demos/demo01
+"$UNI" query "MATCH (seed:Paper)-[:CITES]->(cited:Paper) WHERE seed.title = 'Attention Is All You Need' RETURN cited.title, cited.year LIMIT 5" --path demos/demo01/storage
 
-echo "--- Query 3: Vector Search (Simulated) ---"
-# We simulate a vector search by calling the procedure directly with a dummy vector (length 768)
-# Generating a dummy vector string is hard in bash.
-# Let's skip the massive vector arg for CLI demo unless we put it in a file.
-echo "Skipping raw vector search in CLI due to argument length."
+# A 768-number vector does not fit on a command line.
+echo "For the vector search, see Act 3 of demos/demo01/DEMO_WALKTHROUGH.md."
 
 echo "Demo Complete!"

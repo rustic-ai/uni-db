@@ -95,9 +95,10 @@ For the geo plugin:
 
 - `id` must be reverse-DNS for third-party plugins (a handful of single-token
   ids like `builtin` are reserved for the framework).
-- `determinism: "pure"` tells the planner the result depends only on its
-  inputs, so calls are cacheable and hoistable out of loops. Pure math like
-  haversine qualifies; anything reading the clock or the network does not.
+- `determinism: "pure"` says that the result depends only on the inputs. For a
+  Rhai or Python plugin the planner goes by it. For WASM and Extism the planner
+  goes by the `volatility` of each entry below, and this field only documents the
+  plugin: write `"pure"`, `"session-scoped"` or `"nondeterministic"`.
 - `capabilities: []` — haversine needs no host access (no network, no
   filesystem). The *registration* below still requires the `ScalarFn`
   capability to be granted; the empty list here is the set of **host-access**
@@ -133,7 +134,9 @@ enumerates each surface:
 
 The signature is in Arrow terms: four `float64` arguments
 (`lat1, lon1, lat2, lon2`), one `float64` return. `volatility: "immutable"`
-is the planner-side echo of `determinism: "pure"`, and
+tells the planner that the result depends only on the arguments, so a call may be
+folded or reused. `"stable"` holds within one statement, and `"volatile"` is for
+anything that reads the clock, the network or a random number.
 `null_handling: "propagate"` means a null in any argument yields a null
 result without the plugin being called. `"user_handled"` passes the null on.
 
@@ -157,8 +160,10 @@ What an entry declares is what the engine does, in every loader:
   in its declared type. A result without that column is an error, never null. A Rhai
   or Python procedure returns rows instead: a row that only leaves a yield out has null
   there, and one that also has an undeclared key is an error.
-- **Determinism and volatility.** An unknown name is refused when the plugin is
-  loaded. The planner folds or reuses a call only as the declaration allows.
+- **Determinism and volatility.** The planner folds or reuses a call only as the
+  declaration allows: `volatility` of the entry for WASM and Extism, `determinism` for
+  Rhai and Python. An unknown name in either is refused when the plugin is loaded. The
+  `determinism` of a WASM or Extism manifest is not checked.
 
 Every value that crosses into or out of a plugin follows one conversion
 contract, on every surface (scalar function, aggregate, window function,
@@ -191,8 +196,10 @@ from Cypher) and for every loader (Rust, WASM, Extism, Python, Rhai):
   function or predicate argument, a literal procedure argument), and when the
   value arrives otherwise.
 
-Declare `CypherValue` for an argument that takes any value as it arrives, or
-a result whose type varies. A native plugin receives and returns such a value
+A native, WASM or Extism plugin can declare `CypherValue` for an argument that takes
+any value as it arrives, or a result whose type varies. Functions, aggregates and
+procedures of Rhai and Python cannot: their [Rhai](loaders/rhai.md#types) and
+[Python](loaders/pyo3.md#authoring) type names are fixed. A native plugin receives and returns such a value
 as a `LargeBinary` cell in the CypherValue codec: read it with
 `uni_common::cypher_value_codec::decode` and write it with `encode`. A cell that
 does not decode is an error. A column of raw bytes is `Binary`, or a
@@ -202,23 +209,24 @@ holds, is an `InvalidReturnValue` error. Declare `Float64` or `Utf8` for those.
 
 ### Declared vs granted: effective capabilities
 
-A capability the plugin **declares** is only useful if the host **grants** it
-at load time. The framework computes:
+A capability a WASM or Extism plugin **declares** is only useful if the host
+**grants** it at load time. The framework computes:
 
 ```
 effective = declared ∩ granted
 ```
 
-The intersection is enforced in `crates/uni-plugin/src/capability.rs`. A
-registration attempted without the matching capability in the effective set
-is rejected. So loading `geo.haversine` requires the host to grant
-`ScalarFn` (the `grants` / capability-set argument to the loader — see
-[Load & invoke](#load-invoke)). Anything the plugin asks for but the host
-withholds simply isn't in the effective set, and the corresponding host
-imports are never linked in. A grant name that is not a grantable capability
-(a typo such as `Netwrok`) is refused by the loader, not dropped. The full grant model — patterns, attenuation,
-and the trust pipeline — is covered in
-[Trust & Capabilities](trust-and-capabilities.md).
+Registering a surface needs its capability too, so loading `geo.haversine`
+requires the host to grant `ScalarFn` (the `grants` / capability-set argument to the
+loader — see [Load & invoke](#load-invoke)); without it the load fails. Host access
+the plugin asks for but the host withholds isn't in the effective set, and the
+corresponding host imports are never linked in. A grant name that is not a grantable
+capability (a typo such as `Netwrok`) raises `ValueError` in Python.
+
+The other loaders differ. For **Rhai the grant alone is the access**, since a script
+cannot declare it, and Rhai and Python skip a surface that is not granted instead of
+failing. [Trust & Capabilities](trust-and-capabilities.md#what-each-loader-does) has the
+table, and the patterns that narrow a grant.
 
 ---
 
@@ -316,8 +324,7 @@ across both example crates — only the *export plumbing* differs.
     `FnError` is the WIT-generated error type; framework error codes occupy
     `0..=0xFF` (`0x01` is the framework's unknown-function code, `0x02` its
     type-coercion code), so use `0x100` and above for your own. Full source:
-    `examples/example-wasm-geo/src/lib.rs` (the example crate still returns the
-    reserved codes `1` and `2`; the snippet above uses plugin-range codes).
+    `examples/example-wasm-geo/src/lib.rs`.
 
 === "Extism"
 
@@ -367,8 +374,9 @@ across both example crates — only the *export plumbing* differs.
     `WithReturnCode` attaches the plugin-defined error code to the host
     boundary, the Extism analogue of the Component Model's `FnError.code`: a
     plugin code (`0x100` and above) becomes the caller's `FnError.code`, and a
-    reserved one, a trap or a fuel or time limit becomes
-    `FnError::CODE_GUEST_FAILED` (`0x06`).
+    reserved one or a trap becomes `FnError::CODE_GUEST_FAILED` (`0x06`). A call
+    stopped by a fuel, memory or time limit is `FnError::CODE_RESOURCE_LIMIT`
+    (`0x04`).
     Full source: `examples/example-extism-geo/src/lib.rs`.
 
 Both example crates trim Arrow to just the IPC feature
@@ -450,7 +458,7 @@ only in target triple.
     ```
 
 After `lto = true`, `opt-level = "s"`, and `strip = true`, the geo artifact is
-on the order of ~1 MB.
+about 1.4 MB.
 
 ---
 
@@ -458,7 +466,16 @@ on the order of ~1 MB.
 
 Loading registers the surface immediately — there is no separate "activate"
 step, and loading is instance-scoped, so the scalar is visible to every
-session on that handle.
+session on that handle. The database does not keep the plugin: every process that opens
+it loads the plugin again.
+
+The published wheels have no WebAssembly loaders. To see whether your build has them:
+
+```python
+import uni_db
+
+print(hasattr(uni_db.Uni, "load_wasm_component"))  # True in a build with the feature
+```
 
 === "Python"
 
@@ -467,6 +484,8 @@ session on that handle.
     `extism-plugins` feature). The published wheels omit both; build the
     bindings with `maturin develop --features wasm-plugins,extism-plugins`. Pass `grants` for the capabilities
     the host is willing to grant — `["ScalarFn"]` is enough here.
+
+    <!-- doc-run: skip reason="the wheel has no WebAssembly loaders" -->
 
     ```python
     import uni_db
@@ -531,8 +550,11 @@ Once loaded, the scalar is callable by its `QName` from Cypher — same query
 regardless of which ABI delivered it:
 
 ```cypher
-RETURN `ai.example.geo.haversine`(48.8566, 2.3522, 51.5074, -0.1278) AS km
+RETURN ai.example.geo.haversine(48.8566, 2.3522, 51.5074, -0.1278) AS km
 ```
+
+The dots need no quoting. Backticks around one part, or around the whole name, mean the
+same function; use them when a part is not a plain identifier.
 
 For the full loader walkthrough and the `LoadOutcome` field reference, see the
 [Quickstart](quickstart.md) and [Reference](reference.md).

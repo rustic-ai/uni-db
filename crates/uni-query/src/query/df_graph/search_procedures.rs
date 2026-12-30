@@ -22,7 +22,7 @@ use arrow_schema::SchemaRef;
 use datafusion::common::Result as DFResult;
 use uni_common::Value;
 use uni_common::core::id::Vid;
-use uni_common::core::schema::DistanceMetric;
+use uni_common::core::schema::{DataType, DistanceMetric};
 use uni_common::options::{OptionError, OptionErrorKind, OptionMap};
 
 use crate::query::df_graph::common::{arrow_err, calculate_score, exec_err};
@@ -207,6 +207,28 @@ fn is_multivector_property(
     )
 }
 
+/// Whether a property declared as `declared` can hold a list of token vectors:
+/// a multi-vector, a list of lists of numbers, or a type that holds any value.
+fn can_hold_token_vectors(declared: &DataType) -> bool {
+    let is_vector = |item: &DataType| match item {
+        DataType::Vector { .. } | DataType::CypherValue => true,
+        DataType::List(number) => matches!(
+            **number,
+            DataType::Int32
+                | DataType::Int64
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::CypherValue
+        ),
+        _ => false,
+    };
+    match declared {
+        DataType::CypherValue => true,
+        DataType::List(item) => is_vector(item),
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Reranker configuration + per-call reranker context
 // ---------------------------------------------------------------------------
@@ -313,6 +335,39 @@ fn check_rerank_inputs(context: &str, rcfg: &RerankerConfig, has_query_text: boo
         )));
     }
     Ok(())
+}
+
+/// Refuses a MaxSim rerank of a property that can never hold token vectors.
+///
+/// Such a one is undeclared (a list of lists is refused there) or declared with
+/// another type ([`can_hold_token_vectors`]). It has no token vectors, so every row scored 0 and a misspelled name
+/// gave the rows in no useful order.
+fn check_maxsim_property(
+    host: &QueryProcedureHost,
+    context: &str,
+    label: &str,
+    rcfg: &RerankerConfig,
+) -> DFResult<()> {
+    if rcfg.alias != MAXSIM_RERANKER {
+        return Ok(());
+    }
+    let schema = host.storage().schema_manager().schema();
+    let declared = schema.label_properties(label);
+    let is = match declared.and_then(|properties| properties.get(&rcfg.property)) {
+        Some(meta) if can_hold_token_vectors(&meta.r#type) => return Ok(()),
+        Some(meta) => format!("is {}", meta.r#type.repr_name()),
+        None => "is not declared".to_owned(),
+    };
+    Err(option_err(OptionError::new(
+        context,
+        Some("reranker_property"),
+        OptionErrorKind::Invalid,
+        format!(
+            "'reranker_property' must name a multi-vector (LIST<VECTOR(N)>) property for \
+             reranker 'maxsim', and {label}.{} {is}",
+            rcfg.property
+        ),
+    )))
 }
 
 fn sigmoid(x: f32) -> f32 {
@@ -478,8 +533,6 @@ fn shadow_count(
 /// only a *candidate generator*; the exact MaxSim re-rank picks the true top-k,
 /// so we pull a few times `k` to preserve recall.
 pub(crate) const MULTIVECTOR_OVER_FETCH: usize = 4;
-/// Hard cap on the number of candidates re-scored in-process, bounding CPU.
-const MULTIVECTOR_MAX_CANDIDATES: usize = 1000;
 
 /// First-stage native multi-vector (ColBERT / MaxSim) retrieval **with L0
 /// visibility**.
@@ -527,9 +580,7 @@ pub(crate) async fn multivector_rerank(
     //    tombstoned or filtered out, or re-scored lower against its new
     //    tokens. Fetching that many more keeps `retrieval_k` unaffected flushed
     //    candidates; a fixed over-fetch returned too few rows, or none, when
-    //    the best matches had unflushed changes. The cap on candidates below
-    //    must not bound this number: with that many unflushed changes to the
-    //    best matches, every hit would be one of them.
+    //    the best matches had unflushed changes.
     let fetch_k = retrieval_k.saturating_add(shadow_count(&l0_live, &tombstoned, &excluded));
 
     // 2. Candidate generation over flushed/indexed data.
@@ -583,8 +634,7 @@ pub(crate) async fn multivector_rerank(
     };
 
     // 3. Union(Lance, L0) minus tombstoned and filtered-out, deduped. The hits
-    //    that are live in L0 are left to the second loop, so that they take no
-    //    place under the cap.
+    //    that are live in L0 are left to the second loop.
     let mut seen: std::collections::HashSet<Vid> = std::collections::HashSet::new();
     let mut candidates: Vec<Vid> = Vec::new();
     let buffered: std::collections::HashSet<Vid> = l0_live.iter().copied().collect();
@@ -597,26 +647,9 @@ pub(crate) async fn multivector_rerank(
             candidates.push(*vid);
         }
     }
-    // The cap bounds the flushed candidates only, and before the L0 rows are
-    // added. Lance returns its hits best first, so truncating them sheds the
-    // weakest; the L0 rows are unranked until the re-score below, and capping
-    // the union dropped an arbitrary share of them — the best matches
-    // included — once a label had about a thousand unflushed rows. The dense
-    // and sparse paths score every unflushed row too.
-    //
-    // On a fork the candidate set is the full branch scan (incl. inherited
-    // rows) unordered, so truncating would silently drop recall — score them
-    // all (brute-force).
-    if storage.fork_scope().is_none() && candidates.len() > MULTIVECTOR_MAX_CANDIDATES {
-        // Reached when the caller's own `retrieval_k` exceeds the cap, or when
-        // many of the unflushed rows hid no hit. Count what was dropped so that
-        // is visible in production rather than only in review (#233).
-        metrics::counter!("uni_multivector_candidates_truncated_total")
-            .increment((candidates.len() - MULTIVECTOR_MAX_CANDIDATES) as u64);
-        for vid in candidates.drain(MULTIVECTOR_MAX_CANDIDATES..) {
-            seen.remove(&vid);
-        }
-    }
+    // Every hit is scored, however many the caller asked for: `retrieval_k` is
+    // the caller's `k` times its `over_fetch`, and a fixed cap here returned
+    // fewer than `k` rows.
     for vid in l0_live {
         if !tombstoned.contains(&vid) && !excluded.contains(&vid) && seen.insert(vid) {
             candidates.push(vid);
@@ -896,6 +929,7 @@ pub(crate) async fn run_sparse_query(
     // otherwise it's an explicit sparse vector / {indices,values} map.
     let query_text = query_val.as_str().map(String::from);
     if let Some(rcfg) = reranker_config.as_ref() {
+        check_maxsim_property(host, CONTEXT, &label, rcfg)?;
         check_rerank_inputs(CONTEXT, rcfg, query_text.is_some())?;
     }
     let query = match query_text.as_deref() {
@@ -1609,6 +1643,7 @@ pub(crate) async fn run_vector_query(
     let reranker_config = parse_reranker_options(&mut options, k, None).map_err(option_err)?;
     options.finish().map_err(option_err)?;
     if let Some(rcfg) = reranker_config.as_ref() {
+        check_maxsim_property(host, CONTEXT, &label, rcfg)?;
         check_rerank_inputs(CONTEXT, rcfg, query_text.is_some())?;
     }
     // With a reranker, the first stage keeps `reranker_k` candidates for it.
@@ -1805,6 +1840,9 @@ pub(crate) async fn run_fts_query(
         .map_err(option_err)?
         .unwrap_or(1.0);
     options.finish().map_err(option_err)?;
+    if let Some(rcfg) = reranker_config.as_ref() {
+        check_maxsim_property(host, "uni.fts.query", &label, rcfg)?;
+    }
 
     let retrieval_k = reranker_config.as_ref().map_or(k, |rc| rc.k);
     let storage = host.storage();
@@ -2224,6 +2262,9 @@ pub(crate) async fn run_hybrid_search(
         sparse_query,
         reranker: reranker_config,
     } = parse_search_options(args.get(6), &arms, k).map_err(option_err)?;
+    if let Some(rcfg) = reranker_config.as_ref() {
+        check_maxsim_property(host, "uni.search", &label, rcfg)?;
+    }
     let query_text = check_search_query_text(
         query_text,
         &arms,

@@ -9,9 +9,10 @@ use crate::shared::Shared;
 use crate::types::BulkStats;
 use ::uni_db::Uni;
 use pyo3::prelude::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use uni_common::core::schema::{DataType, IndexDefinition};
+use uni_plugin_pyo3::callback;
 
 /// Converts a list of grant strings into a [`uni_plugin::CapabilitySet`].
 ///
@@ -993,7 +994,7 @@ impl Session {
         let tx = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(self.inner.tx()))
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
-        Ok(super::sync_api::Transaction { inner: Some(tx) })
+        Ok(super::sync_api::Transaction::new(tx))
     }
 
     /// Begin a scratch transaction whose writes are always discarded.
@@ -1006,7 +1007,7 @@ impl Session {
         let tx = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(self.inner.scratch()))
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
-        Ok(super::sync_api::Transaction { inner: Some(tx) })
+        Ok(super::sync_api::Transaction::new(tx))
     }
 
     // ── Forks (Phase 4b) ────────────────────────────────────────────────
@@ -1112,12 +1113,12 @@ impl Session {
                 builder = builder.param(&k, val);
             }
             py.detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(builder.run()))
-                .map_err(crate::exceptions::uni_error_to_pyerr)?
+                .map_err(crate::exceptions::locy_error_to_pyerr)?
         } else {
             py.detach(|| {
                 pyo3_async_runtimes::tokio::get_runtime().block_on(self.inner.locy(program))
             })
-            .map_err(crate::exceptions::uni_error_to_pyerr)?
+            .map_err(crate::exceptions::locy_error_to_pyerr)?
         };
         convert::locy_result_to_py_class(py, result)
     }
@@ -1153,7 +1154,7 @@ impl Session {
         let compiled = self
             .inner
             .compile_locy(program)
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
         Ok(crate::types::PyCompiledProgram { inner: compiled })
     }
 
@@ -1185,7 +1186,7 @@ impl Session {
     }
 
     /// Cancel in-progress operations on this session.
-    fn cancel(&mut self) {
+    fn cancel(&self) {
         self.inner.cancel();
     }
 
@@ -1437,7 +1438,7 @@ impl Session {
             .detach(|| {
                 pyo3_async_runtimes::tokio::get_runtime().block_on(self.inner.prepare_locy(program))
             })
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
         Ok(crate::types::PyPreparedLocy {
             inner: std::sync::Arc::new(prepared),
         })
@@ -1445,12 +1446,7 @@ impl Session {
 
     /// Watch for commit notifications (returns a synchronous CommitStream).
     fn watch(&self) -> crate::types::PyCommitStream {
-        let stream = self.inner.watch();
-        crate::types::PyCommitStream {
-            inner: std::sync::Mutex::new(Some(stream)),
-            closed: std::sync::atomic::AtomicBool::new(false),
-            close_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-        }
+        crate::types::PyCommitStream::new(self.inner.watch())
     }
 
     /// Create a WatchBuilder for configuring commit notification filters.
@@ -1478,7 +1474,7 @@ impl Session {
     /// Context manager exit — cancel in-progress operations.
     #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
     fn __exit__(
-        &mut self,
+        &self,
         _exc_type: Option<Py<PyAny>>,
         _exc_val: Option<Py<PyAny>>,
         _exc_tb: Option<Py<PyAny>>,
@@ -1497,7 +1493,7 @@ impl Session {
         let compiled = self
             .inner
             .compile_locy_with_config(program, &config)
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
         Ok(crate::types::PyCompiledProgram { inner: compiled })
     }
 
@@ -1595,7 +1591,7 @@ impl SessionQueryBuilder {
 
     /// Fetch all results as a `QueryResult`.
     fn fetch_all(&self, py: Python) -> PyResult<crate::types::PyQueryResult> {
-        let session = self.session.borrow(py);
+        let session = self.session.try_borrow(py)?;
         let mut builder = session.inner.query_with(&self.cypher);
         for (k, v) in &self.params {
             let val = convert::py_object_to_value(py, v)?;
@@ -1624,7 +1620,7 @@ impl SessionQueryBuilder {
 
     /// Open a streaming cursor.
     fn cursor(&self, py: Python) -> PyResult<crate::sync_api::QueryCursor> {
-        let session = self.session.borrow(py);
+        let session = self.session.try_borrow(py)?;
         let mut builder = session.inner.query_with(&self.cypher);
         for (k, v) in &self.params {
             let val = convert::py_object_to_value(py, v)?;
@@ -1642,12 +1638,7 @@ impl SessionQueryBuilder {
         let cursor = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(builder.cursor()))
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
-        let columns = cursor.columns().to_vec();
-        Ok(crate::sync_api::QueryCursor {
-            cursor: std::sync::Mutex::new(Some(cursor)),
-            buffer: std::sync::Mutex::new(VecDeque::new()),
-            columns,
-        })
+        Ok(crate::sync_api::QueryCursor::new(cursor))
     }
 
     /// Explain the query plan without executing it.
@@ -1664,7 +1655,7 @@ impl SessionQueryBuilder {
             max_memory,
             cancellation_token,
         } = self;
-        let session = session.borrow(py);
+        let session = session.try_borrow(py)?;
         let mut builder = session.inner.query_with(cypher);
         for (k, v) in params {
             let val = convert::py_object_to_value(py, v)?;
@@ -1690,7 +1681,7 @@ impl SessionQueryBuilder {
         &self,
         py: Python,
     ) -> PyResult<(crate::types::PyQueryResult, crate::types::PyProfileOutput)> {
-        let session = self.session.borrow(py);
+        let session = self.session.try_borrow(py)?;
         let mut builder = session.inner.query_with(&self.cypher);
         for (k, v) in &self.params {
             let val = convert::py_object_to_value(py, v)?;
@@ -1793,7 +1784,7 @@ impl SessionLocyBuilder {
 
     /// Execute the Locy evaluation.
     fn run(&self, py: Python) -> PyResult<crate::types::PyLocyResult> {
-        let session = self.session.borrow(py);
+        let session = self.session.try_borrow(py)?;
         let mut builder = session.inner.locy_with(&self.program);
         for (k, v) in &self.params {
             let val = convert::py_object_to_value(py, v)?;
@@ -1822,7 +1813,7 @@ impl SessionLocyBuilder {
         // the GIL through tokio would deadlock the callback's reacquire.
         let result = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(builder.run()))
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
         convert::locy_result_to_py_class(py, result)
     }
 
@@ -1843,7 +1834,7 @@ impl SessionLocyBuilder {
             cancellation_token,
             max_memory,
         } = self;
-        let session = session.borrow(py);
+        let session = session.try_borrow(py)?;
         let mut builder = session.inner.locy_with(program);
         for (k, v) in params {
             let val = convert::py_object_to_value(py, v)?;
@@ -1866,7 +1857,7 @@ impl SessionLocyBuilder {
         }
         let result = builder
             .explain()
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
         Ok(convert::locy_explain_to_py_class(result))
     }
 
@@ -1879,7 +1870,7 @@ impl SessionLocyBuilder {
         &self,
         py: Python,
     ) -> PyResult<(crate::types::PyLocyResult, crate::types::PyLocyProfile)> {
-        let session = self.session.borrow(py);
+        let session = self.session.try_borrow(py)?;
         let mut builder = session.inner.locy_with(&self.program);
         for (k, v) in &self.params {
             let val = convert::py_object_to_value(py, v)?;
@@ -1907,7 +1898,7 @@ impl SessionLocyBuilder {
         // Python; see `run`).
         let (result, profile) = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(builder.profile()))
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
         Ok((
             convert::locy_result_to_py_class(py, result)?,
             convert::locy_profile_to_py_class(profile),
@@ -1939,7 +1930,7 @@ impl PyTransactionBuilder {
 
     /// Start the transaction.
     fn start(&self, py: Python) -> PyResult<super::sync_api::Transaction> {
-        let session = self.session.borrow(py);
+        let session = self.session.try_borrow(py)?;
         let mut builder = session.inner.tx_with();
         if let Some(t) = self.timeout {
             builder = builder.timeout(t);
@@ -1960,7 +1951,7 @@ impl PyTransactionBuilder {
         let tx = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(builder.start()))
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
-        Ok(super::sync_api::Transaction { inner: Some(tx) })
+        Ok(super::sync_api::Transaction::new(tx))
     }
 }
 
@@ -2016,10 +2007,7 @@ impl PyTxQueryBuilder {
         &self,
         py: Python,
     ) -> PyResult<(crate::types::PyQueryResult, crate::types::PyProfileOutput)> {
-        let tx_ref = self.tx.borrow(py);
-        let tx = tx_ref.inner.as_ref().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Transaction already completed")
-        })?;
+        let tx = self.tx.get().active()?;
         let mut builder = tx.query_with(&self.cypher);
         for (k, v) in &self.params {
             let val = convert::py_object_to_value(py, v)?;
@@ -2044,10 +2032,7 @@ impl PyTxQueryBuilder {
 
     /// Fetch all results as a `QueryResult`.
     fn fetch_all(&self, py: Python) -> PyResult<crate::types::PyQueryResult> {
-        let tx_ref = self.tx.borrow(py);
-        let tx = tx_ref.inner.as_ref().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Transaction already completed")
-        })?;
+        let tx = self.tx.get().active()?;
         let mut builder = tx.query_with(&self.cypher);
         for (k, v) in &self.params {
             let val = convert::py_object_to_value(py, v)?;
@@ -2076,10 +2061,7 @@ impl PyTxQueryBuilder {
 
     /// Execute as a mutation and return ExecuteResult.
     fn execute(&self, py: Python) -> PyResult<crate::types::PyExecuteResult> {
-        let tx_ref = self.tx.borrow(py);
-        let tx = tx_ref.inner.as_ref().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Transaction already completed")
-        })?;
+        let tx = self.tx.get().active()?;
         // `query_with(..).execute()`, not `execute_with(..)`: the same Rust
         // builder as this one's other terminals, so every option set here
         // reaches it. `timeout` and `max_memory` used to be dropped.
@@ -2105,10 +2087,7 @@ impl PyTxQueryBuilder {
 
     /// Open a streaming cursor.
     fn cursor(&self, py: Python) -> PyResult<crate::sync_api::QueryCursor> {
-        let tx_ref = self.tx.borrow(py);
-        let tx = tx_ref.inner.as_ref().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Transaction already completed")
-        })?;
+        let tx = self.tx.get().active()?;
         let mut builder = tx.query_with(&self.cypher);
         for (k, v) in &self.params {
             let val = convert::py_object_to_value(py, v)?;
@@ -2126,12 +2105,7 @@ impl PyTxQueryBuilder {
         let cursor = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(builder.cursor()))
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
-        let columns = cursor.columns().to_vec();
-        Ok(crate::sync_api::QueryCursor {
-            cursor: std::sync::Mutex::new(Some(cursor)),
-            buffer: std::sync::Mutex::new(VecDeque::new()),
-            columns,
-        })
+        Ok(crate::sync_api::QueryCursor::new(cursor))
     }
 }
 
@@ -2202,11 +2176,8 @@ impl PyTxExecuteBuilder {
 
     /// Execute the mutation.
     fn run(&self, py: Python) -> PyResult<crate::types::PyExecuteResult> {
-        let tx_ref = self.tx.borrow(py);
-        let tx = tx_ref.inner.as_ref().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Transaction already completed")
-        })?;
-        let builder = self.rust_builder(py, tx)?;
+        let tx = self.tx.get().active()?;
+        let builder = self.rust_builder(py, &tx)?;
         let result = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(builder.run()))
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
@@ -2222,11 +2193,8 @@ impl PyTxExecuteBuilder {
         &self,
         py: Python,
     ) -> PyResult<(crate::types::PyExecuteResult, crate::types::PyProfileOutput)> {
-        let tx_ref = self.tx.borrow(py);
-        let tx = tx_ref.inner.as_ref().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Transaction already completed")
-        })?;
-        let builder = self.rust_builder(py, tx)?;
+        let tx = self.tx.get().active()?;
+        let builder = self.rust_builder(py, &tx)?;
         let (result, profile) = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(builder.profile()))
             .map_err(crate::exceptions::uni_error_to_pyerr)?;
@@ -2310,10 +2278,7 @@ impl PyTxLocyBuilder {
 
     /// Execute the Locy evaluation.
     fn run(&self, py: Python) -> PyResult<crate::types::PyLocyResult> {
-        let tx_ref = self.tx.borrow(py);
-        let tx = tx_ref.inner.as_ref().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Transaction already completed")
-        })?;
+        let tx = self.tx.get().active()?;
         let mut builder = tx.locy_with(&self.program);
         for (k, v) in &self.params {
             let val = convert::py_object_to_value(py, v)?;
@@ -2342,7 +2307,7 @@ impl PyTxLocyBuilder {
         // the GIL through tokio would deadlock the callback's reacquire.
         let result = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(builder.run()))
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
         convert::locy_result_to_py_class(py, result)
     }
 
@@ -2353,10 +2318,7 @@ impl PyTxLocyBuilder {
         &self,
         py: Python,
     ) -> PyResult<(crate::types::PyLocyResult, crate::types::PyLocyProfile)> {
-        let tx_ref = self.tx.borrow(py);
-        let tx = tx_ref.inner.as_ref().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Transaction already completed")
-        })?;
+        let tx = self.tx.get().active()?;
         let mut builder = tx.locy_with(&self.program);
         for (k, v) in &self.params {
             let val = convert::py_object_to_value(py, v)?;
@@ -2382,7 +2344,7 @@ impl PyTxLocyBuilder {
         }
         let (result, profile) = py
             .detach(|| pyo3_async_runtimes::tokio::get_runtime().block_on(builder.profile()))
-            .map_err(crate::exceptions::uni_error_to_pyerr)?;
+            .map_err(crate::exceptions::locy_error_to_pyerr)?;
         Ok((
             convert::locy_result_to_py_class(py, result)?,
             convert::locy_profile_to_py_class(profile),
@@ -2436,19 +2398,21 @@ impl PyApplyBuilder {
     }
 
     /// Execute the apply.
-    fn run(&mut self, py: Python) -> PyResult<crate::types::PyApplyResult> {
-        let tx_ref = self.tx.borrow(py);
-        let tx = tx_ref.inner.as_ref().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Transaction already completed")
-        })?;
-        let dfs = self.derived.take().ok_or_else(|| {
+    fn run(slf: &Bound<'_, Self>) -> PyResult<crate::types::PyApplyResult> {
+        let py = slf.py();
+        // The builder is borrowed only until the facts are out of it.
+        let mut this = slf.try_borrow_mut()?;
+        let tx = this.tx.get().active()?;
+        let dfs = this.derived.take().ok_or_else(|| {
             PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("DerivedFactSet already consumed")
         })?;
+        let (allow_stale, max_version_gap) = (this.allow_stale, this.max_version_gap);
+        drop(this);
         let mut builder = tx.apply_with(dfs);
-        if self.allow_stale && self.max_version_gap.is_none() {
+        if allow_stale && max_version_gap.is_none() {
             builder = builder.allow_stale();
         }
-        if let Some(gap) = self.max_version_gap {
+        if let Some(gap) = max_version_gap {
             builder = builder.max_version_gap(gap);
         }
         let result = py
@@ -2485,6 +2449,7 @@ impl PySessionHook {
         name: &str,
         fill: impl FnOnce(&Bound<'_, pyo3::types::PyDict>) -> PyResult<Py<PyAny>>,
     ) {
+        let _callback = callback::enter();
         let Ok(method) = self.py_obj.bind(py).getattr(name) else {
             return;
         };
@@ -2514,6 +2479,7 @@ impl PySessionHook {
 impl ::uni_db::SessionHook for PySessionHook {
     fn before_query(&self, ctx: &::uni_db::HookContext) -> uni_common::Result<()> {
         Python::attach(|py| {
+            let _callback = callback::enter();
             if let Ok(method) = self.py_obj.getattr(py, "before_query") {
                 let py_ctx = pyo3::types::PyDict::new(py);
                 py_ctx.set_item("session_id", &ctx.session_id).ok();
@@ -2566,6 +2532,7 @@ impl ::uni_db::SessionHook for PySessionHook {
 
     fn before_commit(&self, ctx: &::uni_db::CommitHookContext) -> uni_common::Result<()> {
         Python::attach(|py| {
+            let _callback = callback::enter();
             if let Ok(method) = self.py_obj.getattr(py, "before_commit") {
                 let py_ctx = pyo3::types::PyDict::new(py);
                 py_ctx.set_item("session_id", &ctx.session_id).ok();

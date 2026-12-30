@@ -7,7 +7,7 @@ use crate::query::df_expr::split_column;
 use crate::query::df_graph::mutation_common::{
     Prefetch, WriteMark, set_item_variable, sync_flat_properties,
 };
-use crate::query::planner::LogicalPlan;
+use crate::query::planner::{LogicalPlan, property_target};
 use anyhow::{Result, anyhow};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -18,8 +18,8 @@ use uni_common::core::id::{Eid, Vid};
 use uni_common::core::name_claims::read_only_name;
 use uni_common::core::names::NameKind;
 use uni_common::core::schema::{
-    Constraint, ConstraintDeclaration, ConstraintTarget, ConstraintType, ScalarIndexConfig,
-    SchemaDraft, SchemaManager, dry_run_draft, no_widening,
+    Constraint, ConstraintDeclaration, ConstraintTarget, ConstraintType, RedeclaredProperty,
+    ScalarIndexConfig, SchemaDraft, SchemaManager, dry_run_draft, no_widening,
 };
 use uni_common::semantics::{equals, push_key};
 use uni_common::{Path, Value};
@@ -37,6 +37,23 @@ use uni_store::runtime::property_manager::PropertyManager;
 use uni_store::runtime::writer::Writer;
 use uni_store::storage::declared_values::DeclaredEntity;
 use uni_store::storage::property_change::PropertyChange;
+
+/// The properties that a node or relationship pattern of a `CREATE` is given.
+///
+/// # Errors
+///
+/// `TypeError: InvalidArgumentType` for a value that is no map, null included:
+/// `CREATE (a)-[:R $p]->(b)` with such a `$p` would write without it.
+fn pattern_properties(value: Value) -> Result<HashMap<String, Value>> {
+    match value {
+        Value::Map(properties) => Ok(properties),
+        other => Err(anyhow!(
+            "TypeError: InvalidArgumentType - the properties of a node or relationship are a \
+             map, not {}",
+            value_type_name(&other)
+        )),
+    }
+}
 
 /// Records the UNIQUE constraint a `UNIQUE` property definition declares,
 /// named `{target}_{property}_unique` (see `Constraint::derived_name`).
@@ -983,13 +1000,15 @@ impl Executor {
 
     pub(crate) async fn execute_create_label(&self, clause: CreateLabel) -> Result<()> {
         let sm = self.storage.schema_manager_arc();
-        if clause.if_not_exists && sm.schema().resolve_label(&clause.name).is_some() {
+        let is_declared = sm.schema().declares_label(&clause.name);
+        if clause.if_not_exists && is_declared {
             return Ok(());
         }
         let types = Self::prevalidate_property_definitions(&clause.properties)?;
         let defaults = self
             .evaluate_property_defaults(&clause.name, &clause.properties, &types)
             .await?;
+        // One that was dropped before has a table already, and no schemaless rows.
         let is_new = sm.schema().resolve_label(&clause.name).is_none();
         // Existing schemaless values must fit the declared types, or the
         // backfill would store them as NULL; refused before anything changes.
@@ -1000,7 +1019,7 @@ impl Executor {
             .zip(&types)
             .map(|(prop, dt)| (prop.name.clone(), dt.clone()))
             .collect();
-        let mut declaration_lock = if is_new {
+        let mut declaration_lock = if !is_declared {
             self.prepare_declaration(&clause.name, DeclaredEntity::Label, &declared)
                 .await?
         } else {
@@ -1236,7 +1255,8 @@ impl Executor {
 
     pub(crate) async fn execute_create_edge_type(&self, clause: CreateEdgeType) -> Result<()> {
         let sm = self.storage.schema_manager_arc();
-        if clause.if_not_exists && sm.schema().resolve_edge_type(&clause.name).is_some() {
+        let is_declared = sm.schema().declares_edge_type(&clause.name);
+        if clause.if_not_exists && is_declared {
             return Ok(());
         }
         let types = Self::prevalidate_property_definitions(&clause.properties)?;
@@ -1251,7 +1271,7 @@ impl Executor {
             .zip(&types)
             .map(|(prop, dt)| (prop.name.clone(), dt.clone()))
             .collect();
-        let mut declaration_lock = if sm.schema().resolve_edge_type(&clause.name).is_some() {
+        let mut declaration_lock = if is_declared {
             None
         } else {
             self.prepare_declaration(&clause.name, DeclaredEntity::EdgeType, &declared)
@@ -1360,15 +1380,23 @@ impl Executor {
         let storage = &*self.storage;
         let sm = storage.schema_manager_arc();
         let sm = &sm;
-        // The other kind where the name is declared only as that.
+        // The other kind where the name is declared only as that. A name that is
+        // declared as neither has nothing to alter: its properties would stay
+        // behind in the catalog without a label.
         let kind = {
             let schema = sm.schema();
-            let is_label = schema.resolve_label(entity_name).is_some();
-            let is_type = schema.resolve_edge_type(entity_name).is_some();
-            match (is_label, is_type) {
-                (true, false) => DeclaredEntity::Label,
-                (false, true) => DeclaredEntity::EdgeType,
-                _ => kind,
+            let is_label = schema.declares_label(entity_name);
+            let is_type = schema.declares_edge_type(entity_name);
+            match (is_label, is_type, kind) {
+                (true, false, _) => DeclaredEntity::Label,
+                (false, true, _) => DeclaredEntity::EdgeType,
+                (true, true, kind) => kind,
+                (false, false, DeclaredEntity::Label) => {
+                    return Err(schema.label_not_found(entity_name).into());
+                }
+                (false, false, DeclaredEntity::EdgeType) => {
+                    return Err(schema.edge_type_not_found(entity_name).into());
+                }
             }
         };
         match action {
@@ -1483,17 +1511,80 @@ impl Executor {
             entity: entity.to_string(),
             property,
             renamed_to,
+            only_unused: false,
         };
         let writer = self
             .writer
             .as_ref()
             .ok_or_else(|| anyhow!("Database is in read-only mode"))?;
-        let running = uni_store::runtime::RunningStatement {
+        writer.change_property(change, self.running()).await
+    }
+
+    /// This statement, for a change that replaces the state of the store.
+    fn running(&self) -> uni_store::runtime::RunningStatement {
+        uni_store::runtime::RunningStatement {
             seen: self.state_seen.clone(),
             transaction: self.transaction_l0_override.clone(),
             view: self.read_snapshot.clone(),
+        }
+    }
+
+    /// Before `plan` announces its schema change: for a `CREATE LABEL` or
+    /// `CREATE EDGE TYPE` of a name that was dropped, takes away what the
+    /// dropped one left; see [`uni_store::Writer::forget_dropped`].
+    ///
+    /// # Errors
+    ///
+    /// The properties are refused, or as `forget_dropped`.
+    pub(crate) async fn forget_dropped_for(
+        &self,
+        plan: &crate::query::planner::LogicalPlan,
+    ) -> Result<()> {
+        use crate::query::planner::LogicalPlan;
+        let (target, properties) = match plan {
+            LogicalPlan::CreateLabel(clause) => (
+                ConstraintTarget::Label(clause.name.clone()),
+                &clause.properties,
+            ),
+            LogicalPlan::CreateEdgeType(clause) => (
+                ConstraintTarget::EdgeType(clause.name.clone()),
+                &clause.properties,
+            ),
+            _ => return Ok(()),
         };
-        writer.change_property(change, running).await
+        let types = Self::prevalidate_property_definitions(properties)?;
+        let properties: Vec<RedeclaredProperty> = properties
+            .iter()
+            .zip(types)
+            .map(|(property, data_type)| RedeclaredProperty {
+                name: property.name.clone(),
+                data_type,
+                nullable: property.nullable,
+            })
+            .collect();
+        self.forget_dropped(&target, &properties).await
+    }
+
+    /// Takes away what the dropped `target` left, before it is declared again
+    /// with `properties`; see [`uni_store::Writer::forget_dropped`].
+    ///
+    /// # Errors
+    ///
+    /// As `forget_dropped`.
+    pub(crate) async fn forget_dropped(
+        &self,
+        target: &ConstraintTarget,
+        properties: &[RedeclaredProperty],
+    ) -> Result<()> {
+        match self.writer.as_ref() {
+            Some(writer) => {
+                writer
+                    .forget_dropped(target, properties, &self.running())
+                    .await
+            }
+            // Read-only: the declaration is refused.
+            None => Ok(()),
+        }
     }
 
     /// For `ADD PROPERTY`: take the writer's declaration lock and flush
@@ -1621,15 +1712,9 @@ impl Executor {
             DeclaredEntity::Label => format!("MATCH (n:{quoted}) RETURN count(n) AS c"),
             DeclaredEntity::EdgeType => format!("MATCH ()-[r:{quoted}]->() RETURN count(r) AS c"),
         };
-        let planner = self.planner_env.with_schema(schema).planner();
-        let plan = planner.plan(uni_cypher::parse(&cypher)?)?;
-        let prop_manager =
-            PropertyManager::new(self.storage.clone(), self.storage.schema_manager_arc(), 0);
-        let batches = self
-            .execute_datafusion(plan, &prop_manager, &uni_common::Params::new())
-            .await?;
         let count = self
-            .record_batches_to_rows(batches)?
+            .rows_of(&cypher)
+            .await?
             .first()
             .and_then(|row| row.get("c"))
             .and_then(Value::as_i64)
@@ -1657,6 +1742,23 @@ impl Executor {
             ));
         }
         Ok(())
+    }
+
+    /// The rows of `cypher`, a read-only query without parameters that this
+    /// statement runs for itself: it sees what the statement sees.
+    ///
+    /// # Errors
+    /// The query cannot be planned or run.
+    pub(crate) async fn rows_of(&self, cypher: &str) -> Result<Vec<HashMap<String, Value>>> {
+        let schema = self.storage.schema_manager().schema();
+        let planner = self.planner_env.with_schema(schema).planner();
+        let plan = planner.plan(uni_cypher::parse(cypher)?)?;
+        let prop_manager =
+            PropertyManager::new(self.storage.clone(), self.storage.schema_manager_arc(), 0);
+        let batches = self
+            .execute_datafusion(plan, &prop_manager, &uni_common::Params::new())
+            .await?;
+        self.record_batches_to_rows(batches)
     }
 
     pub(crate) async fn execute_create_constraint(&self, clause: CreateConstraint) -> Result<()> {
@@ -1697,9 +1799,10 @@ impl Executor {
                 // The constraint is kept as the text its evaluator reads. That
                 // text tells no name from a literal, so a second name, which
                 // the evaluator refuses, is quoted: `` n.a = `5` `` is not 5.
-                let names = expression.free_variables().names;
+                // One with a subquery, whose names cannot all be listed, too.
+                let free = expression.free_variables();
                 ConstraintType::Check {
-                    expression: if names.len() > 1 {
+                    expression: if free.names.len() > 1 || !free.complete {
                         expression.identity()
                     } else {
                         expression.to_string_repr()
@@ -3171,14 +3274,13 @@ impl Executor {
             row_fast.reserve(rows.len());
             let mut unique_keys: HashMap<MergeKey, Vec<Scalar>> = HashMap::new();
             for row in &rows {
-                let mut key_props: HashMap<String, Value> = HashMap::new();
-                if let Some(props_expr) = &node.properties
-                    && let Value::Map(map) = self
-                        .evaluate_expr(props_expr, row, prop_manager, params, ctx)
-                        .await?
-                {
-                    key_props = map;
-                }
+                let key_props = match &node.properties {
+                    Some(props_expr) => pattern_properties(
+                        self.evaluate_expr(props_expr, row, prop_manager, params, ctx)
+                            .await?,
+                    )?,
+                    None => HashMap::new(),
+                };
                 // Only rows whose every key value is a scalar the persisted
                 // scan can express take the fast path.
                 let fast = Self::merge_key_is_fast_pathable(&key_props)
@@ -3523,12 +3625,10 @@ impl Executor {
                         .map(|(_, eid)| eid)
                         .collect();
                     let exists = !matching.is_empty();
-                    // A named relationship matching more than once has to emit
-                    // one row per match, which this branch does not reproduce —
-                    // it emits a single row. Hand those to the general path.
-                    // (An anonymous relationship binds nothing and keeps the
-                    // single-row behaviour it has always had here.)
-                    if rel_var.is_some() && matching.len() > 1 {
+                    // MERGE emits one row per match, whether or not the
+                    // relationship has a name. This branch emits a single row,
+                    // so it hands several matches to the general path.
+                    if matching.len() > 1 {
                         // fall through
                     } else {
                         let writer: &uni_store::Writer = writer_lock.as_ref();
@@ -3702,13 +3802,7 @@ impl Executor {
                                 let props_val = self
                                     .evaluate_expr(props_expr, row, prop_manager, params, ctx)
                                     .await?;
-                                if let Value::Map(map) = props_val {
-                                    for (k, v) in map {
-                                        props.insert(k, v);
-                                    }
-                                } else {
-                                    return Err(anyhow!("Properties must evaluate to a map"));
-                                }
+                                props = pattern_properties(props_val)?;
                             }
 
                             let schema = self.storage.schema_manager().schema();
@@ -3771,9 +3865,7 @@ impl Executor {
                                     let val = self
                                         .evaluate_expr(&expr, row, prop_manager, params, ctx)
                                         .await?;
-                                    if let Value::Map(map) = val {
-                                        rel_props.extend(map);
-                                    }
+                                    rel_props = pattern_properties(val)?;
                                 }
                                 // Validate/coerce edge properties against the declared
                                 // edge-type schema before storing — issue #68.
@@ -4205,9 +4297,7 @@ impl Executor {
         // n.confidence = ...`), this collapses N redundant
         // `get_all_vertex_props_with_ctx` + `insert_vertex_with_labels` cycles
         // into one. See profile_test.rs `diag_72_set_data_scale_with_hnsw` for
-        // the measurement, and the plan in
-        // /home/rohit/.claude/plans/plan-and-implement-a-valiant-flame.md
-        // for the rationale.
+        // the measurement.
         //
         // RHS evaluation order is preserved: we evaluate each RHS inline and
         // update the row binding immediately, so a later SetItem on the same
@@ -4237,10 +4327,9 @@ impl Executor {
         for item in items {
             match item {
                 SetItem::Property { expr, value } => {
-                    if let Expr::Property(var_expr, prop_name) = expr
-                        && let Expr::Variable(var_name) = &**var_expr
-                        && let Some(node_val) = row.get(var_name)
-                    {
+                    let (var_name, prop_name) = property_target(expr, "SET")?;
+                    // A row without the name is one where it is null.
+                    if let Some(node_val) = row.get(var_name) {
                         if let Value::Node(node) = node_val {
                             let vid = node.vid;
                             self.reject_unstored_node(vid, &node.labels, "SET")?;
@@ -4594,14 +4683,11 @@ impl Executor {
         for item in items {
             match item {
                 RemoveItem::Property(expr) => {
-                    if let Expr::Property(var_expr, prop_name) = expr
-                        && let Expr::Variable(var_name) = &**var_expr
-                    {
-                        if let Some(entry) = prop_removals.iter_mut().find(|(v, _)| v == var_name) {
-                            entry.1.push(prop_name.clone());
-                        } else {
-                            prop_removals.push((var_name.clone(), vec![prop_name.clone()]));
-                        }
+                    let (var_name, prop_name) = property_target(expr, "REMOVE")?;
+                    if let Some(entry) = prop_removals.iter_mut().find(|(v, _)| v == var_name) {
+                        entry.1.push(prop_name.clone());
+                    } else {
+                        prop_removals.push((var_name.clone(), vec![prop_name.clone()]));
                     }
                 }
                 RemoveItem::Labels { variable, labels } => {
@@ -5151,13 +5237,27 @@ impl Executor {
             .collect();
         let no_where = HashMap::new();
         let mut unnamed = Vec::new();
+        // The relationships matched so far. One match does not use a
+        // relationship twice, over all paths of the pattern, as in `MATCH`.
+        let mut matched_relationships = HashSet::new();
+        let several_relationships = pattern
+            .paths
+            .iter()
+            .flat_map(|path| &path.elements)
+            .filter(|element| matches!(element, PatternElement::Relationship(_)))
+            .count()
+            > 1;
 
         // Reconstruct Match logic from Planner (simplified for MERGE pattern)
         for original_path in &pattern.paths {
             let reversed = planner
                 .reversed_for_bound_anchor(original_path, &anchor_scope, &no_where)
                 .filter(|rev| Self::merge_reversal_is_legal(rev, row));
-            let path = Self::name_nodes(reversed.as_ref().unwrap_or(original_path), &mut unnamed);
+            let path = Self::name_elements(
+                reversed.as_ref().unwrap_or(original_path),
+                several_relationships,
+                &mut unnamed,
+            );
             let elements = &path.elements;
             let mut i = 0;
             while i < elements.len() {
@@ -5358,20 +5458,7 @@ impl Executor {
                                     };
 
                                     let is_variable_length = r.range.is_some();
-                                    // An anonymous relationship carrying a
-                                    // property map still needs a name: the
-                                    // filter below builds `var.prop = value`
-                                    // and the edge property columns are
-                                    // materialized under the step variable.
-                                    // Without one, MERGE's match phase ignored
-                                    // the map and treated any edge of the type
-                                    // as a match — so it skipped the write it
-                                    // exists to perform. Same defect as #166 in
-                                    // `plan_traverse_with_source`.
-                                    let step_variable = r.variable.clone().or_else(|| {
-                                        (r.properties.is_some() && !is_variable_length)
-                                            .then(|| planner.next_anon_var())
-                                    });
+                                    let step_variable = r.variable.clone();
                                     let type_name = &r.types[0];
 
                                     // Use TraverseMainByType for schemaless edge types
@@ -5385,6 +5472,8 @@ impl Executor {
 
                                     if is_schemaless {
                                         plan = LogicalPlan::TraverseMainByType {
+                                            // MERGE refuses a type that a plugin serves.
+                                            virtual_type_ids: Vec::new(),
                                             type_names: vec![type_name.clone()],
                                             input: Box::new(plan),
                                             direction: r.direction.clone(),
@@ -5408,7 +5497,7 @@ impl Executor {
                                             path_variable: None,
                                             is_variable_length,
                                             optional_pattern_vars: std::collections::HashSet::new(),
-                                            scope_match_variables: std::collections::HashSet::new(),
+                                            scope_match_variables: matched_relationships.clone(),
                                             edge_filter_expr: None,
                                             path_mode: crate::query::df_graph::nfa::PathMode::Trail,
                                         };
@@ -5446,7 +5535,7 @@ impl Executor {
                                             edge_properties: edge_props,
                                             is_variable_length,
                                             optional_pattern_vars: std::collections::HashSet::new(),
-                                            scope_match_variables: std::collections::HashSet::new(),
+                                            scope_match_variables: matched_relationships.clone(),
                                             edge_filter_expr: None,
                                             path_mode: crate::query::df_graph::nfa::PathMode::Trail,
                                             qpp_steps: None,
@@ -5511,8 +5600,11 @@ impl Executor {
                                         vars_in_scope.push(target_variable.clone());
                                     }
 
-                                    if let Some(sv) = &r.variable {
-                                        vars_in_scope.push(sv.clone());
+                                    if let Some(sv) = step_variable {
+                                        if !unnamed.contains(&sv) {
+                                            vars_in_scope.push(sv.clone());
+                                        }
+                                        matched_relationships.insert(sv);
                                     }
                                     i += 2;
                                 } else {
@@ -5589,20 +5681,34 @@ impl Executor {
         Ok(final_matches)
     }
 
-    /// `path` with a name for each node that has none, so that a filter can
-    /// speak of its labels and properties. Adds the names to `added`.
-    fn name_nodes(
+    /// `path` with a name for each element without one that the match has to
+    /// speak of. Adds the names to `added`.
+    ///
+    /// A filter reads the labels and properties of a node, and the properties
+    /// of a relationship, by name; without one a relationship's map was
+    /// ignored, and `MERGE` took any relationship of the type for a match. With
+    /// `name_relationships`, for a pattern of several, each has a name, by which
+    /// the others know what it matched.
+    fn name_elements(
         path: &uni_cypher::ast::PathPattern,
+        name_relationships: bool,
         added: &mut Vec<String>,
     ) -> uni_cypher::ast::PathPattern {
         let mut path = path.clone();
         for element in &mut path.elements {
-            if let PatternElement::Node(n) = element
-                && n.variable.as_ref().is_none_or(String::is_empty)
-            {
-                // Not `_anon_*`, which the row may hold from an earlier clause.
-                let name = format!("__merge_n{}", added.len());
-                n.variable = Some(name.clone());
+            // Not `_anon_*`, which the row may hold from an earlier clause.
+            let (variable, prefix) = match element {
+                PatternElement::Node(n) => (&mut n.variable, "__merge_n"),
+                PatternElement::Relationship(r)
+                    if name_relationships || (r.properties.is_some() && r.range.is_none()) =>
+                {
+                    (&mut r.variable, "__merge_r")
+                }
+                PatternElement::Relationship(_) | PatternElement::Parenthesized { .. } => continue,
+            };
+            if variable.as_ref().is_none_or(String::is_empty) {
+                let name = format!("{prefix}{}", added.len());
+                *variable = Some(name.clone());
                 added.push(name);
             }
         }
@@ -5884,10 +5990,8 @@ fn is_constant_default(expr: &Expr) -> bool {
                 && window_spec.is_none()
                 && !expr
                     .is_aggregate(&|n| crate::query::df_udfs_plugin::is_plugin_aggregate(None, n))
-                && !matches!(
-                    lower.as_str(),
-                    "rand" | "randomuuid" | "timestamp" | "id" | "elementid" | "labels" | "type"
-                )
+                && uni_query_functions::functions::is_repeatable(name)
+                && !matches!(lower.as_str(), "id" | "elementid" | "labels" | "type")
                 && args.iter().all(is_constant_default)
         }
         Expr::BinaryOp { left, right, .. } => {

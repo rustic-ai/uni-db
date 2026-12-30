@@ -17,7 +17,7 @@ This document provides a comprehensive reference for all Uni configuration optio
 
 Uni can be configured through:
 1. **Rust API** — `UniConfig` (available)
-2. **Environment Variables** — Selected operational overrides are supported (for example `UNI_ASYNC_FLUSH` and `UNI_FLUSH_STREAM_TIMEOUT`); a general `UNI_*` mapping is not implemented
+2. **Environment Variables** — Selected operational overrides are supported (`UNI_ASYNC_FLUSH` and `UNI_FLUSH_STREAM_TIMEOUT`; see [Environment Variables](#environment-variables)); a general `UNI_*` mapping is not implemented
 3. **Configuration File** — Planned (`uni.toml` or JSON)
 
 ```
@@ -234,7 +234,7 @@ pub struct UniConfig {
 | `execution_batch_size` | rows | `None` (8,192) | Rows per batch inside the query engine. Never changes results; smaller values bound per-batch memory |
 | `max_frontier_size` | count | 1,000,000 | Vertices a variable-length traversal may hold in one BFS frontier. Past it the search stops and the query carries a warning that its results are incomplete |
 | `auto_flush_threshold` | count | 10,000 | Mutations triggering auto-flush |
-| `auto_flush_interval` | duration | 5s | Time-based flush interval (None to disable) |
+| `auto_flush_interval` | duration | 5s | Time-based flush interval (`None` to disable) |
 | `auto_flush_min_mutations` | count | 1 | Minimum mutations for time-based flush |
 | `wal_enabled` | bool | true | Enable write-ahead logging |
 | `flush_drain_timeout` | duration | 900s | Max time `flush()` waits for in-flight async flushes to drain. Exceeding it is an **error**, never a silent partial flush |
@@ -264,6 +264,22 @@ pub struct UniConfig {
 | `fork_index_build_threshold` | rows | 10,000 | Min per-fork rows before a fork-local index build |
 | `fork_index_builder_interval` | duration | 30s | Fork index builder poll interval |
 | `disable_fork_index_builder` | bool | false | Skip spawning the fork index builder |
+| `flush_stream_timeout` | duration | 60s | How long an async flush may go without committing a table before it fails; at most 15 times that in all. Its commits stay in the WAL. `UNI_FLUSH_STREAM_TIMEOUT` sets the default |
+| `read_cut_refresh` | duration | `None` | How often a read-only handle looks for newer data: `None` means at every query for a local store and once a second for an object store; zero means at every query. See [Read cut](#read-cut-uniconfigread_cut_refresh) |
+| `commit_channel_capacity` | count | 256 | Commits a `watch()` stream may fall behind before it loses the oldest, which `CommitNotification::dropped_before` reports |
+| `ec_flush_interval` | duration | 1s | How long an eventually consistent trigger collects rows before it fires |
+| `ec_flush_threshold` | rows | 10,000 | Rows at which such a trigger fires earlier |
+| `crdt_decode_mode` | enum | `Strict` | What reading a damaged stored CRDT does: `Strict` is an error, `Lenient` logs it and returns it unchanged. Python: `config({"crdt_decode_mode": "lenient"})` |
+| `compaction`, `throttle`, `file_sandbox`, `object_store`, `index_rebuild` | struct | see below | One section each below |
+| `writer_lease` | struct | see [Writer lease](#writer-lease-uniconfigwriter_lease) | Timing of the single-writer lease and lock |
+| `plugin_limits`, `plugin_runtime_limits` | struct | none set | Bounds on one call into a plugin, and exceptions by runtime. See [Plugin limits](#plugin-limits-uniconfigplugin_limits) |
+
+The interval of a background task (`auto_flush_interval`, `compaction.check_interval`,
+`index_rebuild.worker_check_interval`, `fork_sweeper_interval`,
+`fork_index_builder_interval`) must be more than zero and at most a century. Opening a
+database with another value fails with `UniError::InvalidArgument`, which names the
+option. Zero does not mean "off": use `auto_flush_interval: None`,
+`compaction.enabled = false`, `disable_fork_sweeper` or `disable_fork_index_builder`.
 
 ### strict_schema
 
@@ -277,6 +293,8 @@ When `strict_schema` is `true`, CREATE and MERGE operations reject any label or 
 
 === "Python"
     ```python
+    import uni_db
+
     db = uni_db.UniBuilder.in_memory().strict_schema(True).build()
     # or via config dict:
     db = uni_db.UniBuilder.in_memory().config({"strict_schema": True}).build()
@@ -286,7 +304,7 @@ Error messages include the undeclared name and suggest using `db.schema()` to de
 
 ### Concurrency & Isolation
 
-Serializable Snapshot Isolation (SSI) with optimistic concurrency control is **enabled by default** (`ssi_enabled = true`). Each read-write transaction reads from a pinned snapshot and validates its read/write set at commit. When a concurrent commit has landed since the transaction's snapshot, the commit aborts with `UniError::SerializationConflict` (and a duplicate concurrent `MERGE` on a unique key aborts with `UniError::ConstraintConflict`). Contended writers should be wrapped in the Rust retry helpers `Session::transact_with_retry` (or the single-statement convenience `Session::execute_with_retry`), which re-run retriable conflicts; callers driving the database from another binding should catch the conflict error and retry the transaction.
+Serializable Snapshot Isolation (SSI) with optimistic concurrency control is **enabled by default** (`ssi_enabled = true`). Each read-write transaction reads from a pinned snapshot and validates its read/write set at commit. When a concurrent commit has landed since the transaction's snapshot, the commit aborts with `UniError::SerializationConflict` (and a duplicate concurrent `MERGE` on a unique key aborts with `UniError::ConstraintConflict`). Contended writers should be wrapped in the Rust retry helpers `Session::transact_with_retry` (or the single-statement convenience `Session::execute_with_retry`), which run the transaction again after a retriable conflict. In Python they are `uni_db.transact_with_retry(session, fn)`, `uni_db.async_transact_with_retry` and `Session.execute_with_retry`. See [Retrying](errors.md#retrying).
 
 Setting `ssi_enabled = false` reverts to last-writer-wins: concurrent read-modify-write transactions can silently lose updates, concurrent `MERGE` can create duplicate unique keys, and `FOR UPDATE` becomes a no-op (a warning is logged when a query requests it). This reproduces the pre-SSI behavior and is appropriate only for single-writer workloads or callers that guard read-modify-write externally.
 
@@ -396,6 +414,11 @@ pub struct FileSandboxConfig {
 
 **Security Note:** File sandbox MUST be enabled in server mode to prevent path traversal attacks (CWE-22).
 
+"Server mode" is a server of yours that embeds the database: Uni itself runs none. The Rust
+type `ServerConfig` (`allowed_origins`, `api_key`) is read by nothing, so setting it protects
+nothing. It is deprecated since 7.0.0 and goes away in 8.0.0; check origins and credentials in
+your server.
+
 With no allowed path every local file is refused. A path is checked after its links
 are followed, `COPY` then opens it without following any, and a link to a path that
 does not exist is refused.
@@ -493,9 +516,6 @@ pub struct LocyConfig {
     /// 0 means unlimited (default: 0)
     pub top_k_proofs: usize,
 
-    /// Override top_k_proofs during training. None uses top_k_proofs
-    /// for both training and inference (default: None)
-
     /// When true, BEST BY applies secondary sort for deterministic
     /// tie-breaking (default: true)
     pub deterministic_best_by: bool,
@@ -527,7 +547,8 @@ pub struct LocyConfig {
     pub classifier_provenance_store: Option<Arc<NeuralProvenanceStore>>,
 
     /// Whether QUERY commands are answered goal-directed (magic sets):
-    /// Auto (default), On or Off. Answers are the same in every mode
+    /// Auto (default), On, Off or Shadow (as On, but every rule is
+    /// still evaluated, to verify the rewrite). Answers are the same in every mode
     pub goal_directed: GoalDirected,
 
     /// Which rules' facts the result carries: All (default), Nothing or
@@ -561,7 +582,7 @@ pub struct LocyConfig {
 | `classifier_cache` | cache | None | Shared classifier-output cache (None = fresh per query) |
 | `classifier_cache_max` | count | 100,000 | Maximum entries in the per-query classifier cache |
 | `classifier_provenance_store` | store | None | Per-invocation classifier provenance read by EXPLAIN |
-| `goal_directed` | enum | `Auto` | Goal-directed (magic-set) answering of `QUERY` commands: `Auto`, `On`, `Off` |
+| `goal_directed` | enum | `Auto` | Goal-directed (magic-set) answering of `QUERY` commands: `Auto`, `On`, `Off`, or `Shadow`, which answers as `On` does and still evaluates every rule, to verify the answers |
 | `returned_rules` | enum | `All` | Which rules' facts the result carries: `All`, `Nothing`, `Only(names)` |
 
 `max_iterations` is also the backstop for a recursive `FOLD` over an aggregate
@@ -588,7 +609,7 @@ OPTIONS {type: 'hnsw_sq', metric: 'cosine', m: 32, ef_construction: 400}
 | Option | Values / default |
 |--------|------------------|
 | `type` | `flat`, `ivf_flat`, `ivf_pq` (default), `ivf_sq`, `ivf_rq`, `hnsw` / `hnsw_sq`, `hnsw_flat`, `hnsw_pq`, `muvera`; `sparse` on a `SPARSE_VECTOR(N)` property |
-| `metric` | `cosine` (default), `l2` (`euclidean`), `dot`, `l1` (`manhattan`), `hamming`, `jaccard` |
+| `metric` | `cosine` (default), `l2` (`euclidean`), `dot`, `l1` (`manhattan`). `hamming` and `jaccard` are refused: no index serves them. `VECTOR_DISTANCE(a, b, 'hamming')` computes them row by row |
 | `partitions` | IVF partitions (default 256); optional for the HNSW types |
 | `m`, `ef_construction` | HNSW graph degree and build beam (defaults 16 and 200) |
 | `sub_vectors` | PQ sub-vectors for `ivf_pq` / `hnsw_pq` (default derived from the dimension); an explicit value must divide it |
@@ -614,7 +635,7 @@ Environment variables in use today:
 | `RUST_LOG` | Log level filter |
 | `AWS_*` (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3`, `AWS_ALLOW_HTTP`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_PROFILE`, `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, …) | Every S3 store's client, below the typed configuration and storage options |
 | `GOOGLE_*`, `GOOGLE_APPLICATION_CREDENTIALS`, `SERVICE_ACCOUNT` | Every GCS store's client |
-| `AZURE_*` (`AZURE_STORAGE_ACCOUNT_NAME`, `AZURE_STORAGE_ACCOUNT_KEY`, …), `IDENTITY_ENDPOINT` | Every Azure store's client |
+| `AZURE_*` (`AZURE_STORAGE_ACCOUNT`, `AZURE_STORAGE_ACCESS_KEY`, `AZURE_STORAGE_SAS_TOKEN`, …), `IDENTITY_ENDPOINT` | Every Azure store's client. `AZURE_STORAGE_ACCOUNT_NAME` and `AZURE_STORAGE_ACCOUNT_KEY` are accepted too |
 
 ---
 
@@ -835,7 +856,8 @@ Configuration file support is planned, but the schema is **TBD**. Do not rely on
 
 ### Schema JSON Format
 
-The metadata fields `created_at` (labels), `state` (labels, edge types, properties) and `added_in` (properties) are optional: a missing `created_at` defaults to the load time, `state` to `"Active"` and `added_in` to `1`. The example shows them for completeness.
+The metadata fields `created_at` (labels), `state` (labels, edge types, properties) and `added_in` (properties) are optional: a missing `created_at` defaults to the load time, `state` to `"Active"` and `added_in` to `1`. The example shows them for completeness. An index is
+refused if its property is not declared or its type cannot have such an index.
 
 ```json
 {
@@ -879,6 +901,12 @@ The metadata fields `created_at` (labels), `state` (labels, edge types, properti
       },
       "year": {
         "type": "Int32",
+        "nullable": true,
+        "added_in": 1,
+        "state": "Active"
+      },
+      "venue": {
+        "type": "String",
         "nullable": true,
         "added_in": 1,
         "state": "Active"
@@ -959,7 +987,7 @@ The JSON schema parser is generally case-sensitive for enum values. Use PascalCa
 | Point | `{"Point": "Geographic"}` | Point; also `"Cartesian2D"`, `"Cartesian3D"` |
 | CRDT | `{"Crdt": "GCounter"}` | CRDT; also `GSet`, `ORSet`, `LWWRegister`, `LWWMap`, `Rga`, `VectorClock`, `VCRegister` |
 | List | `{"List": "String"}` | Homogeneous list of the inner type |
-| Map | `{"Map": ["String", "Int64"]}` | Key/value map (key type, value type) |
+| Map | `{"Map": ["String", "Int64"]}` | Key/value map; the key type is `"String"` |
 
 ---
 

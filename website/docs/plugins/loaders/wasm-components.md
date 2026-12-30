@@ -264,6 +264,9 @@ cargo build --target wasm32-wasip2 --release
 This produces `target/wasm32-wasip2/release/example_wasm_geo.wasm` — a
 self-describing Component Model binary ready to load.
 
+For a plugin that calls the host, see `examples/example-wasm-net/` (HTTP) and
+`examples/example-wasm-graph/` (a graph algorithm).
+
 ## Loading
 
 Load the component bytes and pass the capability grants. Grants use the
@@ -275,7 +278,17 @@ host-query, KMS or secret interface, so `Filesystem` / `HostQuery` / `Kms` /
 `Secret` grants link nothing here (a guest algorithm still needs `HostQuery`
 to project the graph).
 
+The published wheels have no WebAssembly loaders. To see whether your build has them:
+
+```python
+import uni_db
+
+print(hasattr(uni_db.Uni, "load_wasm_component"))  # True in a build with the feature
+```
+
 === "Python"
+
+    <!-- doc-run: skip reason="the wheel has no WebAssembly loaders" -->
 
     ```python
     from uni_db import Uni
@@ -295,15 +308,19 @@ to project the graph).
     #   algorithms_registered  -> []
     #   effective_capabilities -> []   (declared ∩ granted)
     #   denied_capabilities    -> []
+    #   limits                 -> {"call_timeout": 30.0, ...}
 
     # Now callable from Cypher by its registered qname:
     rows = db.session().query(
-        "RETURN `ai.example.geo.haversine`(48.8566, 2.3522, 51.5074, -0.1278) AS km"
+        "RETURN ai.example.geo.haversine(48.8566, 2.3522, 51.5074, -0.1278) AS km"
     )
     ```
 
     `grants` defaults to `None`, which grants the scalar / aggregate /
-    procedure surfaces. On `AsyncUni`, `load_wasm_component` is awaitable
+    procedure surfaces. `limits` bounds each call; see
+    [Quotas](../trust-and-capabilities.md#quotas). A bare `"Network"` admits every
+    address the plugin's manifest names;
+    [narrow it from Rust](../trust-and-capabilities.md#bare-names). On `AsyncUni`, `load_wasm_component` is awaitable
     with the same signature and return shape. The method is gated behind
     the `wasm-plugins` cargo feature, which the published wheels omit; build
     the bindings with `maturin develop --features wasm-plugins` to get it.
@@ -335,7 +352,7 @@ to project the graph).
     `load_wasm_component` returns a `LoadOutcome` carrying `plugin_id`,
     `version`, `scalars_registered`, `aggregates_registered`,
     `procedures_registered`, `algorithms_registered`,
-    `effective_capabilities`, and `denied_capabilities`. `effective_capabilities` is the intersection
+    `effective_capabilities`, `denied_capabilities` and `limits`. `effective_capabilities` is the intersection
     of the manifest's declared capabilities with the host grants;
     `denied_capabilities` lists declared-but-ungranted ones for
     diagnostics.

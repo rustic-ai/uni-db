@@ -6,14 +6,24 @@ use colored::Colorize;
 use prettytable::{Cell, Row, Table};
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
+use std::ffi::OsString;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use uni_db::{ExplainOutput, ProfileOutput, QueryResult, Uni};
 
 pub async fn run_repl(db: &Uni) -> Result<()> {
     let mut rl = DefaultEditor::new()?;
 
-    // Load history if it exists; absence is not an error.
-    let _ = rl.load_history("history.txt");
+    let history = history_file(|name| std::env::var_os(name), std::env::home_dir());
+    if let Some(file) = &history {
+        match rl.load_history(file) {
+            // The first session has none yet.
+            Err(ReadlineError::Io(e)) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => warn_of_history("read", file, &e),
+            Ok(()) => {}
+        }
+    }
 
     println!("{}", "Welcome to UniDB CLI".green().bold());
     println!("Type 'help' for commands or enter a Cypher query.");
@@ -56,8 +66,56 @@ pub async fn run_repl(db: &Uni) -> Result<()> {
         }
     }
 
-    rl.save_history("history.txt")?;
+    if let Some(file) = &history {
+        // Only what this session adds: another one may have written since. It
+        // is no reason to report a session as failed that did its work.
+        let kept = create_private_dir(file)
+            .map_err(ReadlineError::Io)
+            .and_then(|()| rl.append_history(file));
+        if let Err(e) = kept {
+            warn_of_history("write", file, &e);
+        }
+    }
     Ok(())
+}
+
+/// The file that keeps the prompt's history, in the user's state directory.
+///
+/// That is `$XDG_STATE_HOME`, on Windows `%LOCALAPPDATA%`, and otherwise
+/// `.local/state` in `home`. A relative path in a variable is ignored, as the
+/// XDG base directory specification asks: the file would be in whatever
+/// directory the prompt was started in. `None` if there is no such directory.
+fn history_file(var: impl Fn(&str) -> Option<OsString>, home: Option<PathBuf>) -> Option<PathBuf> {
+    let from_var = |name| var(name).map(PathBuf::from).filter(|dir| dir.is_absolute());
+    let state = from_var("XDG_STATE_HOME")
+        .or_else(|| cfg!(windows).then(|| from_var("LOCALAPPDATA")).flatten())
+        .or_else(|| {
+            home.filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(".local").join("state"))
+        })?;
+    Some(state.join("uni").join("history.txt"))
+}
+
+/// Creates the directory of `file`, which only the user can read: statements
+/// contain data.
+fn create_private_dir(file: &Path) -> std::io::Result<()> {
+    let Some(dir) = file.parent() else {
+        return Ok(());
+    };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+/// Says that the history could not be used; the prompt works without it.
+fn warn_of_history(what: &str, file: &Path, e: &ReadlineError) {
+    eprintln!(
+        "{} could not {what} the history in {}: {e}",
+        "warn:".yellow(),
+        file.display()
+    );
 }
 
 fn print_help() {
@@ -246,7 +304,56 @@ fn print_profile(output: ProfileOutput) {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_query_keyword;
+    use super::{create_private_dir, history_file, strip_query_keyword};
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    /// Where the history is kept with `XDG_STATE_HOME` and a home directory.
+    fn kept(state: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+        let var = |name: &str| {
+            state
+                .filter(|_| name == "XDG_STATE_HOME")
+                .map(OsString::from)
+        };
+        history_file(var, home.map(PathBuf::from))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_history_is_in_the_state_directory() {
+        let at = |path| Some(PathBuf::from(path));
+        assert_eq!(
+            kept(Some("/state"), Some("/home/u")),
+            at("/state/uni/history.txt")
+        );
+        let default = at("/home/u/.local/state/uni/history.txt");
+        assert_eq!(kept(None, Some("/home/u")), default);
+        assert_eq!(kept(Some(""), Some("/home/u")), default);
+    }
+
+    #[test]
+    fn the_history_is_never_in_the_current_directory() {
+        assert_eq!(kept(Some("state"), Some("home")), None);
+        assert_eq!(kept(None, None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_user_can_look_into_the_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("uni_history_{}", std::process::id()));
+        let file = root.join("uni").join("history.txt");
+        create_private_dir(&file).unwrap();
+        // The next session finds it.
+        create_private_dir(&file).unwrap();
+        let mode = std::fs::metadata(root.join("uni"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn strips_uppercase_keyword() {

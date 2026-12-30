@@ -69,7 +69,7 @@ use uni_locy::{
 
 use super::common::arrow_err;
 use super::locy_bdd::bdd_probability;
-use super::locy_fixpoint::{FixpointRulePlan, pre_fold_column_name, yield_positions_in};
+use super::locy_fixpoint::{FixpointRulePlan, fold_input_column, yield_positions_in};
 use super::locy_keys::KeyColumns;
 use super::locy_row_hash::{ROW_HASH_WIDTH, hash, row_hash};
 use crate::query::planner_locy_types::{
@@ -880,8 +880,9 @@ struct Fallbacks(std::cell::RefCell<Vec<(String, usize)>>);
 /// #315), once evaluation has decided it, at most once per rule.
 ///
 /// `groups` is how many of its facts rest on shared evidence, `example` one
-/// of them, `fallbacks` those whose recomputation fell back, and `premise`
-/// the sentence that names the sharing. In a mode that resolves sharing
+/// of them, `fallbacks` those whose recomputation fell back, `premise` the
+/// sentence that names the sharing, and `effect` what an unresolved value is
+/// worth. In a mode that resolves sharing
 /// with no fallback, the report is the informational
 /// `SharedDependencyResolved`; otherwise it is the
 /// `SharedProbabilisticDependency` warning, saying whether resolution was
@@ -894,6 +895,7 @@ fn report_shared_dependency(
     example: Option<String>,
     fallbacks: &Fallbacks,
     premise: &str,
+    effect: &str,
     ctx: &ExactCtx<'_>,
 ) {
     if groups == 0 {
@@ -910,8 +912,8 @@ fn report_shared_dependency(
         (InferenceMode::Approximate, _) => RuntimeWarning {
             code: RuntimeWarningCode::SharedProbabilisticDependency,
             message: format!(
-                "{premise} Results may overestimate probability: exact_probability is \
-                 off, so the shared evidence was counted once per proof."
+                "{premise} {effect}: exact inference is off (`exact_probability`, or \
+                 the `BddExact` semiring)."
             ),
             rule_name: rule.to_string(),
             variable_count: None,
@@ -952,7 +954,7 @@ fn report_shared_dependency(
         (_, false) => RuntimeWarning {
             code: RuntimeWarningCode::SharedProbabilisticDependency,
             message: format!(
-                "{premise} Results may overestimate probability: {} of {groups} shared \
+                "{premise} {effect}: {} of {groups} shared \
                  group(s) needed more than max_bdd_variables ({}) and kept the \
                  independence value.",
                 fallbacks.len(),
@@ -1021,7 +1023,7 @@ impl LineageStore {
         else {
             return Ok(());
         };
-        let prob_name = pre_fold_column_name(rule, fold.input_col_index).ok_or_else(|| {
+        let prob_name = fold_input_column(rule, fold).ok_or_else(|| {
             internal(format!(
                 "rule '{}': PROB fold input column {} out of range",
                 rule.name, fold.input_col_index
@@ -1253,13 +1255,22 @@ impl LineageStore {
         };
         // Shared only through a fact it references is that rule's warning;
         // this rule's is for its own rows. Reported once the recomputation
-        // has run, by what it achieved.
+        // has run, by what it achieved. A fact that is certain or impossible
+        // by one derivation is so by all of them, since a fact's value is
+        // part of what it is: independence got it right.
+        let approximate = !ctx.exact && ctx.top_k().is_none();
+        let settled = if approximate {
+            settled_facts(rule, &facts, prob_name)?
+        } else {
+            HashSet::new()
+        };
         let shared_groups: HashSet<&FactKey> = derivations
-            .values()
-            .filter(|(key, rows)| {
-                rows.len() > 1 || analysis.locally_shared(&(rule.name.clone(), *key))
+            .iter()
+            .filter(|(identity, (key, rows))| {
+                (rows.len() > 1 || analysis.locally_shared(&(rule.name.clone(), *key)))
+                    && !settled.contains(*identity)
             })
-            .map(|(key, _)| key)
+            .map(|(_, (key, _))| key)
             .collect();
         let fallbacks = Fallbacks::default();
         let report = |fallbacks: &Fallbacks| {
@@ -1274,10 +1285,12 @@ impl LineageStore {
                      independence assumption.",
                     rule.name
                 ),
+                "The value of such a fact is that of one derivation, and can be too low \
+                 or too high",
                 ctx,
             );
         };
-        if !ctx.exact && ctx.top_k().is_none() {
+        if approximate {
             report(&fallbacks);
             return Ok(facts);
         }
@@ -1408,6 +1421,7 @@ impl LineageStore {
                      intermediate facts, violating the independence assumption.",
                     rule.name
                 ),
+                "Results may overestimate probability",
                 ctx,
             );
         };
@@ -1433,7 +1447,7 @@ impl LineageStore {
             report(&fallbacks);
             return Ok((pre_fold, outcome));
         }
-        let prob_name = pre_fold_column_name(rule, fold.input_col_index)
+        let prob_name = fold_input_column(rule, fold)
             .ok_or_else(|| internal(format!("rule '{}': PROB column out of range", rule.name)))?;
         let mut exact: HashMap<FactKey, Option<f64>> = HashMap::new();
         let mut kept_one: HashSet<FactKey> = HashSet::new();
@@ -1891,6 +1905,37 @@ fn has_lineage(snapshot: &HashMap<String, Arc<RuleLineage>>, fact: &FactId) -> b
     snapshot.contains_key(&fact.0)
 }
 
+/// The identities of the published facts whose value is exactly 0 or 1.
+///
+/// # Errors
+///
+/// Fails when a batch lacks a yield or PROB column, or a value is no number.
+fn settled_facts(
+    rule: &FixpointRulePlan,
+    facts: &[RecordBatch],
+    prob_name: &str,
+) -> DFResult<HashSet<Vec<u8>>> {
+    let mut settled = HashSet::new();
+    for batch in facts.iter().filter(|b| b.num_rows() > 0) {
+        let schema = batch.schema();
+        let (yield_indices, _) = yield_positions_in(rule, &schema)?;
+        let prob = schema.index_of(prob_name).map_err(|_| {
+            internal(format!(
+                "rule '{}': PROB column `{prob_name}` is missing from a fact batch",
+                rule.name
+            ))
+        })?;
+        let identities = fact_columns(rule, batch, &yield_indices);
+        for row in 0..batch.num_rows() {
+            let value = f64_at(batch.column(prob).as_ref(), row, prob_name)?;
+            if value.is_some_and(|p| p == 0.0 || p == 1.0) {
+                settled.insert(identities.key(row)?);
+            }
+        }
+    }
+    Ok(settled)
+}
+
 /// The rows of a lineage fact.
 ///
 /// # Errors
@@ -2203,6 +2248,7 @@ mod tests {
             prob_column_name: Some("p".into()),
             non_linear: false,
             yield_projection: Vec::new(),
+            node_keys: Vec::new(),
         }
     }
 

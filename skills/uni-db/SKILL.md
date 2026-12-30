@@ -83,7 +83,7 @@ db = Uni.open("./my_db")
 db.schema() \
     .label("Person") \
         .property("name", DataType.STRING()) \
-        .property("age", DataType.INT64()) \
+        .property_nullable("age", DataType.INT64()) \
     .apply()
 
 # Write via transaction
@@ -99,6 +99,12 @@ for row in result:
 
 db.shutdown()
 ```
+
+**`.property()` and `.vector()` declare a required (`NOT NULL`) value.** Every write
+of the label must supply it, or fails with `UniConstraintError` / `UniError::Constraint`.
+Declare optional values with `.property_nullable()`, an optional vector with
+`.property_nullable("embedding", DataType.vector(384))`. In Cypher DDL it is the other
+way round: `CREATE LABEL Person (name STRING NOT NULL, age INT)` makes only `name` required.
 
 ---
 
@@ -116,7 +122,7 @@ async fn main() -> uni_db::Result<()> {
     db.schema()
         .label("Person")
             .property("name", DataType::String)
-            .property("age", DataType::Int64)
+            .property_nullable("age", DataType::Int64)
         .apply().await?;
 
     // Write via transaction
@@ -210,6 +216,18 @@ MATCH (n:Person {name: 'Alice'}) DETACH DELETE n
 
 ### Parameters
 
+<!-- doc-run: fresh -->
+<!-- doc-run: setup
+from uni_db import DataType, Uni
+
+db = Uni.temporary()
+db.schema() \
+    .label("Person") \
+        .property("name", DataType.STRING()) \
+        .property_nullable("age", DataType.INT64()) \
+    .apply()
+session = db.session()
+-->
 ```python
 # Python — inline params
 result = session.query(
@@ -222,7 +240,7 @@ session.params().set("min_age", 25)
 result = session.query("MATCH (p:Person) WHERE p.age > $session.min_age RETURN p")
 
 # Python — builder pattern
-result = session.query_with("MATCH (n:Person) WHERE n.age > $age") \
+result = session.query_with("MATCH (n:Person) WHERE n.age > $age RETURN n") \
     .param("age", 25) \
     .timeout(5.0) \
     .fetch_all()
@@ -237,9 +255,18 @@ with session.tx() as tx:
     tx.execute("CREATE (:Person {name: 'Bob', age: 25})")
     result = tx.commit()
     print(f"Committed {result.mutations_committed} mutations at version {result.version}")
+```
 
-# Async equivalent
-async with await session.tx() as tx:
+The async equivalent, inside an async function:
+
+<!-- doc-run: setup
+from uni_db import AsyncUni
+
+async_db = await AsyncUni.temporary()
+async_session = async_db.session()
+-->
+```python
+async with await async_session.tx() as tx:
     await tx.execute("CREATE (:Person {name: 'Alice'})")
     await tx.commit()
 ```
@@ -253,7 +280,7 @@ raises `LabelNotFound` / `EdgeTypeNotFound`), so declare them first:
 db.schema() \
     .label("Person") \
         .property("name", DataType.STRING()) \
-        .property("age", DataType.INT64()) \
+        .property_nullable("age", DataType.INT64()) \
     .done().edge_type("KNOWS", ["Person"], ["Person"]) \
         .property("since", DataType.INT64()) \
     .apply()
@@ -271,14 +298,17 @@ with session.tx() as tx:
 print(f"Inserted {stats.vertices_inserted} vertices, {stats.edges_inserted} edges")
 ```
 
+The load does not belong to the transaction: `writer.commit()` alone makes it durable
+and visible. `tx.commit()` adds nothing to it, and a rollback does not undo it.
+
 ### Schema Definition
 
 ```python
 db.schema() \
     .label("Person") \
         .property("name", DataType.STRING()) \
-        .property("age", DataType.INT64()) \
-        .vector("embedding", 384) \
+        .property_nullable("age", DataType.INT64()) \
+        .property_nullable("embedding", DataType.vector(384)) \
         .index("name", "btree") \
     .done().label("Company") \
         .property("name", DataType.STRING()) \
@@ -456,7 +486,7 @@ MATCH (a)-[r:KNOWS]->(b) RETURN r, created_at(r), updated_at(r)
 
 4. **Commit durability and L1 flush differ** -- With `wal_enabled: true` (default), commit persists the WAL before publishing mutations. `flush()` moves committed L0 data into Lance L1; defaults trigger it at 10,000 mutations or after 5 seconds with pending mutations. Disabling WAL removes crash recovery for unflushed writes.
 
-5. **VID vs UniId vs ext_id** -- VID is internal (u64 auto-increment), UniId is content-hash (SHA3-256), ext_id is user-supplied string. Use `ext_id` for MERGE and user-facing lookups.
+5. **VID vs UniId vs ext_id** -- VID is internal (u64, increasing with gaps; `id(n)`), UniId is a content hash (SHA3-256) used by fork diff and promote, which Cypher cannot read, ext_id is a user-supplied string. Use `ext_id` for MERGE and user-facing lookups.
 
 6. **Schema-first for columnar performance** -- Define labels and properties via `db.schema()` before bulk loading. Without schema, properties go to JSONB overflow and lose columnar benefits. Use `strict_schema: true` in `UniConfig` to reject writes with undeclared labels/edge types.
 
@@ -472,9 +502,9 @@ MATCH (a)-[r:KNOWS]->(b) RETURN r, created_at(r), updated_at(r)
 
 12. **Cartesian products from disconnected patterns** -- `MATCH (a:Person), (b:Company)` creates a cross product of all persons and companies. Connect patterns or use WITH to pipeline results.
 
-13. **BulkWriter for initial data loading** -- `tx.bulk_writer()` bypasses WAL and can defer index rebuilds. Rows are staged and become visible only at `commit()`; `abort()` discards everything the load wrote. Measure throughput for your workload.
+13. **BulkWriter for initial data loading** -- `tx.bulk_writer()` bypasses WAL and can defer index rebuilds. Rows are staged and become visible only at `commit()`; `abort()` discards everything the load wrote. **A load commits on its own**: `writer.commit()` makes it durable and visible whatever becomes of the transaction, whose commit adds nothing and whose rollback does not undo it. Measure throughput for your workload.
 
-14. **Context managers for transactions** -- Always use `with session.tx() as tx:` (or `async with`) to guarantee auto-rollback on exceptions. Explicitly commit successful work; leaving the context without committing rolls it back.
+14. **Context managers for transactions** -- Always use `with session.tx() as tx:` (or `async with`) to guarantee auto-rollback on exceptions. Explicitly commit successful work; leaving the context without committing rolls it back. Keep the `Uni` object in a variable as long as its sessions are in use: when Python collects it the database closes, so `Uni.temporary().session()` gives a session that cannot write (`UniWriterFencedError: ... the handle was closed`).
 
 15. **Locy DERIVE in a transaction** -- When `locy()` is called on a Transaction, DERIVE commands automatically apply mutations to the transaction. On a Session (read-only), DERIVE returns a `DerivedFactSet` that must be explicitly applied via `tx.apply(derived)`.
 
@@ -491,6 +521,8 @@ Symptoms: read latency that is flat early in the run and then steps up to severa
 Levers (`UniConfig`):
 
 ```rust
+use uni_db::{UniConfig, common::config::CompactionConfig};
+
 let config = UniConfig {
     // Suppress the 5-second timer-based flush; rely only on the count
     // threshold (default 10,000 mutations). Useful for benchmark runs
@@ -560,7 +592,7 @@ When the SKILL.md overview is insufficient for the user's task, load the appropr
 | User's task | Load reference |
 |---|---|
 | Writing/debugging Cypher queries, WHERE clauses, pattern matching | `references/cypher.md` |
-| Python API usage, async patterns, builders, result types | `references/python-api.md` |
+| Python API usage, async patterns, builders, result types, dates/times/durations in Python | `references/python-api.md` |
 | Rust API usage, builders, error handling, blocking API | `references/rust-api.md` |
 | Pydantic models, OGM, QueryBuilder (incl. `vector_search`/`sparse_search`/`hybrid_search` + `.search_scores`), relationships | `references/pydantic-ogm.md` |
 | Vector search, sparse vectors, FTS, 3-way hybrid search, similar_to, embeddings | `references/vector-hybrid-search.md` |

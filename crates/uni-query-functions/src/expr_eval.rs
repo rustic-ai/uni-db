@@ -15,6 +15,7 @@ use uni_common::{TemporalValue, UniError, Value, semantics, statement_limits};
 
 use crate::datetime::{TemporalType, classify_temporal, eval_datetime_function};
 use crate::df_udfs::checked_int_op;
+use crate::row_eval::node;
 use uni_cypher::ast::{BinaryOp, UnaryOp};
 
 /// Evaluate a binary operation on two already-evaluated values.
@@ -345,16 +346,14 @@ pub fn is_list_item(element: &Value, item: &Value) -> Option<bool> {
 ///
 /// # Errors
 ///
-/// When `right` is neither a list nor null.
+/// When `right` is neither a list, a vector nor null.
 pub fn eval_in_op(left: &Value, right: &Value) -> Result<Value> {
-    let items = match right {
-        Value::List(items) => items,
-        // Null is a list nothing is known of.
-        Value::Null => return Ok(Value::Null),
-        _ => return Err(anyhow!("Right side of IN must be a list")),
+    // Null is a list nothing is known of.
+    let Some(items) = node::elements(right, "IN")? else {
+        return Ok(Value::Null);
     };
     let mut unknown = false;
-    for item in items {
+    for item in items.iter() {
         match is_list_item(left, item) {
             Some(true) => return Ok(Value::Bool(true)),
             None => unknown = true,
@@ -821,52 +820,70 @@ pub(crate) fn eval_size(arg: &Value) -> Result<Value> {
 /// `id`, `elementId`, `type`, `labels` and `properties` over a node or edge in
 /// either encoding (`Value::Node` / `Value::Edge`, or an entity map).
 ///
-/// A value that is not the right kind of entity is NULL. `type()` of an edge
-/// carried by its numeric type id is an error: naming it needs the schema,
-/// which only the executor's own `type()` has.
+/// Null for null and for an entity an `OPTIONAL MATCH` did not find.
+///
+/// # Errors
+///
+/// For a value of another type (TCK Graph3 \[9\], Graph4 \[6\], Graph9 \[5\] to
+/// \[7\]). Also for `type()` of an edge carried by its numeric type id: naming
+/// it needs the schema, which only the executor's own `type()` has.
 pub(crate) fn eval_entity_function(name: &str, arg: &Value) -> Result<Value> {
-    Ok(match name {
-        "ID" => match (arg.entity_vid(), arg.entity_eid()) {
-            (Some(vid), _) => Value::Int(vid.as_u64() as i64),
-            (None, Some(eid)) => Value::Int(eid.as_u64() as i64),
-            (None, None) => Value::Null,
-        },
-        "ELEMENTID" => match (arg.entity_vid(), arg.entity_eid()) {
-            (Some(vid), _) => Value::String((vid.as_u64() as i64).to_string()),
-            (None, Some(eid)) => Value::String((eid.as_u64() as i64).to_string()),
-            (None, None) => Value::Null,
-        },
+    if node::is_absent(arg) {
+        return Ok(Value::Null);
+    }
+    let requires = |function: &str, what: &str| {
+        anyhow!(
+            "TypeError: InvalidArgumentValue - {function}() requires {what} argument, got {}",
+            cypher_type_name(arg)
+        )
+    };
+    let id = || {
+        arg.entity_ref().map(|entity| match entity {
+            EntityRef::Vertex(vid) => vid.as_u64() as i64,
+            EntityRef::Edge(eid) => eid.as_u64() as i64,
+        })
+    };
+    const ENTITY: &str = "a node or relationship";
+    match name {
+        "ID" => id().map(Value::Int).ok_or_else(|| requires("id", ENTITY)),
+        "ELEMENTID" => id()
+            .map(|id| Value::String(id.to_string()))
+            .ok_or_else(|| requires("elementId", ENTITY)),
         "TYPE" => match arg.edge_type_ref() {
-            Some(uni_common::value::EdgeTypeRef::Name(type_name)) => Value::String(type_name),
-            Some(uni_common::value::EdgeTypeRef::Id(type_id)) => {
-                return Err(anyhow!(
-                    "type() cannot name edge type id {type_id} without the schema"
-                ));
-            }
-            None => Value::Null,
+            Some(uni_common::value::EdgeTypeRef::Name(type_name)) => Ok(Value::String(type_name)),
+            Some(uni_common::value::EdgeTypeRef::Id(type_id)) => Err(anyhow!(
+                "type() cannot name edge type id {type_id} without the schema"
+            )),
+            None => Err(requires("type", "a relationship")),
         },
-        "LABELS" => arg.entity_labels().map_or(Value::Null, |labels| {
-            Value::List(labels.into_iter().map(Value::String).collect())
-        }),
+        "LABELS" => arg
+            .entity_labels()
+            .map(|labels| Value::List(labels.into_iter().map(Value::String).collect()))
+            .ok_or_else(|| requires("labels", "a node")),
         "PROPERTIES" => match (arg.entity_properties(), arg) {
-            (Some(props), _) => Value::Map(props),
-            // A plain map is its own properties.
-            (None, Value::Map(map)) => Value::Map(
-                map.iter()
-                    .filter(|(k, _)| !uni_common::core::schema::is_reserved_property_name(k))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            ),
-            (None, _) => Value::Null,
+            (Some(props), _) => Ok(Value::Map(props)),
+            // A plain map is its own properties, whatever its keys are called
+            // (TCK Graph9 [4]).
+            (None, Value::Map(map)) => Ok(Value::Map(map.clone())),
+            (None, _) => Err(requires("properties", "a node, relationship or map")),
         },
         _ => unreachable!("eval_entity_function is called only for entity functions"),
-    })
+    }
 }
 
+/// `keys()` of a map, a node or a relationship.
+///
+/// [`Value::property_names`] drops an entity's null-valued properties, which do
+/// not exist, and keeps a plain map's.
+///
+/// # Errors
+///
+/// For a value of another type.
 pub(crate) fn eval_keys(arg: &Value) -> Result<Value> {
+    if node::is_absent(arg) {
+        return Ok(Value::Null);
+    }
     match arg {
-        // One definition with the `keys` UDF: `Value::property_names` drops
-        // an entity's null-valued properties and keeps a plain map's.
         Value::Node(_) | Value::Edge(_) | Value::Map(_) => Ok(Value::List(
             arg.property_names()
                 .unwrap_or_default()
@@ -874,32 +891,40 @@ pub(crate) fn eval_keys(arg: &Value) -> Result<Value> {
                 .map(Value::String)
                 .collect(),
         )),
-        Value::Null => Ok(Value::Null),
-        _ => Err(anyhow!("keys() expects a Map, a node or a relationship")),
+        _ => Err(anyhow!(
+            "TypeError: InvalidArgumentValue - keys() requires a map, node or relationship \
+             argument, got {}",
+            cypher_type_name(arg)
+        )),
     }
 }
 
 pub(crate) fn eval_head(arg: &Value) -> Result<Value> {
     match arg {
         Value::List(arr) => Ok(arr.first().cloned().unwrap_or(Value::Null)),
-        Value::Null => Ok(Value::Null),
-        _ => Err(anyhow!("head() expects a List")),
+        other => Ok(node::elements(other, "head()")?
+            .and_then(|items| items.first().cloned())
+            .unwrap_or(Value::Null)),
     }
 }
 
 pub(crate) fn eval_tail(arg: &Value) -> Result<Value> {
     match arg {
         Value::List(arr) => Ok(Value::List(arr.get(1..).unwrap_or_default().to_vec())),
-        Value::Null => Ok(Value::Null),
-        _ => Err(anyhow!("tail() expects a List")),
+        other => Ok(
+            node::elements(other, "tail()")?.map_or(Value::Null, |items| {
+                Value::List(items.get(1..).unwrap_or_default().to_vec())
+            }),
+        ),
     }
 }
 
 pub(crate) fn eval_last(arg: &Value) -> Result<Value> {
     match arg {
         Value::List(arr) => Ok(arr.last().cloned().unwrap_or(Value::Null)),
-        Value::Null => Ok(Value::Null),
-        _ => Err(anyhow!("last() expects a List")),
+        other => Ok(node::elements(other, "last()")?
+            .and_then(|items| items.last().cloned())
+            .unwrap_or(Value::Null)),
     }
 }
 
@@ -1143,8 +1168,11 @@ pub(crate) fn eval_reverse(arg: &Value) -> Result<Value> {
     match arg {
         Value::String(s) => Ok(Value::String(s.chars().rev().collect())),
         Value::List(arr) => Ok(Value::List(arr.iter().rev().cloned().collect())),
-        Value::Null => Ok(Value::Null),
-        _ => Err(anyhow!("reverse() expects a string or list")),
+        other => Ok(
+            node::elements(other, "reverse()")?.map_or(Value::Null, |items| {
+                Value::List(items.iter().rev().cloned().collect())
+            }),
+        ),
     }
 }
 
@@ -1846,10 +1874,16 @@ fn extract_point_ms(val: &Value) -> Result<i64> {
 
 /// `uni.bitwise.*` of integers, under the names of [`crate::functions`].
 pub(crate) fn eval_bitwise_function(name: &str, args: &[&Value]) -> Result<Value> {
+    if args.iter().any(|arg| arg.is_null()) {
+        return Ok(Value::Null);
+    }
     let int = |i: usize| {
-        args[i]
-            .as_i64()
-            .ok_or_else(|| anyhow!("{name} requires integer arguments"))
+        args[i].as_i64().ok_or_else(|| {
+            anyhow!(
+                "TypeError: InvalidArgumentType - {name}() takes integers, got {}",
+                args[i].type_name()
+            )
+        })
     };
     let shift = |spelled: &str, left: bool| {
         crate::df_udfs::checked_bit_shift(spelled, int(0)?, int(1)?, left).map_err(|e| anyhow!(e))

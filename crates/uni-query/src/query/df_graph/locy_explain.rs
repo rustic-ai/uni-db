@@ -22,7 +22,10 @@ use super::locy_delta::{
     KeyTuple, RowStore, extract_cypher_conditions, extract_key, resolve_clause_with_is_refs,
 };
 
-use super::locy_eval::{eval_condition, normalize_graph_row, record_batches_to_locy_rows};
+use super::locy_eval::{
+    Bindings, eval_bound_condition, eval_bound_if_supported, normalize_graph_row,
+    record_batches_to_locy_rows,
+};
 use super::locy_traits::DerivedFactSource;
 
 /// A single term in a derivation proof: identifies one IS-ref dependency.
@@ -36,8 +39,10 @@ use super::locy_traits::DerivedFactSource;
 pub struct ProofTerm {
     /// Name of the IS-ref rule that produced this dependency.
     pub source_rule: String,
-    /// The hash of the consumed fact's KEY columns: the
-    /// [`ProvenanceAnnotation::fact_key`] of that fact's derivations.
+    /// The hash that names the consumed fact: of its KEY columns, the
+    /// [`ProvenanceAnnotation::fact_key`] of its derivations. A reference
+    /// recorded for EXPLAIN alone, to a rule without a FOLD, hashes every
+    /// column but the PROB one: several facts of such a rule can share a KEY.
     pub base_fact_id: Vec<u8>,
     /// The probability the derivation read for the consumed fact: the factor
     /// it contributes to the derivation's [`ProvenanceAnnotation::proof_probability`].
@@ -96,6 +101,9 @@ pub struct ProvenanceAnnotation {
 #[derive(Debug)]
 pub struct ProvenanceStore {
     entries: RwLock<HashMap<Vec<u8>, Vec<ProvenanceAnnotation>>>,
+    /// The whole-fact hash of each derivation of a rule without a FOLD, by
+    /// [`ProvenanceAnnotation::derivation`] (see [`ProofTerm::base_fact_id`]).
+    whole_facts: RwLock<HashMap<Vec<u8>, Vec<u8>>>,
     /// The lineage of every `MNOR`/`MPROD` rule evaluated in this run, which
     /// exact inference and shared-proof detection read.
     lineage: super::locy_lineage::LineageStore,
@@ -108,6 +116,7 @@ impl ProvenanceStore {
     pub fn new() -> Self {
         Self {
             entries: RwLock::new(HashMap::new()),
+            whole_facts: RwLock::new(HashMap::new()),
             lineage: super::locy_lineage::LineageStore::new(),
             annotations: true,
         }
@@ -139,6 +148,22 @@ impl ProvenanceStore {
     /// The lineage of the run's `MNOR`/`MPROD` rules.
     pub(crate) fn lineage(&self) -> &super::locy_lineage::LineageStore {
         &self.lineage
+    }
+
+    /// Records that `derivation` derives the fact whose whole-fact hash is
+    /// `fact`.
+    pub(crate) fn name_whole_fact(&self, derivation: Vec<u8>, fact: Vec<u8>) {
+        if let Ok(mut guard) = self.whole_facts.write() {
+            guard.insert(derivation, fact);
+        }
+    }
+
+    /// The whole-fact hash of each derivation it was recorded for.
+    fn whole_facts(&self) -> HashMap<Vec<u8>, Vec<u8>> {
+        self.whole_facts
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     /// Record a provenance annotation. First-derivation-wins: if the hash is already
@@ -332,7 +357,9 @@ pub async fn explain_rule(
 /// Each recorded derivation of a matching fact is a child of the root, and
 /// each derivation's children are the facts it references
 /// ([`ProvenanceAnnotation::support`]), expanded into their own derivations
-/// (see [`ModeATree::node`]).
+/// (see [`ModeATree::node`]). A fact of a rule with a FOLD has one derivation
+/// per folded row; each shows the fact, and what it added to it only in
+/// `graph_fact` and `proof_probability`.
 ///
 /// Returns `None`, which hands over to Mode B, when no derivation of the rule
 /// was recorded or none matches the query's `WHERE`.
@@ -372,24 +399,36 @@ async fn explain_rule_mode_a(
             e.rule_name.clone(),
             e.iteration,
             format_graph_fact(&visible_row(&e.fact_row)),
+            e.clause_index,
+            e.derivation.clone(),
         )
     });
+    let entries = shown_entries(entries, program, derived_store);
+    let whole_facts = tracker.whole_facts();
     let mut by_fact: HashMap<(String, Vec<u8>), Vec<usize>> = HashMap::new();
-    for (i, entry) in entries.iter().enumerate() {
-        by_fact
-            .entry((entry.rule_name.clone(), entry.fact_key.clone()))
-            .or_default()
-            .push(i);
+    for (i, (entry, _)) in entries.iter().enumerate() {
+        let whole = whole_facts
+            .get(&entry.derivation)
+            .filter(|whole| **whole != entry.fact_key);
+        for id in std::iter::once(&entry.fact_key).chain(whole) {
+            by_fact
+                .entry((entry.rule_name.clone(), id.clone()))
+                .or_default()
+                .push(i);
+        }
     }
 
     // Filter the rule's entries by the WHERE expression.
     let mut matching: Vec<usize> = Vec::new();
-    for (i, entry) in entries.iter().enumerate() {
+    for (i, (entry, shown)) in entries.iter().enumerate() {
         if entry.rule_name != rule_name {
             continue;
         }
         let keep = match &query.where_expr {
-            Some(where_expr) => eval_condition(where_expr, &entry.fact_row, "EXPLAIN RULE WHERE")?,
+            Some(where_expr) => {
+                let bindings = Bindings::with_params(shown, fact_source.params());
+                eval_bound_condition(where_expr, &bindings, "EXPLAIN RULE WHERE")?
+            }
             None => true,
         };
         if keep {
@@ -405,6 +444,7 @@ async fn explain_rule_mode_a(
         program,
         entries: &entries,
         by_fact: &by_fact,
+        whole_facts: &whole_facts,
         approximate_groups,
     };
     let mut root = DerivationNode {
@@ -428,13 +468,79 @@ async fn explain_rule_mode_a(
     Ok(Some(root))
 }
 
-/// A fact row without the engine's hidden columns (`__deriv_*`), which are
-/// derivation identity, not bindings.
+/// Whether a clause of `rule` folds, so that its facts have one row per KEY.
+fn has_fold(rule: &CompiledRule) -> bool {
+    rule.clauses.iter().any(|clause| !clause.fold.is_empty())
+}
+
+/// Each derivation in `entries` with the row of the fact it derives.
+///
+/// The row recorded for a rule with a FOLD is one of the rows that were folded,
+/// and its fold column is what that row added. The fact is the published row
+/// of the KEY. A derivation of no fact is left out: a condition after the FOLD
+/// dropped its KEY, or a clause of a higher PRIORITY derived the KEY as well.
+fn shown_entries(
+    entries: Vec<ProvenanceAnnotation>,
+    program: &CompiledProgram,
+    derived_store: &RowStore,
+) -> Vec<(ProvenanceAnnotation, FactRow)> {
+    type Published<'a> = (Vec<String>, HashMap<KeyTuple, &'a FactRow>);
+    let mut folded: HashMap<&str, Published<'_>> = HashMap::new();
+    for (name, rule) in program.rule_catalog.iter().filter(|(_, r)| has_fold(r)) {
+        // A rule whose facts were not kept is shown as it was recorded.
+        let Some(relation) = derived_store.get(name) else {
+            continue;
+        };
+        let keys: Vec<String> = rule
+            .yield_schema
+            .iter()
+            .filter(|c| c.is_key)
+            .map(|c| c.name.clone())
+            .collect();
+        let facts = relation
+            .rows
+            .iter()
+            .map(|row| (extract_key(row, &keys), row))
+            .collect();
+        folded.insert(name.as_str(), (keys, facts));
+    }
+    let priority = |entry: &ProvenanceAnnotation| {
+        program
+            .rule_catalog
+            .get(&entry.rule_name)
+            .and_then(|rule| rule.clauses.get(entry.clause_index))
+            .and_then(|clause| clause.priority)
+            .unwrap_or(i64::MIN)
+    };
+    let mut kept: HashMap<(String, Vec<u8>), i64> = HashMap::new();
+    for entry in &entries {
+        let fact = (entry.rule_name.clone(), entry.fact_key.clone());
+        let highest = kept.entry(fact).or_insert(i64::MIN);
+        *highest = (*highest).max(priority(entry));
+    }
+    entries
+        .into_iter()
+        .filter_map(|entry| {
+            let shown = match folded.get(entry.rule_name.as_str()) {
+                None => visible_row(&entry.fact_row),
+                Some((keys, facts)) => {
+                    let fact = (entry.rule_name.clone(), entry.fact_key.clone());
+                    if kept.get(&fact) != Some(&priority(&entry)) {
+                        return None;
+                    }
+                    visible_row(facts.get(&extract_key(&entry.fact_row, keys))?)
+                }
+            };
+            Some((entry, shown))
+        })
+        .collect()
+}
+
+/// A fact row without the engine's hidden columns (`__deriv_*`, `__priority`),
+/// which say how a row was derived and ranked and are no bindings.
 fn visible_row(row: &FactRow) -> FactRow {
     row.iter()
-        .filter(|(k, _)| {
-            !k.starts_with(crate::query::planner_locy_types::FOLD_DISCRIMINATOR_COL_PREFIX)
-        })
+        .filter(|(k, _)| !super::locy_fixpoint::is_hidden_column(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
@@ -542,9 +648,13 @@ async fn hydrate_annotations(
 /// The recorded derivations Mode A builds its tree from.
 struct ModeATree<'a> {
     program: &'a CompiledProgram,
-    entries: &'a [ProvenanceAnnotation],
-    /// Each fact's derivations, by `(rule, KEY hash)`.
+    /// Each with the row of the fact it derives.
+    entries: &'a [(ProvenanceAnnotation, FactRow)],
+    /// The derivations of the facts a [`ProofTerm`] can name, by rule and
+    /// [`ProofTerm::base_fact_id`].
     by_fact: &'a HashMap<(String, Vec<u8>), Vec<usize>>,
+    /// See [`ProvenanceStore::whole_facts`].
+    whole_facts: &'a HashMap<Vec<u8>, Vec<u8>>,
     approximate_groups: Option<&'a HashMap<String, Vec<String>>>,
 }
 
@@ -553,6 +663,41 @@ impl ModeATree<'_> {
     fn approximate(&self, rule: &str) -> bool {
         self.approximate_groups
             .is_some_and(|ag| ag.contains_key(rule))
+    }
+
+    /// The fact derivation `index` derives, by its rule and most exact hash.
+    fn fact(&self, index: usize) -> (String, Vec<u8>) {
+        let entry = &self.entries[index].0;
+        let id = self
+            .whole_facts
+            .get(&entry.derivation)
+            .unwrap_or(&entry.fact_key);
+        (entry.rule_name.clone(), id.clone())
+    }
+
+    /// The derivations of the fact `term` names.
+    ///
+    /// Lineage names a fact by its KEY, which facts of a PROB rule without a
+    /// FOLD can share. They differ in their probability, which `term` has; one
+    /// corrected by exact inference matches none, and all are taken.
+    fn derivations(&self, term: &ProofTerm) -> Vec<usize> {
+        let named = (term.source_rule.clone(), term.base_fact_id.clone());
+        let mut found = self.by_fact.get(&named).cloned().unwrap_or_default();
+        let by_probability = self
+            .program
+            .rule_catalog
+            .get(&term.source_rule)
+            .is_some_and(|r| !has_fold(r) && r.yield_schema.iter().any(|c| c.is_prob));
+        let is_read = |&d: &usize| {
+            self.entries[d]
+                .0
+                .proof_probability
+                .is_some_and(|p| p.clamp(0.0, 1.0) == term.prob)
+        };
+        if by_probability && found.iter().any(is_read) {
+            found.retain(is_read);
+        }
+        found
     }
 
     /// The node of derivation `index`, with the facts it references below
@@ -571,30 +716,41 @@ impl ModeATree<'_> {
         expanded: &mut HashSet<(String, Vec<u8>)>,
         depth: usize,
     ) -> DerivationNode {
-        let entry = &self.entries[index];
+        let (entry, shown) = &self.entries[index];
         let rule = self.program.rule_catalog.get(&entry.rule_name);
         let approximate = self.approximate(&entry.rule_name);
         let row = visible_row(&entry.fact_row);
-        let fact = format!("[iter={}] {}", entry.iteration, format_graph_fact(&row));
-        let own = (entry.rule_name.clone(), entry.fact_key.clone());
+        let mut fact = format!("[iter={}] {}", entry.iteration, format_graph_fact(shown));
+        // What a folded row added, which the fact's columns do not say.
+        let added: FactRow = row
+            .iter()
+            .filter(|(k, v)| !shown.get(*k).is_some_and(|s| same_value(s, v)))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !added.is_empty() {
+            fact.push_str(&format!(" from {}", format_graph_fact(&added)));
+        }
+        let own = self.fact(index);
         let pushed = path.insert(own.clone());
         let mut children = Vec::new();
         for term in &entry.support {
-            let key = (term.source_rule.clone(), term.base_fact_id.clone());
-            let derivations = self.by_fact.get(&key);
-            let leaf = |what: &str| self.leaf(&term.source_rule, derivations, what);
-            if derivations.is_none() {
+            let derivations = self.derivations(term);
+            let first = derivations.first().copied();
+            let leaf = |what: &str| self.leaf(&term.source_rule, first, what);
+            let Some(key) = first.map(|d| self.fact(d)) else {
                 // Every rule of the run records provenance, so this is a fact
                 // no derivation was recorded for: shown, not hidden.
                 children.push(leaf("(not recorded)"));
-            } else if path.contains(&key) {
+                continue;
+            };
+            if path.contains(&key) {
                 children.push(leaf("(cycle)"));
             } else if depth == 0 {
                 children.push(leaf("(depth limit)"));
             } else if !expanded.insert(key) {
                 children.push(leaf("(derived above)"));
             } else {
-                for &d in derivations.into_iter().flatten() {
+                for d in derivations {
                     children.push(self.node(d, path, expanded, depth - 1));
                 }
             }
@@ -610,7 +766,7 @@ impl ModeATree<'_> {
                 .and_then(|c| c.priority)
                 .or_else(|| rule.and_then(|r| r.priority)),
             along_values: rule.map_or_else(HashMap::new, |r| extract_along_values(&row, r)),
-            bindings: row,
+            bindings: shown.clone(),
             children,
             graph_fact: Some(if approximate {
                 format!("[APPROXIMATE] {fact}")
@@ -627,17 +783,18 @@ impl ModeATree<'_> {
     }
 
     /// A leaf for a referenced fact of `rule` that is not expanded here,
-    /// carrying the bindings of its first derivation, if any.
-    fn leaf(&self, rule: &str, derivations: Option<&Vec<usize>>, what: &str) -> DerivationNode {
-        let bindings = derivations
-            .and_then(|d| d.first())
-            .map(|&d| visible_row(&self.entries[d].fact_row))
-            .unwrap_or_default();
+    /// carrying its bindings and the clause of its `first` derivation, if any.
+    fn leaf(&self, rule: &str, first: Option<usize>, what: &str) -> DerivationNode {
+        let first = first.map(|d| &self.entries[d]);
+        let clause_index = first.map_or(0, |(entry, _)| entry.clause_index);
+        let compiled = self.program.rule_catalog.get(rule);
         DerivationNode {
             rule: rule.to_string(),
-            clause_index: 0,
-            priority: self.program.rule_catalog.get(rule).and_then(|r| r.priority),
-            bindings,
+            clause_index,
+            priority: first
+                .and_then(|_| compiled?.clauses.get(clause_index)?.priority)
+                .or_else(|| compiled.and_then(|r| r.priority)),
+            bindings: first.map(|(_, shown)| shown.clone()).unwrap_or_default(),
             along_values: HashMap::new(),
             children: Vec::new(),
             graph_fact: Some(what.to_string()),
@@ -690,7 +847,13 @@ async fn explain_rule_mode_b(
     let filtered: Vec<FactRow> = if let Some(where_expr) = &query.where_expr {
         facts
             .into_iter()
-            .map(|row| Ok(eval_condition(where_expr, &row, "EXPLAIN RULE WHERE")?.then_some(row)))
+            .map(|row| {
+                let bindings = Bindings::with_params(&row, fact_source.params());
+                Ok(
+                    eval_bound_condition(where_expr, &bindings, "EXPLAIN RULE WHERE")?
+                        .then_some(row),
+                )
+            })
             .filter_map(Result::transpose)
             .collect::<Result<_, LocyError>>()?
     } else {
@@ -849,7 +1012,7 @@ fn build_derivation_node<'a>(
                 if !same_key {
                     continue;
                 }
-                match yields_match(clause, &row, fact) {
+                match yields_match(clause, &row, fact_source.params(), fact)? {
                     Some(true) => {
                         verified = Some(row);
                         break;
@@ -992,17 +1155,23 @@ fn build_derivation_node<'a>(
 /// derivation of another fact. A FOLD output and a PROB value are not
 /// compared (a body row carries neither: a fold aggregates rows, and a PROB
 /// value has referenced probabilities multiplied in). A column whose
-/// expression the body row cannot evaluate (one calling a function the
-/// in-memory evaluator does not have) makes the answer `None`: it is unknown,
-/// not a match.
+/// expression the in-memory evaluator cannot do (one calling a function it does
+/// not have) makes the answer `None`: it is unknown, not a match.
+///
+/// # Errors
+///
+/// When an expression the evaluator can do fails: a missing parameter used to
+/// read as "unknown" too, so another clause could be named the cause.
 fn yields_match(
     clause: &uni_locy::types::CompiledClause,
     row: &FactRow,
+    params: &uni_common::Params,
     fact: &FactRow,
-) -> Option<bool> {
+) -> Result<Option<bool>, LocyError> {
     let uni_cypher::locy_ast::RuleOutput::Yield(yield_clause) = &clause.output else {
-        return Some(true);
+        return Ok(Some(true));
     };
+    let bindings = Bindings::with_params(row, params);
     let fold_outputs: HashSet<&str> = clause.fold.iter().map(|f| f.name.as_str()).collect();
     let mut all_compared = true;
     for item in &yield_clause.items {
@@ -1014,29 +1183,30 @@ fn yields_match(
             (None, uni_cypher::ast::Expr::Variable(v)) => v.as_str(),
             _ => continue,
         };
-        if fold_outputs.contains(name) {
+        // A body row does not hold what the FOLD makes of the group.
+        let folded = uni_cypher::visit::reads_of(&item.expr, fold_outputs.iter().copied());
+        if !folded.is_empty() {
             continue;
         }
         let Some(expected) = fact.get(name) else {
             continue;
         };
-        match super::locy_eval::eval_expr(&item.expr, row) {
-            Ok(value) => {
+        match eval_bound_if_supported(&item.expr, &bindings)? {
+            Some(value) => {
                 if !same_value(&value, expected) {
-                    return Some(false);
+                    return Ok(Some(false));
                 }
             }
-            Err(e) => {
+            None => {
                 tracing::debug!(
                     column = name,
-                    error = %e,
                     "EXPLAIN RULE: a yielded value could not be computed from the body row"
                 );
                 all_compared = false;
             }
         }
     }
-    all_compared.then_some(true)
+    Ok(all_compared.then_some(true))
 }
 
 /// Whether two values are one in a fact, where a null is null and a NaN is NaN.

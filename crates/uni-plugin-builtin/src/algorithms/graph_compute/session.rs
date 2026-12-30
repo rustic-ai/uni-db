@@ -61,7 +61,7 @@ use super::{Arena, BUDGET_CHECK_CHUNK, WorkBudget};
 pub enum Direction {
     /// Follow out-edges (`u -> v`).
     Out,
-    /// Follow in-edges (`v -> u`).
+    /// Follow in-edges (`v -> u`). Requires the reverse adjacency, as `Both`.
     In,
     /// Follow both out- and in-edges (the union). Requires the projection to
     /// carry the reverse adjacency (`includeReverse: true`); a `Both` kernel over
@@ -69,16 +69,16 @@ pub enum Direction {
     Both,
 }
 
-/// Fail-closed guard for [`Direction::Both`]: it unions the out- and in-CSR, so
-/// it requires the projection's reverse adjacency. A guest asking for `Both` on
-/// an out-only projection (e.g. one built with `includeReverse: false`) gets a
-/// named error rather than a silent out-only result (G5, matching the WS-A
-/// no-silent-drop discipline). `Out`/`In` are unaffected.
-fn require_reverse_for_both(dir: Direction, graph: &GraphProjection) -> Result<(), FnError> {
-    if matches!(dir, Direction::Both) && !graph.has_reverse() {
-        return Err(error::arg_validation(
-            "Direction::Both requires a projection built with includeReverse: true",
-        ));
+/// Fail-closed guard for [`Direction::In`] and [`Direction::Both`], which read
+/// the projection's reverse adjacency. A guest asking for one of them on an
+/// out-only projection (one built with `includeReverse: false`) gets a named
+/// error, rather than no edges for `In` or an out-only result for `Both` (G5,
+/// matching the WS-A no-silent-drop discipline).
+fn require_reverse(dir: Direction, graph: &GraphProjection) -> Result<(), FnError> {
+    if !matches!(dir, Direction::Out) && !graph.has_reverse() {
+        return Err(error::arg_validation(format!(
+            "Direction::{dir:?} requires a projection built with includeReverse: true"
+        )));
     }
     Ok(())
 }
@@ -1462,7 +1462,7 @@ impl GraphCompute for AlgoSession {
 
     fn degrees(&mut self, g: Handle, dir: Direction) -> Result<Handle, FnError> {
         let graph = Arc::clone(self.table.get_graph(g)?);
-        require_reverse_for_both(dir, &graph)?;
+        require_reverse(dir, &graph)?;
         let n = graph.vertex_count();
         self.charge(n as u64)?;
         let values: Vec<f64> = (0..n as u32)
@@ -1923,7 +1923,7 @@ impl GraphCompute for AlgoSession {
             "expand",
         )?;
         let graph = Arc::clone(self.table.get_graph(g)?);
-        require_reverse_for_both(dir, &graph)?;
+        require_reverse(dir, &graph)?;
         let front = self.table.get_set(frontier)?.clone();
         let excl = self.exclude_set_for(exclude, g, "expand")?;
         let mut out = VertexSet::with_capacity(graph.vertex_count());
@@ -1999,7 +1999,7 @@ impl GraphCompute for AlgoSession {
             "spmv",
         )?;
         let graph = Arc::clone(self.table.get_graph(g)?);
-        require_reverse_for_both(dir, &graph)?;
+        require_reverse(dir, &graph)?;
         let n = graph.vertex_count();
         let input = self.table.get_tensor(vec)?;
         if input.len() != n {

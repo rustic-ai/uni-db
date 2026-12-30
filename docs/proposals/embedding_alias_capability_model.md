@@ -1,5 +1,7 @@
 # Proposal: Capability-based embedding alias model (fixes #129 + #130)
 
+> **State on 2026-12-29:** Shipped in 2.5.0.
+
 Status: **Implemented** (rev. 3 — open-validation + write-routing landed with tests; §4.2/§4.3/§4.4
 mark what was built and how it diverged from rev. 2's recommendation)
 Author: (design)

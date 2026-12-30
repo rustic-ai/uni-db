@@ -1,5 +1,7 @@
 # Plan: upgrade Lance 13.0.0 to 14.0.2
 
+> **State on 2026-12-29:** Shipped in 5.2.0.
+
 Status: **done**; see §11 for what was built and how it differs from the plan.
 Date: 2026-11-14
 

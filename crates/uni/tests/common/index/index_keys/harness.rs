@@ -18,6 +18,7 @@
 // Rust guideline compliant
 
 use anyhow::Result;
+use uni_db::core::schema::{IndexDefinition, ScalarIndexConfig, ScalarIndexType};
 use uni_db::{Uni, UniConfig, Value};
 
 /// One query of a differential run.
@@ -96,6 +97,21 @@ pub async fn run(db: &Uni, stmt: &str) -> Result<()> {
     tx.execute(stmt).await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// Records a BTree index on `{label}.{property}` in the catalog, past the checks a
+/// declaration makes, as an earlier release did.
+pub fn record_btree(db: &Uni, name: &str, label: &str, property: &str) -> Result<()> {
+    db.schema_manager()
+        .add_index(IndexDefinition::Scalar(ScalarIndexConfig {
+            name: name.into(),
+            label: label.into(),
+            properties: vec![property.into()],
+            index_type: ScalarIndexType::BTree,
+            where_clause: None,
+            metadata: Default::default(),
+            key: None,
+        }))
 }
 
 /// The rows of `case` on `db`, each rendered, sorted.

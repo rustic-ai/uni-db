@@ -33,6 +33,7 @@ use uni_store::runtime::{SnapshotView, TxIdReservoir};
 
 use crate::api::UniInner;
 use crate::api::statement::TxView;
+use crate::api::statement_stack::stack_for;
 
 /// Longest wait for one `FOR UPDATE` row lock.
 ///
@@ -329,13 +330,16 @@ impl TxGate {
         if !may_lock_for_update(cypher) {
             return Ok(());
         }
-        let Ok(ast) = uni_cypher::parse(cypher) else {
-            // Execution surfaces the parse error uniformly.
+        // The walks and the drop of the syntax tree recurse as deep as it is.
+        let collected = uni_query::deep_stack::run(stack_for(cypher), || {
+            // Execution surfaces a parse error uniformly.
+            let ast = uni_cypher::parse(cypher).ok()?;
+            crate::api::for_update::locks_for_update(&ast)
+                .then(|| crate::api::for_update::collect_for_update_keys(&ast, params))
+        });
+        let Some(collected) = collected else {
             return Ok(());
         };
-        if !crate::api::for_update::locks_for_update(&ast) {
-            return Ok(());
-        }
         if !self.db.config.ssi_enabled {
             // Surfaced loudly so a runtime misconfiguration does not silently
             // drop pessimistic locking.
@@ -346,7 +350,6 @@ impl TxGate {
             );
             return Ok(());
         }
-        let collected = crate::api::for_update::collect_for_update_keys(&ast, params);
         if collected.unsupported {
             tracing::warn!(
                 "FOR UPDATE applied to an unsupported pattern (only single keyed nodes are \

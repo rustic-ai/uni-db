@@ -454,7 +454,7 @@ async fn read(
     match get_with_timeout(store, path, INTENT_TIMEOUT).await {
         Ok(result) => {
             let bytes = result.bytes().await?;
-            let intent: BulkFlushIntent = serde_json::from_slice(&bytes)?;
+            let intent: BulkFlushIntent = uni_store::store_utils::parse_stored(path, &bytes)?;
             Ok(Some(intent))
         }
         Err(e) if is_not_found(&e) => Ok(None),
@@ -876,10 +876,9 @@ pub(crate) async fn raise_snapshot_hwm(storage: &StorageManager, version: u64) -
                 String::new(),
                 storage.schema_manager().schema().schema_version,
             );
-            // An older binary may have staged the load, with its own UIDs.
-            first.writer_features.retain(|f| {
-                f != uni_common::core::schema::WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS
-            });
+            // An older binary may have staged the load, so nothing is known of
+            // its rows.
+            uni_common::core::schema::StoreMark::retain_those_in(&mut first.writer_features, &[]);
             first
         }
     };

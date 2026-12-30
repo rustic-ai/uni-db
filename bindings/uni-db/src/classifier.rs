@@ -101,6 +101,7 @@ fn classify_under_gil(
     callable: &Py<PyAny>,
     inputs: &[ClassifyInput],
 ) -> ClassifierResult<Vec<f64>> {
+    let _callback = uni_plugin_pyo3::callback::enter();
     // Build Python argument: list of dicts.
     let py_inputs = PyList::empty(py);
     for inp in inputs {

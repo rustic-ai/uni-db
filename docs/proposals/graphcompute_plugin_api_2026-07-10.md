@@ -1,6 +1,8 @@
 # GraphCompute — a guest-authorable coarse-kernel graph API (2026-07-10)
 
-**Status:** Design proposal — **implementation-ready**. Revised 2026-07-10 after a 6-stream verification + adversarial design review (all `file:line` citations re-verified at HEAD `ae9eb1c68` / v3.5.0; kernel catalog dry-run against every claimed algorithm and repaired). Handoff surface: guest contract §4.6, acceptance tests + anti-gaming rules §9, ratified decisions §11, pinned constants §12, phase sizing §8.
+> **State on 2026-12-29:** Shipped in 3.0.0.
+
+Design proposal. Revised 2026-07-10 after a 6-stream verification + adversarial design review (all `file:line` citations re-verified at HEAD `ae9eb1c68` / v3.5.0; kernel catalog dry-run against every claimed algorithm and repaired). Handoff surface: guest contract §4.6, acceptance tests + anti-gaming rules §9, ratified decisions §11, pinned constants §12, phase sizing §8.
 **Author context:** Grounded by a 5-stream code+literature audit (graph internals, loader binding mechanisms, external prior art, use-case demand, adversarial pitfalls). Every claim about the current tree is cited `file:line`.
 **Supersedes the P3-tier deferral** in `docs/proposals/plugin_framework_gaps_2026-07-07.md` (§9 tier P3: guest algorithms "gated/niche… pure-compute breadth only"; §0: "no guest loader parses" the `Algorithm` kind). That deferral was calibrated to *the current `GraphView` API shape* (borrowed slices, in-process only), not to a fundamental limit. This proposal shows guest-authored graph algorithms are tractable across **all four** loaders once we stop moving graph data and move only opaque handles — and is itself the "trigger" that tier asked to wait for.
 

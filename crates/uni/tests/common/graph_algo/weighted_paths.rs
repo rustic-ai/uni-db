@@ -136,14 +136,15 @@ async fn negative_weights_are_refused_or_right() -> Result<()> {
     );
     let mut wrong = Vec::new();
     let ends = format!("startNode: {a}, endNode: {b}, ");
-    for (name, args) in [
-        ("dijkstra", ends.clone()),
-        ("bidirectionalDijkstra", ends.clone()),
-        ("kShortestPaths", format!("{ends}k: 1, ")),
-        ("harmonicCentrality", String::new()),
+    for (name, args, output) in [
+        ("dijkstra", ends.clone(), "nodeId"),
+        ("bidirectionalDijkstra", ends.clone(), "distance"),
+        ("kShortestPaths", format!("{ends}k: 1, "), "path"),
+        ("harmonicCentrality", String::new(), "nodeId"),
     ] {
         let q = format!(
-            "CALL uni.algo.{name}({NATIVE}, {{{args}weightProperty: 'w'}}) RETURN count(*)"
+            "CALL uni.algo.{name}({NATIVE}, {{{args}weightProperty: 'w'}}) \
+             YIELD {output} RETURN count(*)"
         );
         match db.session().query(&q).await {
             Err(UniError::InvalidArgument { message, .. })
@@ -194,6 +195,17 @@ async fn negative_weights_are_refused_or_right() -> Result<()> {
         ),
         (
             format!(
+                "CALL uni.algo.diameter({NATIVE}, {{weightProperty: 'w'}}) \
+                 YIELD diameter, path RETURN path, size(path) AS nodes, path[0] = {a} AS first"
+            ),
+            vec![vec![
+                Value::List(vec![int(a), int(c)]),
+                int(2),
+                Value::Bool(true),
+            ]],
+        ),
+        (
+            format!(
                 "CALL uni.algo.metrics({NATIVE}, {{weightProperty: 'w'}}) \
                  YIELD diameter, radius RETURN diameter, radius"
             ),
@@ -240,8 +252,11 @@ async fn on_a_negative_cycle(call: &str) -> Result<()> {
         .replace("$c", &c.to_string())
         .replace("$graph", NATIVE);
     let q = format!("CALL uni.algo.{q} RETURN count(*)");
-    eprintln!("{q}: {:?}", rows(&db, &q).await);
-    Ok(())
+    // The statement has to reach the algorithm: only that may refuse the cycle.
+    match rows(&db, &q).await {
+        Err(e) if matches!(e.downcast_ref(), Some(UniError::Parse { .. })) => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Every algorithm that reads weights ends on a negative cycle, with an
@@ -273,20 +288,20 @@ macro_rules! ends_on_a_negative_cycle {
 }
 
 ends_on_a_negative_cycle! {
-    diameter: "diameter($graph, {weightProperty: 'w'})",
-    metrics: "metrics($graph, {weightProperty: 'w'})",
-    harmonic: "harmonicCentrality($graph, {weightProperty: 'w'})",
-    all_pairs: "allPairsShortestPath($graph, {weightProperty: 'w'})",
-    dijkstra: "dijkstra($graph, {startNode: $a, weightProperty: 'w'})",
-    dijkstra_to_end: "dijkstra($graph, {startNode: $a, endNode: $c, weightProperty: 'w'})",
-    bidirectional: "bidirectionalDijkstra($graph, {startNode: $a, endNode: $c, weightProperty: 'w'})",
-    k_shortest: "kShortestPaths($graph, {startNode: $a, endNode: $c, k: 3, weightProperty: 'w'})",
-    bellman_ford: "bellmanFord($graph, {sourceNode: $a, weightProperty: 'w'})",
-    sssp: "sssp($a, {nodeLabels: ['N'], edgeTypes: ['E'], weightProperty: 'w'})",
-    mst: "mst($graph, {weightProperty: 'w'})",
-    eigenvector: "eigenvectorCentrality($graph, {weightProperty: 'w'})",
-    katz: "katzCentrality($graph, {weightProperty: 'w'})",
-    random_walk: "randomWalk($graph, {weightProperty: 'w'})",
-    max_flow: "maxFlow($graph, {sourceNode: $a, sinkNode: $c, capacityProperty: 'w'})",
-    ford_fulkerson: "fordFulkerson($graph, {sourceNode: $a, sinkNode: $c, capacityProperty: 'w'})",
+    diameter: "diameter($graph, {weightProperty: 'w'}) YIELD diameter",
+    metrics: "metrics($graph, {weightProperty: 'w'}) YIELD diameter",
+    harmonic: "harmonicCentrality($graph, {weightProperty: 'w'}) YIELD nodeId",
+    all_pairs: "allPairsShortestPath($graph, {weightProperty: 'w'}) YIELD sourceNodeId",
+    dijkstra: "dijkstra($graph, {startNode: $a, weightProperty: 'w'}) YIELD nodeId",
+    dijkstra_to_end: "dijkstra($graph, {startNode: $a, endNode: $c, weightProperty: 'w'}) YIELD nodeId",
+    bidirectional: "bidirectionalDijkstra($graph, {startNode: $a, endNode: $c, weightProperty: 'w'}) YIELD distance",
+    k_shortest: "kShortestPaths($graph, {startNode: $a, endNode: $c, k: 3, weightProperty: 'w'}) YIELD path",
+    bellman_ford: "bellmanFord($graph, {sourceNode: $a, weightProperty: 'w'}) YIELD nodeId",
+    sssp: "sssp($a, {nodeLabels: ['N'], edgeTypes: ['E'], weightProperty: 'w'}) YIELD nodeId",
+    mst: "mst($graph, {weightProperty: 'w'}) YIELD source",
+    eigenvector: "eigenvectorCentrality($graph, {weightProperty: 'w'}) YIELD nodeId",
+    katz: "katzCentrality($graph, {weightProperty: 'w'}) YIELD nodeId",
+    random_walk: "randomWalk($graph, {weightProperty: 'w'}) YIELD path",
+    max_flow: "maxFlow($graph, {sourceNode: $a, sinkNode: $c, capacityProperty: 'w'}) YIELD maxFlow",
+    ford_fulkerson: "fordFulkerson($graph, {sourceNode: $a, sinkNode: $c, capacityProperty: 'w'}) YIELD maxFlow",
 }

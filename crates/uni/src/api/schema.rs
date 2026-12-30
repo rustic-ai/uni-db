@@ -7,11 +7,12 @@ use std::path::Path;
 use uni_common::core::names;
 use uni_common::core::schema::{
     AnalyzerConfig, ConstraintDeclaration, ConstraintTarget, ConstraintType, DataType,
-    DistanceMetric, EmbeddingConfig, FullTextIndexConfig, IndexDefinition, ScalarIndexConfig,
-    ScalarIndexType, TokenizerConfig, VectorIndexConfig, VectorIndexType,
+    DistanceMetric, EmbeddingConfig, FullTextIndexConfig, IndexDefinition, RedeclaredProperty,
+    ScalarIndexConfig, ScalarIndexType, TokenizerConfig, VectorIndexConfig, VectorIndexType,
 };
 use uni_common::cypher_text::quote_identifier;
 use uni_common::{Result, UniError};
+use uni_store::runtime::RunningStatement;
 use uni_store::storage::declared_values::DeclaredEntity;
 
 /// Builder for defining and modifying the graph schema.
@@ -175,6 +176,7 @@ impl<'a> SchemaBuilder<'a> {
     }
 
     async fn apply_pending(self) -> Result<()> {
+        self.forget_dropped().await?;
         // From the first look at the catalog to the last index: a snapshot
         // restore replaces both.
         let _change = self
@@ -185,19 +187,6 @@ impl<'a> SchemaBuilder<'a> {
             .begin_change(None)
             .await?;
         let manager = &self.db.inner.schema;
-
-        // Changes apply one at a time to the live schema, so a property name
-        // refused part-way would leave the labels and properties before it
-        // behind although `apply` failed. Names are checked up front instead.
-        for change in &self.pending {
-            if let SchemaChange::AddProperty { name, .. } = change {
-                uni_common::core::schema::validate_property_name(name).map_err(|e| {
-                    UniError::Schema {
-                        message: e.to_string(),
-                    }
-                })?;
-            }
-        }
 
         // Labels this batch adds to the catalog. Each may already hold
         // vertices created schemaless, flushed into the main table only, which
@@ -337,15 +326,16 @@ impl<'a> SchemaBuilder<'a> {
 
         // The constraints this batch adds are checked against the rows their
         // targets already hold before anything is recorded or marked. The
-        // dry run learns which they are; nullability does not affect them.
-        let added_constraints = {
+        // dry run learns which they are, and the indexes added; nullability does
+        // not affect them.
+        let (added_constraints, declared_indexes) = {
             let base = manager.schema();
             let undecided = vec![None; self.pending.len()];
             let scratch = uni_common::core::schema::dry_run_draft(&base, |draft| {
                 build_draft(draft, &self.pending, &undecided)
             })
             .map_err(schema_error)?;
-            base.constraints_added_in(&scratch)
+            (base.constraints_added_in(&scratch), scratch.indexes)
         };
         if !added_constraints.is_empty() {
             self.db
@@ -388,10 +378,11 @@ impl<'a> SchemaBuilder<'a> {
                         name,
                         nullable,
                         ..
-                    } if !schema
-                        .properties
-                        .get(label_or_type)
-                        .is_some_and(|props| props.contains_key(name)) =>
+                    } if schema.is_only_dropped(label_or_type)
+                        || !schema
+                            .properties
+                            .get(label_or_type)
+                            .is_some_and(|props| props.contains_key(name)) =>
                     {
                         // Unflushed rows exist too; see `existing_row_count`.
                         let l0 = self
@@ -415,6 +406,16 @@ impl<'a> SchemaBuilder<'a> {
                 new_nullability.push(decided);
             }
         }
+
+        // What dropped indexes left in storage must not serve a new one. Those
+        // recorded already are skipped.
+        self.db
+            .inner
+            .storage
+            .index_manager()
+            .clear_leftovers(&declared_indexes)
+            .await
+            .map_err(crate::api::storage_error)?;
 
         // Every change is built on a draft and published together, after all
         // of them are accepted, storage is widened and the catalog is saved: a
@@ -477,47 +478,50 @@ impl<'a> SchemaBuilder<'a> {
                 .map_err(UniError::Internal)?;
         }
 
-        // Build the new indexes, label by label. The catalog already holds
-        // them, so each that could not be built is recorded as not built (not
-        // the `ONLINE` of the declaration), and every label is done before the
-        // first error is returned.
-        let mut labels: Vec<&str> = indexes_to_build.iter().map(|(l, _)| l.as_str()).collect();
-        labels.sort_unstable();
-        labels.dedup();
-        let mut first_error = None;
-        for label in labels {
-            for failure in self.db.indexes().rebuild_now(label).await? {
-                let index = failure.index.as_deref();
-                if let Some(index) = index {
-                    let declared_here = indexes_to_build
-                        .iter()
-                        .any(|(l, name)| l == label && name == index);
-                    if !declared_here {
-                        // An index declared before this batch, rebuilt with the
-                        // label. Its status says so; this declaration did not
-                        // fail.
-                        tracing::warn!(
-                            label,
-                            index,
-                            error = %failure.error,
-                            "an index declared earlier could not be rebuilt"
-                        );
-                        continue;
+        self.db.build_declared_indexes(&indexes_to_build).await
+    }
+
+    /// Checks the names of the properties, and takes away what a label or an
+    /// edge type that was dropped, and that this batch declares again, left.
+    async fn forget_dropped(&self) -> Result<()> {
+        // Before anything changes: a name refused part-way would leave the
+        // properties of a dropped label gone although `apply` failed.
+        for change in &self.pending {
+            if let SchemaChange::AddProperty { name, .. } = change {
+                uni_common::core::schema::validate_property_name(name).map_err(|e| {
+                    UniError::Schema {
+                        message: e.to_string(),
                     }
-                    self.db
-                        .inner
-                        .storage
-                        .index_manager()
-                        .record_failed_builds(&[index], &failure.error)
-                        .await;
-                }
-                first_error.get_or_insert(failure.error);
+                })?;
             }
         }
-        match first_error {
-            Some(e) => Err(UniError::Internal(e)),
-            None => Ok(()),
+        for change in &self.pending {
+            let target = match change {
+                SchemaChange::AddLabel { name, .. } => ConstraintTarget::Label(name.clone()),
+                SchemaChange::AddEdgeType { name, .. } => ConstraintTarget::EdgeType(name.clone()),
+                _ => continue,
+            };
+            let mut properties = Vec::new();
+            for change in &self.pending {
+                if let SchemaChange::AddProperty {
+                    label_or_type,
+                    name,
+                    data_type,
+                    nullable,
+                    ..
+                } = change
+                    && label_or_type == target.name()
+                {
+                    properties.push(RedeclaredProperty {
+                        name: name.clone(),
+                        data_type: data_type.clone(),
+                        nullable: *nullable,
+                    });
+                }
+            }
+            self.db.forget_dropped(&target, &properties).await?;
         }
+        Ok(())
     }
 }
 
@@ -532,7 +536,9 @@ fn schema_error(e: anyhow::Error) -> UniError {
     }
 }
 
-/// Applies `pending` to `draft`, in order, for [`SchemaBuilder::apply`].
+/// Applies `pending` to `draft`, for [`SchemaBuilder::apply`]: in order, but
+/// the indexes after the labels and properties they are on, wherever in the
+/// batch they were staged.
 ///
 /// `new_nullability[i]` is the nullability decided for `pending[i]` when it
 /// adds a property the live catalog lacked. Returns the `(label, index name)`
@@ -549,7 +555,11 @@ fn build_draft(
         .into()
     };
     let mut indexes_to_build = Vec::new();
-    for (change, decided) in pending.iter().zip(new_nullability) {
+    let is_index = |change: &SchemaChange| matches!(change, SchemaChange::AddIndex(_));
+    let declarations = pending.iter().zip(new_nullability);
+    let indexes = declarations.clone().filter(|(change, _)| is_index(change));
+    let elements = declarations.filter(|(change, _)| !is_index(change));
+    for (change, decided) in elements.chain(indexes) {
         match change {
             // After every other change: see below.
             SchemaChange::AddUniqueConstraint { .. } => {}
@@ -675,7 +685,7 @@ fn build_draft(
                 // is registered, so a persisted schema never holds the
                 // sentinel regardless of which surface created the index.
                 let declared = idx;
-                let idx = match declared.clone() {
+                let mut idx = match declared.clone() {
                     uni_common::core::schema::IndexDefinition::Vector(mut cfg) => {
                         let dim = uni_store::storage::index_manager::index_build_dim(
                             draft.schema(),
@@ -734,6 +744,7 @@ fn build_draft(
                     )
                     .map_err(schema_err)?;
                     let added = (idx.label().to_string(), idx.name().to_string());
+                    uni_store::storage::index_manager::mark_unbuilt(&mut idx);
                     draft.add_index(idx).map_err(schema_err)?;
                     indexes_to_build.push(added);
                 }
@@ -1666,6 +1677,18 @@ pub(crate) async fn read_schema_file(path: &Path) -> Result<uni_common::core::sc
     Ok(schema)
 }
 
+/// The properties `schema` declares for `name`.
+fn redeclared(schema: &uni_common::core::schema::Schema, name: &str) -> Vec<RedeclaredProperty> {
+    let declared = schema.properties.get(name).into_iter().flatten();
+    declared
+        .map(|(property, meta)| RedeclaredProperty {
+            name: property.clone(),
+            data_type: meta.r#type.clone(),
+            nullable: meta.nullable && !meta.required_for_writes,
+        })
+        .collect()
+}
+
 impl Uni {
     pub fn schema(&self) -> SchemaBuilder<'_> {
         SchemaBuilder::new(self)
@@ -1693,8 +1716,53 @@ impl Uni {
         &self,
         schema: uni_common::core::schema::Schema,
     ) -> Result<()> {
+        // What the file declares again after it was dropped here.
+        for name in schema.labels.keys() {
+            if schema.declares_label(name) {
+                let target = ConstraintTarget::Label(name.clone());
+                self.forget_dropped(&target, &redeclared(&schema, name))
+                    .await?;
+            }
+        }
+        for name in schema.edge_types.keys() {
+            if schema.declares_edge_type(name) {
+                let target = ConstraintTarget::EdgeType(name.clone());
+                self.forget_dropped(&target, &redeclared(&schema, name))
+                    .await?;
+            }
+        }
         // As in `SchemaBuilder::apply`: no snapshot restore meanwhile.
         let _change = self.inner.storage.store_states().begin_change(None).await?;
+        // Indexes the file adds are held to what every declaration is, each
+        // against the file's schema with those before it. One the catalog
+        // records already is not judged again. Before storage is changed.
+        let mut added_indexes: Vec<uni_common::core::schema::IndexDefinition> = {
+            let current = self.inner.schema.schema();
+            let is_recorded = |index: &uni_common::core::schema::IndexDefinition| {
+                current.indexes.iter().any(|recorded| {
+                    recorded.name() == index.name()
+                        && recorded.label() == index.label()
+                        && recorded.properties() == index.properties()
+                        && std::mem::discriminant(recorded) == std::mem::discriminant(index)
+                })
+            };
+            let added = schema.indexes.iter().filter(|index| !is_recorded(index));
+            added.cloned().collect()
+        };
+        if !added_indexes.is_empty() {
+            let mut without = schema.clone();
+            without.indexes.retain(|index| {
+                !added_indexes
+                    .iter()
+                    .any(|added| added.name() == index.name())
+            });
+            for index in &added_indexes {
+                uni_store::storage::index_manager::check_index_declaration(&without, index)
+                    .map_err(schema_error)?;
+                without.indexes.push(index.clone());
+            }
+        }
+
         // Labels the loaded schema adds may already hold schemaless vertices,
         // flushed into the main table only; they are backfilled into the new
         // labels' tables as `SchemaBuilder::apply` does (#304).
@@ -1783,6 +1851,15 @@ impl Uni {
         // for `SchemaBuilder::apply`). A file saved from such a catalog
         // carries the flag itself.
         let mut schema = schema;
+        // A file says of an index how it is declared. That it was built is true
+        // of the store the file was saved from.
+        for index in &mut schema.indexes {
+            if let Some(added) = added_indexes.iter_mut().find(|a| a.name() == index.name()) {
+                *index.metadata_mut() = Default::default();
+                uni_store::storage::index_manager::mark_unbuilt(index);
+                *added = index.clone();
+            }
+        }
         {
             let l0 = self
                 .inner
@@ -1854,6 +1931,14 @@ impl Uni {
                 .map_err(crate::api::storage_error)?;
         }
 
+        // As in `SchemaBuilder::apply`.
+        self.inner
+            .storage
+            .index_manager()
+            .clear_leftovers(&added_indexes)
+            .await
+            .map_err(crate::api::storage_error)?;
+
         // Published through a draft: saved before it goes live, so a failed
         // save leaves the catalog as it was rather than a loaded schema that
         // only a later commit's `save_if_dirty` might persist.
@@ -1898,7 +1983,75 @@ impl Uni {
                 .await
                 .map_err(UniError::Internal)?;
         }
-        Ok(())
+        let indexes_to_build: Vec<(String, String)> = added_indexes
+            .iter()
+            .map(|index| (index.label().to_string(), index.name().to_string()))
+            .collect();
+        self.build_declared_indexes(&indexes_to_build).await
+    }
+
+    /// Takes away what `target`, if it was dropped, left behind, before it is
+    /// declared again with `properties`; see `Writer::forget_dropped`.
+    async fn forget_dropped(
+        &self,
+        target: &ConstraintTarget,
+        properties: &[RedeclaredProperty],
+    ) -> Result<()> {
+        // Without a writer the declaration itself is refused.
+        let Some(writer) = self.inner.writer.as_ref() else {
+            return Ok(());
+        };
+        writer
+            .forget_dropped(target, properties, &RunningStatement::default())
+            .await
+            .map_err(crate::api::storage_error)
+    }
+
+    /// Builds `declared`, the `(label, name)` of indexes the catalog has just
+    /// taken in, with the others of their labels.
+    ///
+    /// Each that could not be built is recorded as not built (not the `ONLINE`
+    /// of the declaration), and every label is done before the first error is
+    /// returned.
+    async fn build_declared_indexes(&self, declared: &[(String, String)]) -> Result<()> {
+        let mut labels: Vec<&str> = declared.iter().map(|(l, _)| l.as_str()).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        let mut first_error = None;
+        for label in labels {
+            for failure in self.indexes().rebuild_now(label).await? {
+                let index = failure.index.as_deref();
+                if let Some(index) = index {
+                    let declared_here =
+                        declared.iter().any(|(l, name)| l == label && name == index);
+                    if !declared_here {
+                        // An index declared before this batch, rebuilt with the
+                        // label. Its status says so; this declaration did not
+                        // fail.
+                        tracing::warn!(
+                            label,
+                            index,
+                            error = %failure.error,
+                            "an index declared earlier could not be rebuilt"
+                        );
+                        continue;
+                    }
+                    // The build has recorded one the storage engine refused.
+                    if !failure.refused {
+                        self.inner
+                            .storage
+                            .index_manager()
+                            .record_failed_builds(&[index], &failure.error)
+                            .await;
+                    }
+                }
+                first_error.get_or_insert(failure.error);
+            }
+        }
+        match first_error {
+            Some(e) => Err(UniError::Internal(e)),
+            None => Ok(()),
+        }
     }
 
     pub async fn save_schema(&self, path: impl AsRef<Path>) -> Result<()> {

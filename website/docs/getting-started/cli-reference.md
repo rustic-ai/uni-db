@@ -1,6 +1,6 @@
 # CLI Reference
 
-Complete reference for the `uni` command-line interface. The CLI provides tools for data import, query execution, snapshot management, fork checks, and plugin installation.
+Complete reference for the `uni` command-line interface. The CLI provides tools for data import, query execution, snapshot management, fork checks, and plugin checks.
 
 ## Synopsis
 
@@ -15,6 +15,7 @@ With no command, `uni` starts the REPL on `./storage`.
 | Option | Description |
 |--------|-------------|
 | `-h, --help` | Print help information |
+| `-V, --version` | Print the version |
 | `--storage-option KEY=VALUE` | Object-store option for a store opened at an `s3://`, `gs://` or `az://` path (for example `aws_endpoint=http://localhost:9000`). Repeatable; overrides the environment. Accepted before or after the command. Prefer the environment for secrets, which would otherwise land in shell history |
 
 ### Environment Variables
@@ -126,6 +127,8 @@ uni
 | `exit`, `quit` | Exit the REPL |
 | `<cypher>` | Execute a Cypher query |
 
+The prompt keeps its history between runs in `uni/history.txt` under your state directory: `$XDG_STATE_HOME` if it is set, `%LOCALAPPDATA%` on Windows, and `~/.local/state` otherwise.
+
 ---
 
 ### `snapshot` — Manage Snapshots
@@ -175,7 +178,7 @@ Prints the state of each fork, and below it every table that is not sound. The s
 
 ### `plugin` — Manage Runtime-Loaded Plugins
 
-Install runtime-loaded plugins into a database.
+Check that a plugin file loads with the grants you intend to give it.
 
 #### Synopsis
 
@@ -187,7 +190,9 @@ uni plugin [--path <PATH>] <SUBCOMMAND>
 
 #### Subcommands
 
-**`install`** — Install a plugin from a local file.
+**`install`** — Load a plugin from a local file with the given grants, and report what it registers and which capabilities it asked for without being granted them.
+
+The plugin is loaded for this command only. Nothing is written to the database: every process that opens the database and needs the plugin loads it again, for example with `Uni::load_rhai_plugin`. Use the command to find out whether a plugin's manifest, its grants and its host function calls are accepted before you ship it.
 
 ```bash
 uni plugin --path ./storage install <SOURCE> [--grants <NAMES>]
@@ -195,7 +200,7 @@ uni plugin --path ./storage install <SOURCE> [--grants <NAMES>]
 
 | Argument / Option | Description | Default |
 |-------------------|-------------|---------|
-| `<SOURCE>` | Local path to install from. Dispatched by extension: `*.rhai` is loaded today. `*.wasm`, `http://`, `https://`, `oci://…` and `extism://…` sources are refused as not yet supported. | — |
+| `<SOURCE>` | Local path of the plugin. Only `*.rhai` scripts can be checked. `*.wasm` files and `http://`, `https://`, `oci://…` and `extism://…` sources are refused; load a WebAssembly plugin from an application. | — |
 | `--grants <NAMES>` | Comma-separated capability grant names (e.g. `ScalarFn,Filesystem,Network`). | `ScalarFn,AggregateFn,Procedure` |
 | `--call-timeout-ms <MS>` | Longest a call of the plugin may run. | `30000` |
 | `--fuel-per-call <N>` | Operations one script function call may use. | `10000000` |
@@ -207,7 +212,7 @@ uni plugin --path ./storage install <SOURCE> [--grants <NAMES>]
 Available grant names include `ScalarFn`, `AggregateFn`, `Procedure`, `Filesystem`, `Network`, `HostQuery`, `Kms`, and `Secret`.
 
 ```bash
-# Install a Rhai plugin with the default scalar/aggregate/procedure grants
+# Check a Rhai plugin with the default scalar/aggregate/procedure grants
 uni plugin --path ./storage install ./my_plugin.rhai
 
 # Grant filesystem and network access as well
@@ -243,7 +248,8 @@ uni query "SHOW INDEXES" --path ./graph
 uni query "CREATE LABEL Paper (embedding VECTOR(768))" --path ./graph
 uni query "CREATE VECTOR INDEX paper_embeddings FOR (p:Paper) ON p.embedding OPTIONS { type: 'hnsw' }" --path ./graph
 
-# Scalar index
+# Scalar index. The label must be declared here too
+uni query "CREATE LABEL Author (name STRING)" --path ./graph
 uni query "CREATE INDEX author_name FOR (a:Author) ON (a.name)" --path ./graph
 ```
 

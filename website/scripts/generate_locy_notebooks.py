@@ -224,6 +224,9 @@ def _rust_eval_lines() -> list[str]:
         'println!("Queries executed: {}", result.stats().queries_executed);',
         "for (name, rows) in result.derived_rules().await? {",
         '    println!("{}: {} row(s)", name, rows.len());',
+        "    for row in rows {",
+        '        println!("  {:?}", row);',
+        "    }",
         "}",
         "",
         "for (i, cmd) in result.command_results().iter().enumerate() {",
@@ -432,6 +435,10 @@ def _rust_notebook(case: LocyUseCase) -> dict[str, Any]:
             [
                 ':dep uni-db = { path = "../../../../crates/uni" }',
                 ':dep tokio = { version = "1", features = ["full"] }',
+                ':dep uni_notebook = { path = "../../../../examples/rust/uni_notebook" }',
+                "",
+                "// Loads uni-db once for all cells; without it a later cell panics.",
+                "extern crate uni_notebook;",
             ],
         )
     )
@@ -518,7 +525,7 @@ def _cases() -> list[LocyUseCase]:
         LocyUseCase(
             slug="compliance_remediation",
             title="Compliance Remediation",
-            summary="Compute exposed + vulnerable services and emit prioritized remediation actions.",
+            summary="Compute exposed + vulnerable services and emit prioritized remediation actions, highest severity first.",
             python_schema_lines=[
                 '    .label("Internet")',
                 '        .property("name", "string")',
@@ -579,10 +586,11 @@ def _cases() -> list[LocyUseCase]:
                 "WHERE s IS vulnerable, s IS exposed",
                 "YIELD KEY s, 'patch-now' AS action",
                 "",
-                "QUERY non_compliant WHERE s.name = s.name RETURN s.name AS service, action",
+                "QUERY non_compliant WHERE s.name = s.name RETURN s.name AS service, s.cve_score AS severity, action ORDER BY severity DESC",
             ],
             expected_outcomes=[
                 "`non_compliant` should include `api` and `db` (reachable from internet and CVE >= 7).",
+                "The QUERY rows are the remediation list in priority order, highest CVE score first: `api` (9.1), then `db` (8.4).",
                 "`worker` should not appear in remediation rows because its CVE score is below threshold.",
                 "Both the `non_compliant` QUERY rows and the `non_compliant` derived rows carry `action = 'patch-now'`.",
                 "`Queries executed` counts the Cypher statements a program runs and the pattern queries `EXPLAIN RULE` issues when it rebuilds a tree from the facts. A `QUERY` reads facts the fixpoint already derived and is not counted, so this program reports 0.",

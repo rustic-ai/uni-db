@@ -5,6 +5,7 @@
 
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::Algorithm;
+use crate::algo::projection::Side;
 use rayon::prelude::*;
 use uni_common::core::id::Vid;
 
@@ -55,17 +56,8 @@ impl Algorithm for TriangleCount {
         // Better: iterate u, neighbors v. intersection = N(u) & N(v).
         // For each w in intersection, we have triangle.
 
-        // Let's use sorted adjacency lists for fast intersection.
-        // GraphProjection stores neighbors but not necessarily sorted.
-        // Sorting is needed.
-
-        // Pre-processing: Sort neighbor lists (or create sorted view).
-        // Since we can't modify GraphProjection easily in-place (it's immutable ref),
-        // we might just collect and sort, or use HashSet.
-        // HashSet is slower but easier.
-        // Given typically small degrees, simple scan might be okay?
-        // Let's create sorted adjacency for efficient intersection.
-
+        // The lists are sorted for fast intersection, and simple: a triangle has
+        // three nodes, so a self-loop or a second edge makes none.
         // Actually, we can just parallelize over `u` and accumulate local counts.
         // `count(u)` is number of triangles u participates in.
         // `count(u) = sum_{v in N(u)} |N(u) intersect N(v)| / 2`.
@@ -74,20 +66,7 @@ impl Algorithm for TriangleCount {
 
         let adj: Vec<Vec<u32>> = (0..n)
             .into_par_iter()
-            .map(|i| {
-                let mut neighbors = Vec::new();
-                neighbors.extend_from_slice(graph.out_neighbors(i as u32));
-                if graph.has_reverse() {
-                    // Merge in_neighbors, dedup
-                    let in_n = graph.in_neighbors(i as u32);
-                    neighbors.extend_from_slice(in_n);
-                    neighbors.sort_unstable();
-                    neighbors.dedup();
-                } else {
-                    neighbors.sort_unstable();
-                }
-                neighbors
-            })
+            .map(|i| graph.simple_neighbors(i as u32, Side::Both))
             .collect();
 
         // Now compute counts

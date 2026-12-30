@@ -3,14 +3,15 @@
 
 //! uni.algo.allSimplePaths procedure implementation.
 
-use crate::algo::ProjectionBuilder;
 use crate::algo::algorithms::{AllSimplePaths, AllSimplePathsConfig};
+use crate::algo::notices::Notices;
 use crate::algo::procedure_template::{
-    arg_string_list, arg_u64, err_stream, parse_vid_arg, run_blocking,
+    arg_string_list, arg_u64, err_stream, parse_vid_arg, req_u64, run_blocking_with_notices,
 };
 use crate::algo::procedures::{
     AlgoContext, AlgoProcedure, AlgoResultRow, ProcedureSignature, ValueType,
 };
+use crate::algo::{GraphProjection, ProjectionBuilder};
 use anyhow::Result;
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
@@ -30,7 +31,10 @@ impl AlgoProcedure for AllSimplePathsProcedure {
                 ("relationshipTypes", ValueType::List),
                 ("maxLength", ValueType::Int),
             ],
-            optional_args: vec![("nodeLabels", ValueType::List, Value::Null)],
+            optional_args: vec![
+                ("nodeLabels", ValueType::List, Value::Null),
+                ("limit", ValueType::Int, json!(1000)),
+            ],
             yields: vec![("path", ValueType::List)],
         }
     }
@@ -44,6 +48,19 @@ impl AlgoProcedure for AllSimplePathsProcedure {
         ctx: AlgoContext,
         args: Vec<Value>,
     ) -> BoxStream<'static, Result<AlgoResultRow>> {
+        self.execute_with_notices(ctx, args, None, &Notices::default())
+    }
+
+    fn execute_with_notices(
+        &self,
+        ctx: AlgoContext,
+        args: Vec<Value>,
+        projection: Option<GraphProjection>,
+        notices: &Notices,
+    ) -> BoxStream<'static, Result<AlgoResultRow>> {
+        if let Some(projection) = projection {
+            return self.execute_with_projection(ctx, args, projection);
+        }
         let signature = self.signature();
         let args = match signature.validate_args(self.name(), args) {
             Ok(a) => a,
@@ -52,7 +69,7 @@ impl AlgoProcedure for AllSimplePathsProcedure {
 
         // Parse every terminal up front; bad input now surfaces a clear
         // error instead of the old `unwrap_or(0)` / `unwrap()`.
-        let (start_vid, end_vid, edge_types, max_len, node_labels) = match (|| {
+        let (start_vid, end_vid, edge_types, max_len, node_labels, limit) = match (|| {
             let node_labels = if args[4].is_null() {
                 Vec::new()
             } else {
@@ -64,12 +81,15 @@ impl AlgoProcedure for AllSimplePathsProcedure {
                 arg_string_list(&args, 2, "relationshipTypes")?,
                 arg_u64(&args, 3, "maxLength")? as usize,
                 node_labels,
+                // More than the platform can count bounds nothing.
+                usize::try_from(req_u64(&args, 5, self.name(), "limit")?).unwrap_or(usize::MAX),
             ))
         })() {
             Ok(parsed) => parsed,
             Err(e) => return err_stream(e),
         };
 
+        let notices = notices.clone();
         let stream = async_stream::try_stream! {
             let schema = ctx.storage.schema_manager().schema();
 
@@ -101,11 +121,12 @@ impl AlgoProcedure for AllSimplePathsProcedure {
                 source: start_vid,
                 target: end_vid,
                 max_depth: max_len,
-                limit: 1000,
+                limit,
                 min_depth: 0,
             };
 
-            let result = run_blocking::<AllSimplePaths>(projection, config).await?;
+            let result =
+                run_blocking_with_notices::<AllSimplePaths>(projection, config, &notices).await?;
 
             for path in result.paths {
                 let path_json: Vec<Value> = path.into_iter().map(|v| json!(v.as_u64())).collect();

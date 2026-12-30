@@ -125,7 +125,6 @@ fn test_pushdown_contains_predicate_on_non_fts_column() {
 #[test]
 fn test_pushdown_strategy_default() {
     let strategy = PushdownStrategy::default();
-    assert!(strategy.uid_lookup.is_none());
     assert!(strategy.json_fts_predicates.is_empty());
     assert!(strategy.lance_predicates.is_empty());
     assert!(strategy.residual.is_empty());

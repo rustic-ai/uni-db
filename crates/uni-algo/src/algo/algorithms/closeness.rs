@@ -58,17 +58,11 @@ impl Algorithm for Closeness {
                         *score = (reached as f64).powi(2) / ((n - 1) as f64 * sum_dist as f64);
                     }
                 } else {
-                    // Standard = reached / sum_dist (normalized by n-1 usually implies 1/(avg_dist))
-                    // Standard def: 1 / avg_dist = 1 / (sum_dist / (n-1)) = (n-1) / sum_dist
-                    // But if not connected, standard is 0 or only component.
-                    // A common normalization: (reached / (n-1)) / (sum_dist / reached) = reached^2 / ((n-1)sum)
-                    // Which is effectively Wasserman-Faust for component?
-
-                    // Let's stick to standard harmonic closeness or normalized closeness.
-                    // Normalized: (n-1) / sum_dist
-                    if n > 1 {
-                        *score = (n - 1) as f64 / sum_dist as f64;
-                    }
+                    // One over the mean distance to the nodes reached, so at
+                    // most 1. In a connected graph `reached` is `n - 1`; with
+                    // `n - 1` elsewhere, a node of a small part scored far more
+                    // than 1.
+                    *score = reached as f64 / sum_dist as f64;
                 }
             }
         });

@@ -3,7 +3,7 @@
 //! A scalar fn that imports the capability-gated `uni:plugin/host-net`
 //! interface, performs an HTTP GET against a fixed URL, and returns the
 //! response status code (as `float64`) for every input row. Used by the host
-//! e2e (`crates/uni-plugin-wasm/tests/example_wasm_net_e2e.rs`) to prove the
+//! e2e (`crates/uni-plugin-wasm/tests/it/example_wasm_net_e2e.rs`) to prove the
 //! `host-net` linker wiring + capability gating end to end.
 //!
 //! It also calls `host-trace-context.get-traceparent` to exercise that
@@ -39,7 +39,7 @@ impl Guest for NetPlugin {
             "capabilities": [
                 {"kind": "network", "allow": ["https://api.example.com/**"]}
             ],
-            "determinism": "volatile",
+            "determinism": "nondeterministic",
             "description": "Scalar fn that fetches an HTTP status via host-net."
         }"#
         .to_owned()

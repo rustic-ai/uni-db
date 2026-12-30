@@ -10,35 +10,77 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use arrow_array::RecordBatch;
-use uni_common::Value;
 use uni_common::semantics::{self, Comparison};
+use uni_common::{Params, Value};
 use uni_cypher::ast::{Expr, UnaryOp};
 use uni_cypher::locy_ast::{LocyBinaryOp, LocyExpr};
 use uni_locy::{FactRow, LocyError};
 use uni_query_functions::row_eval::{self, RowEnv};
+use uni_query_functions::similar_to::SimilarToError;
 
-/// Evaluate a Locy expression (which may contain prev references) given current bindings
-/// and optional previous-iteration values.
+/// Evaluates a Locy expression over a row, without parameters.
+///
+/// A `$name` in it is [`uni_common::UniError::ParameterMissing`].
+///
+/// # Errors
+///
+/// [`LocyError`] when the expression fails to evaluate.
+#[deprecated(
+    since = "7.1.0",
+    note = "it evaluates without the program's parameters; run the program through a session or \
+            transaction. It is removed in 8.0.0"
+)]
 pub fn eval_locy_expr(
     expr: &LocyExpr,
     bindings: &FactRow,
+    prev_values: Option<&FactRow>,
+) -> Result<Value, LocyError> {
+    let params = Params::new();
+    eval_bound_locy(expr, &Bindings::with_params(bindings, &params), prev_values)
+}
+
+/// Evaluates a Locy expression, whose `prev.x` reads `prev_values`.
+///
+/// # Errors
+///
+/// [`LocyError`] when the expression fails to evaluate.
+pub(super) fn eval_bound_locy(
+    expr: &LocyExpr,
+    bindings: &Bindings<'_>,
     prev_values: Option<&FactRow>,
 ) -> Result<Value, LocyError> {
     match expr {
         LocyExpr::PrevRef(field) => Ok(prev_values
             .and_then(|prev| prev.get(field).cloned())
             .unwrap_or(Value::Null)),
-        LocyExpr::Cypher(cypher_expr) => eval_expr(cypher_expr, bindings),
+        LocyExpr::Cypher(cypher_expr) => eval_bound(cypher_expr, bindings).map(Cow::into_owned),
         LocyExpr::BinaryOp { left, op, right } => {
-            let l = eval_locy_expr(left, bindings, prev_values)?;
-            let r = eval_locy_expr(right, bindings, prev_values)?;
+            let l = eval_bound_locy(left, bindings, prev_values)?;
+            let r = eval_bound_locy(right, bindings, prev_values)?;
             eval_locy_binary_op(&l, op, &r)
         }
         LocyExpr::UnaryOp(op, inner) => {
-            let v = eval_locy_expr(inner, bindings, prev_values)?;
+            let v = eval_bound_locy(inner, bindings, prev_values)?;
             eval_unary_op(op, &v)
         }
     }
+}
+
+/// Evaluates a filter condition over a row, without parameters.
+///
+/// A `$name` in it is [`uni_common::UniError::ParameterMissing`].
+///
+/// # Errors
+///
+/// [`LocyError`] when the condition fails to evaluate or is not boolean.
+#[deprecated(
+    since = "7.1.0",
+    note = "it evaluates without the program's parameters; run the program through a session or \
+            transaction. It is removed in 8.0.0"
+)]
+pub fn eval_condition(expr: &Expr, bindings: &FactRow, context: &str) -> Result<bool, LocyError> {
+    let params = Params::new();
+    eval_bound_condition(expr, &Bindings::with_params(bindings, &params), context)
 }
 
 /// Evaluates a Locy filter condition (`WHERE` of `QUERY`, `DERIVE`, `ABDUCE`,
@@ -53,16 +95,6 @@ pub fn eval_locy_expr(
 /// # Errors
 ///
 /// [`LocyError`] when the condition fails to evaluate or is not boolean.
-pub fn eval_condition(expr: &Expr, bindings: &FactRow, context: &str) -> Result<bool, LocyError> {
-    let bindings = Bindings {
-        returned: None,
-        row: bindings,
-        params: None,
-    };
-    eval_bound_condition(expr, &bindings, context)
-}
-
-/// [`eval_condition`] over a row and parameters.
 pub(super) fn eval_bound_condition(
     expr: &Expr,
     bindings: &Bindings<'_>,
@@ -77,77 +109,133 @@ pub(super) fn eval_bound_condition(
     }
 }
 
-/// What the names in an expression mean: the columns of a row and the query's
-/// parameters, a column first.
+/// What the names in an expression mean: `x` a column of a row, `$x` a
+/// parameter of the program.
 ///
-/// The parameters used to be copied into every row, and a `$list` with them.
+/// The two are separate name spaces: `$x` never reads the column `x`, nor `x`
+/// the parameter. Both are required, so no place can evaluate without the
+/// parameters.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Bindings<'a> {
     /// Columns that hide those of `row`: a `RETURN`'s, for its `ORDER BY`.
-    pub returned: Option<&'a FactRow>,
-    pub row: &'a FactRow,
-    pub params: Option<&'a uni_common::Params>,
+    returned: Option<&'a FactRow>,
+    row: &'a FactRow,
+    params: &'a Params,
 }
 
 impl<'a> Bindings<'a> {
     /// The columns of `row` and `params`.
-    pub(super) fn with_params(row: &'a FactRow, params: &'a uni_common::Params) -> Self {
+    pub(super) fn with_params(row: &'a FactRow, params: &'a Params) -> Self {
         Self {
             returned: None,
             row,
-            params: Some(params),
+            params,
         }
     }
 
-    fn get(&self, name: &str) -> Option<&'a Value> {
+    /// The same with the columns of `returned` hiding those of the row.
+    pub(super) fn returning(self, returned: &'a FactRow) -> Self {
+        Self {
+            returned: Some(returned),
+            ..self
+        }
+    }
+
+    /// The row's columns.
+    pub(super) fn row(&self) -> &'a FactRow {
+        self.row
+    }
+
+    fn column(&self, name: &str) -> Option<&'a Value> {
         self.returned
             .and_then(|row| row.get(name))
             .or_else(|| self.row.get(name))
-            .or_else(|| self.params?.get(name))
     }
 
+    /// The values of the columns; a parameter is no binding of the row.
     fn values(&self) -> impl Iterator<Item = &'a Value> + use<'a> {
-        let params = self.params.into_iter().flat_map(|params| params.iter());
         self.returned
             .into_iter()
             .flat_map(|row| row.values())
             .chain(self.row.values())
-            .chain(params.map(|(_, value)| value))
     }
 }
 
-/// Evaluate a Cypher expression given variable bindings.
+/// Evaluates a Cypher expression over a row, without parameters.
+///
+/// A `$name` in it is [`uni_common::UniError::ParameterMissing`].
+///
+/// # Errors
+///
+/// [`LocyError`] when the expression fails to evaluate.
+#[deprecated(
+    since = "7.1.0",
+    note = "it evaluates without the program's parameters; run the program through a session or \
+            transaction. It is removed in 8.0.0"
+)]
 pub fn eval_expr(expr: &Expr, bindings: &FactRow) -> Result<Value, LocyError> {
-    let bindings = Bindings {
-        returned: None,
-        row: bindings,
-        params: None,
-    };
-    eval_bound(expr, &bindings).map(Cow::into_owned)
+    let params = Params::new();
+    eval_bound(expr, &Bindings::with_params(bindings, &params)).map(Cow::into_owned)
 }
 
-/// [`eval_expr`] over a row and parameters, borrowing a value that exists.
+/// Evaluates a Cypher expression, borrowing a value that exists.
+///
+/// # Errors
+///
+/// [`LocyError`] when the expression fails to evaluate.
 pub(super) fn eval_bound<'a>(
     expr: &'a Expr,
     bindings: &'a Bindings<'a>,
 ) -> Result<Cow<'a, Value>, LocyError> {
-    row_eval::eval(expr, bindings).map_err(|e| {
-        // A plugin predicate's error is one already.
-        e.downcast::<LocyError>()
-            .unwrap_or_else(|e| LocyError::evaluation(e.to_string(), e))
-    })
+    row_eval::eval(expr, bindings).map_err(evaluation_error)
+}
+
+/// [`eval_bound`], or `None` for an expression this evaluator cannot do.
+///
+/// That is one that calls a function it does not have, compares anything but
+/// vectors with `similar_to` (which needs an index or a model), or needs more
+/// than a row.
+///
+/// # Errors
+///
+/// [`LocyError`] when an expression it can do fails to evaluate.
+pub(super) fn eval_bound_if_supported<'a>(
+    expr: &'a Expr,
+    bindings: &'a Bindings<'a>,
+) -> Result<Option<Cow<'a, Value>>, LocyError> {
+    match row_eval::eval(expr, bindings) {
+        Ok(value) => Ok(Some(value)),
+        // A syntax error here is an unknown function
+        // (`df_expr::unknown_function`): the evaluation that derived the facts
+        // refused every other one.
+        Err(e)
+            if e.is::<row_eval::Unsupported>()
+                || e.is::<SimilarToError>()
+                || matches!(e.downcast_ref(), Some(uni_common::UniError::Parse { .. })) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(evaluation_error(e)),
+    }
+}
+
+fn evaluation_error(e: anyhow::Error) -> LocyError {
+    // A plugin predicate's error is one already.
+    e.downcast::<LocyError>()
+        .unwrap_or_else(|e| LocyError::evaluation(e.to_string(), e))
 }
 
 impl RowEnv for Bindings<'_> {
     /// A column the row lacks is null.
     fn variable(&self, name: &str) -> anyhow::Result<Cow<'_, Value>> {
         Ok(self
-            .get(name)
+            .column(name)
             .map_or(Cow::Owned(Value::Null), Cow::Borrowed))
     }
 
     fn parameter(&self, name: &str) -> anyhow::Result<Cow<'_, Value>> {
-        self.get(name)
+        self.params
+            .get(name)
             .map(Cow::Borrowed)
             .ok_or_else(|| row_eval::missing_parameter(name))
     }
@@ -161,9 +249,9 @@ impl RowEnv for Bindings<'_> {
     /// which every place that evaluates a rule in memory answers here.
     fn own_function(&self, name: &str, args: &[&Value]) -> Option<anyhow::Result<Value>> {
         let answer = if name.eq_ignore_ascii_case("startNode") {
-            Ok(endpoint_node(true, args, self))
+            endpoint_node(true, args, self)
         } else if name.eq_ignore_ascii_case("endNode") {
-            Ok(endpoint_node(false, args, self))
+            endpoint_node(false, args, self)
         } else {
             try_dispatch_locy_predicate(name, args)?
         };
@@ -196,12 +284,22 @@ fn eval_locy_binary_op(left: &Value, op: &LocyBinaryOp, right: &Value) -> Result
 /// `startNode(e)`, if `start`, or `endNode(e)`: the node as the row binds it,
 /// or one carrying only its identity when the row binds no such node, as the
 /// Cypher executor answers.
-fn endpoint_node(start: bool, args: &[&Value], bindings: &Bindings<'_>) -> Value {
-    let ends = args.first().and_then(|edge| edge.edge_endpoints());
-    let Some(vid) = ends.and_then(|(src, dst)| if start { src } else { dst }) else {
-        return Value::Null;
+///
+/// # Errors
+///
+/// For an argument that is neither a relationship nor null.
+fn endpoint_node(
+    start: bool,
+    args: &[&Value],
+    bindings: &Bindings<'_>,
+) -> Result<Value, LocyError> {
+    let relationship = args.first().copied().unwrap_or(&Value::Null);
+    let vid = row_eval::node::endpoint(relationship, start)
+        .map_err(|e| LocyError::evaluation(e.to_string(), e))?;
+    let Some(vid) = vid else {
+        return Ok(Value::Null);
     };
-    bindings
+    Ok(bindings
         .values()
         .find(|v| v.entity_vid() == Some(vid) && v.entity_labels().is_some())
         .cloned()
@@ -211,7 +309,7 @@ fn endpoint_node(start: bool, args: &[&Value], bindings: &Bindings<'_>) -> Value
                 labels: Vec::new(),
                 properties: HashMap::new(),
             })
-        })
+        }))
 }
 
 /// Resolve `name` to a registered
@@ -670,6 +768,11 @@ mod operator_tests {
         LocyExpr::BinaryOp { left, op, right }
     }
 
+    fn eval(expr: &LocyExpr, prev: Option<&FactRow>) -> Result<Value, LocyError> {
+        let (row, params) = (FactRow::new(), Params::new());
+        eval_bound_locy(expr, &Bindings::with_params(&row, &params), prev)
+    }
+
     #[test]
     fn along_add_concatenates_strings_onto_prev() {
         // ALONG p = prev.p + '>b'
@@ -679,7 +782,7 @@ mod operator_tests {
             lit(CypherLiteral::String(">b".to_string())),
         );
         let prev = FactRow::from([("p".to_string(), Value::String("a".to_string()))]);
-        let got = eval_locy_expr(&expr, &FactRow::new(), Some(&prev));
+        let got = eval(&expr, Some(&prev));
         assert_eq!(got.ok(), Some(Value::String("a>b".to_string())));
     }
 
@@ -690,7 +793,7 @@ mod operator_tests {
             LocyBinaryOp::Add,
             lit(CypherLiteral::Integer(1)),
         );
-        assert!(eval_locy_expr(&expr, &FactRow::new(), None).is_err());
+        assert!(eval(&expr, None).is_err());
     }
 
     #[test]
@@ -700,10 +803,31 @@ mod operator_tests {
             LocyBinaryOp::Pow,
             lit(CypherLiteral::Integer(3)),
         );
-        assert_eq!(
-            eval_locy_expr(&expr, &FactRow::new(), None).ok(),
-            Some(Value::Float(8.0))
+        assert_eq!(eval(&expr, None).ok(), Some(Value::Float(8.0)));
+    }
+
+    /// `$x` and `x` are two names, in either direction.
+    #[test]
+    fn a_parameter_and_a_column_of_one_name_are_apart() {
+        let row = FactRow::from([("x".to_string(), Value::Int(1))]);
+        let params = Params::from([("x".to_string(), Value::Int(2))]);
+        let (parameter, column) = (
+            Expr::Parameter("x".to_string()),
+            Expr::Variable("x".to_string()),
         );
+        let get =
+            |expr: &Expr, bindings: &Bindings<'_>| eval_bound(expr, bindings).map(Cow::into_owned);
+
+        let both = Bindings::with_params(&row, &params);
+        assert_eq!(get(&parameter, &both).ok(), Some(Value::Int(2)));
+        assert_eq!(get(&column, &both).ok(), Some(Value::Int(1)));
+
+        let (no_row, no_params) = (FactRow::new(), Params::new());
+        let only_params = Bindings::with_params(&no_row, &params);
+        assert_eq!(get(&column, &only_params).ok(), Some(Value::Null));
+        let only_row = Bindings::with_params(&row, &no_params);
+        let missing = get(&parameter, &only_row).expect_err("no such parameter");
+        assert!(matches!(missing, LocyError::Engine(_)), "{missing:?}");
     }
 
     #[test]

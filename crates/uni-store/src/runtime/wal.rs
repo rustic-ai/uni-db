@@ -171,6 +171,17 @@ pub(crate) fn sync_file_and_parent(path: &std::path::Path) -> std::io::Result<()
     Ok(())
 }
 
+/// [`sync_file_and_parent`] for a file whose last two directories may be new,
+/// each an entry in the one above it.
+fn sync_file_and_new_parents(path: &std::path::Path) -> std::io::Result<()> {
+    sync_file_and_parent(path)?;
+    #[cfg(unix)]
+    for dir in path.ancestors().skip(2).take(2) {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Lossless WAL serialization for a property map.
 ///
 /// `uni_common::Value` is `#[serde(untagged)]`, so serializing a `Properties`
@@ -483,6 +494,10 @@ pub struct WriteAheadLog {
     /// see [`WalSegment::announced_through`].
     announced: Arc<AtomicU64>,
     state: Mutex<WalState>,
+    /// The damaged last segment the latest replay took for the end of the log,
+    /// and whether it found no other; see
+    /// [`WriteAheadLog::set_aside_torn_tail`].
+    torn_tail: Mutex<Option<(Path, bool)>>,
 }
 
 struct WalState {
@@ -522,6 +537,7 @@ impl WriteAheadLog {
                 next_lsn: 1, // Start at 1 so 0 means "no WAL"
                 flushed_lsn: 0,
             }),
+            torn_tail: Mutex::new(None),
         }
     }
 
@@ -1109,6 +1125,7 @@ impl WriteAheadLog {
 
         let mut segments_replayed = 0;
         let mut unmarked_segments = 0;
+        *acquire_mutex(&self.torn_tail, "wal_torn_tail")? = None;
         // The previous replayed segment's LSN and bytes, to recognize a
         // second copy of one flush (defence in depth for an ambiguous put).
         let mut previous: Option<(u64, bytes::Bytes)> = None;
@@ -1167,11 +1184,16 @@ impl WriteAheadLog {
                             "Corrupt tail WAL segment — torn write from a crash; \
                              treating as end of WAL (the commit was never acknowledged)"
                         );
+                        *acquire_mutex(&self.torn_tail, "wal_torn_tail")? =
+                            Some((path.clone(), idx == 0));
                         break;
                     }
                     return Err(anyhow::anyhow!(
                         "corrupt WAL segment '{path}' ({reason}) with {} later segment(s) \
-                         present; refusing to skip — manual inspection required",
+                         present; refusing to skip it, since its commits may have been \
+                         acknowledged. Moving the file out of the log lets the store open: \
+                         commits are lost only if this segment held any that were \
+                         acknowledged. Keep the file",
                         paths.len() - idx - 1
                     ));
                 }
@@ -1214,6 +1236,72 @@ impl WriteAheadLog {
             segments,
             unmarked_segments,
         })
+    }
+
+    /// Moves the damaged last segment that the latest replay took for the end
+    /// of the log out of it, and returns where it is now; `None` when the log
+    /// ended in an intact segment.
+    ///
+    /// Call it after the replay and before the first write. A segment is a torn
+    /// tail only while it is the last one: the next commit's would follow it,
+    /// and the open after that found damage before an intact segment and
+    /// refused the whole log.
+    ///
+    /// The file goes to `wal_set_aside/`, which no log lists. It is deleted
+    /// from the log only once its copy is durable, so a crash in between leaves
+    /// both, and the next open does it again under another name.
+    ///
+    /// # Errors
+    /// The file could not be copied, synced or deleted. Nothing may be written
+    /// to the log then.
+    pub async fn set_aside_torn_tail(&self) -> Result<Option<Path>> {
+        let torn_tail = acquire_mutex(&self.torn_tail, "wal_torn_tail")?.clone();
+        let Some((torn, alone)) = torn_tail else {
+            return Ok(None);
+        };
+        let name = torn
+            .filename()
+            .ok_or_else(|| anyhow::anyhow!("WAL segment '{torn}' has no file name"))?;
+        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
+        let target = Path::from(super::wal_lineage::SET_ASIDE_PREFIX)
+            .join(format!("torn-{stamp}"))
+            .join(name);
+        let bytes = get_with_timeout(&self.store, &torn, DEFAULT_TIMEOUT)
+            .await?
+            .bytes()
+            .await?;
+        put_with_timeout(&self.store, &target, bytes, DEFAULT_TIMEOUT).await?;
+        if let Some(root) = &self.local_root {
+            let copy = root.join(target.as_ref());
+            tokio::task::spawn_blocking(move || sync_file_and_new_parents(&copy)).await??;
+        }
+        fail::fail_point!("wal::torn-tail-copied", |_| Err(anyhow::anyhow!(
+            "injected: stopped between copying a torn WAL tail and removing it"
+        )));
+        self.delete_segment_if_present(&torn).await?;
+        #[cfg(unix)]
+        if let Some(root) = &self.local_root
+            && let Some(log) = root.join(torn.as_ref()).parent()
+        {
+            let log = log.to_path_buf();
+            tokio::task::spawn_blocking(move || std::fs::File::open(log)?.sync_all()).await??;
+        }
+        if alone && parse_lsn_from_filename(&torn) == Some(1) {
+            // The log is empty again. A log whose oldest segment is not the
+            // first one reads as truncated, so its numbers start over.
+            let mut state = acquire_mutex(&self.state, "wal_state")?;
+            if state.next_lsn == 2 && state.buffer.is_empty() {
+                state.next_lsn = 1;
+                state.flushed_lsn = 0;
+            }
+        }
+        *acquire_mutex(&self.torn_tail, "wal_torn_tail")? = None;
+        warn!(
+            segment = %torn,
+            now_at = %target,
+            "Set aside the damaged last WAL segment, so that new commits do not follow it"
+        );
+        Ok(Some(target))
     }
 
     /// Replay all WAL segments.

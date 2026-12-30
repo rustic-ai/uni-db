@@ -289,3 +289,18 @@ async def test_abduce_return_raises_parse_error(async_social_db_populated):
         await session.locy(
             FRIENDS_PROGRAM + "ABDUCE NOT friends WHERE a.name = 'Alice' RETURN b"
         )
+
+
+async def test_abduce_names_the_bound_that_cut_it():
+    """Async: a cut ``ABDUCE`` names the option that cut it in ``notices``."""
+    db = await uni_db.AsyncUni.in_memory()
+    schema = db.schema().label("A").done().label("B").done()
+    await schema.edge_type("E", ["A"], ["B"]).done().apply()
+    session = db.session()
+    tx = await session.tx()
+    await tx.execute("UNWIND range(1, 6) AS i CREATE (:A), (:B)")
+    await tx.commit()
+    program = "CREATE RULE linked AS MATCH (a:A)-[:E]->(b:B) YIELD KEY a, KEY b\nABDUCE linked"
+    result = await session.locy(program)
+    assert len(result.command_results[0].modifications) == 10
+    assert any("max_abduce_candidates" in text for text in result.notices)

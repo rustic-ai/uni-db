@@ -1,9 +1,43 @@
 # Plugins Quickstart
 
-Load a prebuilt plugin and call it from a query in under five minutes — no
-plugin authoring required.
+Load a plugin and call it from a query in under five minutes.
 
-This page uses the bundled `ai.example.geo` plugin, which registers a single
+## With the published wheel: a script
+
+The [Rhai](loaders/rhai.md) loader is in every wheel and needs no build step. A plugin is
+a script:
+
+```python
+from uni_db import Uni
+
+SCRIPT = '''
+fn uni_manifest() {
+    #{
+        id: "ai.example.text",
+        version: "0.1.0",
+        determinism: "pure",
+        scalar_fns: [#{ name: "shout", args: ["string"], returns: "string" }],
+    }
+}
+
+fn shout(text) { text.to_upper() + "!" }
+'''
+
+db = Uni.temporary()
+outcome = db.load_rhai_plugin(SCRIPT, grants=["ScalarFn"])
+assert outcome["scalars_registered"] == ["ai.example.text.shout"]
+assert outcome["denied_capabilities"] == []
+
+rows = db.session().query("RETURN ai.example.text.shout('hello') AS greeting")
+assert rows[0]["greeting"] == "HELLO!"
+```
+
+`grants` says what the plugin may do; `ScalarFn` lets it register functions and gives it no
+files and no network.
+
+## With your own build: a WebAssembly plugin
+
+The rest of this page uses the bundled `ai.example.geo` plugin, which registers a single
 scalar function: `ai.example.geo.haversine`, the great-circle distance (in
 kilometres) between two latitude/longitude points. You will read the
 prebuilt `.wasm` artifact, hand its bytes to `load_wasm_component`, inspect
@@ -54,8 +88,8 @@ If you want to understand *how* plugins fit together first, start with
     [WASM Components](loaders/wasm-components.md) and [Authoring](authoring.md).
 
 !!! note
-    If the fixture is missing, the e2e tests skip rather than fail. Make sure
-    the path above exists before running the snippets below.
+    Make sure the path above exists before running the snippets below. The
+    end-to-end tests of the loaders fail without it.
 
 ---
 
@@ -67,6 +101,8 @@ registers a scalar function, so `["ScalarFn"]` is sufficient. (Omitting
 `grants` defaults to scalar / aggregate / procedure.)
 
 === "Python (sync)"
+
+    <!-- doc-run: skip reason="the wheel has no WebAssembly loaders" -->
 
     ```python
     import uni_db
@@ -85,6 +121,8 @@ registers a scalar function, so `["ScalarFn"]` is sufficient. (Omitting
     ```
 
 === "Python (async)"
+
+    <!-- doc-run: skip reason="the wheel has no WebAssembly loaders" -->
 
     ```python
     import uni_db
@@ -145,6 +183,12 @@ The function is registered the moment the call returns — there is no separate
 "activate" step. Loading is instance-scoped: the scalar is available to every
 session and query on this `Uni` handle.
 
+!!! note "Load it again after each open"
+
+    The plugin is not saved in the database. When the database is closed and opened
+    again, by this process or another, `ai.example.geo.haversine` is unknown until the
+    plugin is loaded there too. Put the load next to the `open`.
+
 ---
 
 ## Inspect the LoadOutcome
@@ -152,7 +196,7 @@ session and query on this `Uni` handle.
 Both Python methods return a `dict` describing exactly what the loader did.
 For the geo plugin you'll see:
 
-```python
+```text
 {
     "plugin_id": "ai.example.geo",
     "version": "0.1.0",
@@ -162,6 +206,14 @@ For the geo plugin you'll see:
     "algorithms_registered": [],
     "effective_capabilities": [],
     "denied_capabilities": [],
+    "limits": {
+        "call_timeout": 30.0,
+        "fuel_per_call": None,
+        "max_memory_bytes": 1073741824,
+        "max_output_bytes": 1073741824,
+        "max_call_depth": None,
+        "max_concurrent_calls": 16,
+    },
 }
 ```
 
@@ -175,6 +227,7 @@ For the geo plugin you'll see:
 | `algorithms_registered` | Graph algorithm QNames registered. |
 | `effective_capabilities` | Granted ∩ declared — what the plugin actually got. |
 | `denied_capabilities` | Declared-but-not-granted capabilities (diagnostics). |
+| `limits` | The limits each call runs under; `None` is no limit. `max_concurrent_calls` is the number of cores, at least 16. Set them with `limits={...}` on the load; see [Quotas](trust-and-capabilities.md#quotas). |
 
 `effective_capabilities` is the intersection of what you granted and what the
 plugin's manifest *declares*. The geo plugin declares no capabilities, so its
@@ -199,6 +252,8 @@ A registered scalar is callable by its fully-qualified name anywhere a Cypher
 expression is allowed:
 
 === "Python (sync)"
+
+    <!-- doc-run: skip reason="needs the plugin loaded above" -->
 
     ```python
     # Paris (48.8566, 2.3522) -> London (51.5074, -0.1278)

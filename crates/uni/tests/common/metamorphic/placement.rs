@@ -283,3 +283,225 @@ fn placement_law_smoke() {
 fn placement_law_soak() {
     assert_exercised(&sweep((soak_cases() / 5).max(smoke_cases())));
 }
+
+/// Expressions of `a` that are 2, 1 and 0 for `a1`, `a2` and `a3`.
+///
+/// The first reads a property that holds the number and is the control. The
+/// others read `a` from inside a subquery or a comprehension, where a pass that
+/// looks at the names of properties alone does not see it.
+const READS_OF_A: [&str; 5] = [
+    "a.d",
+    "COUNT { (a)-[:R]->() }",
+    "size([(a)-[:R]->(q) | q.k])",
+    "size(COLLECT { MATCH (a)-[:R]->(q) RETURN q.k })",
+    "CASE WHEN EXISTS { (a)-[:R {w: 2}]->() } THEN 2 \
+     WHEN EXISTS { (a)-[:R]->() } THEN 1 ELSE 0 END",
+];
+
+/// Out-degrees of `R`: `a1` two, `a2` one, `a3` none.
+async fn opaque_reads_graph(declare: bool, flush: bool) -> anyhow::Result<Uni> {
+    let db = Uni::in_memory().build().await?;
+    if declare {
+        db.schema()
+            .label("A")
+            .property_nullable("n", DataType::String)
+            .property_nullable("k", DataType::Int64)
+            .property_nullable("d", DataType::Int64)
+            .label("B")
+            .property_nullable("n", DataType::String)
+            .property_nullable("k", DataType::Int64)
+            .edge_type("R", &["A"], &["B"])
+            .property_nullable("w", DataType::Int64)
+            .apply()
+            .await?;
+    }
+    db.session()
+        .run(
+            "CREATE (a1:A {n: 'a1', k: 1, d: 2}), (a2:A {n: 'a2', k: 2, d: 1}), \
+             (:A {n: 'a3', k: 0, d: 0}), (:B {n: 'b0', k: 0}), (b1:B {n: 'b1', k: 1}), \
+             (b2:B {n: 'b2', k: 2}), \
+             (a1)-[:R {w: 1}]->(b1), (a1)-[:R {w: 2}]->(b2), (a2)-[:R {w: 1}]->(b2)",
+        )
+        .await?;
+    if flush {
+        db.flush().await?;
+    }
+    Ok(db)
+}
+
+/// Runs each template with `{f}` replaced by each of [`READS_OF_A`] and
+/// compares column `v` of its rows, sorted unless the template orders them.
+async fn opaque_reads(templates: &[(&str, &[&str])]) -> anyhow::Result<()> {
+    let mut wrong = Vec::new();
+    for (declare, flush) in [(false, false), (false, true), (true, false), (true, true)] {
+        let db = opaque_reads_graph(declare, flush).await?;
+        let session = db.session();
+        for (template, want) in templates {
+            for read in READS_OF_A {
+                let query = template.replace("{f}", read);
+                let context = format!("declared {declare}, flushed {flush}: {query}");
+                let result = match session.query(&query).await {
+                    Ok(result) => result,
+                    Err(e) => {
+                        wrong.push(format!("{context}: {e:#}"));
+                        continue;
+                    }
+                };
+                let mut got = Vec::new();
+                for row in result.rows() {
+                    got.push(row.get::<String>("v")?);
+                }
+                if !template.contains("ORDER BY") {
+                    got.sort();
+                }
+                if got != *want {
+                    wrong.push(format!("{context}: {got:?}, want {want:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+    Ok(())
+}
+
+/// A predicate runs where every variable it reads is bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opaque_reads_in_a_where() -> anyhow::Result<()> {
+    opaque_reads(&[
+        ("MATCH (a:A) WHERE {f} = 1 RETURN a.n AS v", &["a2"]),
+        (
+            "MATCH (a:A), (b:B) WHERE b.k + {f} = a.k + 1 RETURN a.n + b.n AS v",
+            &["a1b0", "a2b2", "a3b1"],
+        ),
+        (
+            "MATCH (a:A), (b:B) WHERE a.k = b.k AND (b.k = 5 OR {f} = 1) RETURN a.n + b.n AS v",
+            &["a2b2"],
+        ),
+        (
+            "MATCH (a:A) MATCH (b:B) WHERE b.k + {f} = a.k + 1 RETURN a.n + b.n AS v",
+            &["a1b0", "a2b2", "a3b1"],
+        ),
+        (
+            "MATCH (a:A) WHERE EXISTS { MATCH (b:B) WHERE a.k = b.k AND (b.k = 5 OR {f} = 1) } \
+             RETURN a.n AS v",
+            &["a2"],
+        ),
+        (
+            "MATCH (a:A) WHERE NOT EXISTS { MATCH (b:B) WHERE a.k = b.k AND (b.k = 5 OR {f} = 1) } \
+             RETURN a.n AS v",
+            &["a1", "a3"],
+        ),
+        (
+            "MATCH (a:A) OPTIONAL MATCH (b:B) WHERE a.k = b.k AND (b.k = 5 OR {f} = 1) \
+             RETURN a.n + coalesce(b.n, '-') AS v",
+            &["a1-", "a2b2", "a3-"],
+        ),
+        // The value computed first and compared by name.
+        (
+            "MATCH (a:A) WITH a, {f} AS g MATCH (b:B) WHERE b.k + g = a.k + 1 \
+             RETURN a.n + b.n AS v",
+            &["a1b0", "a2b2", "a3b1"],
+        ),
+    ])
+    .await
+}
+
+/// WithWhere7 \[1\]: the `WHERE` and the `ORDER BY` of a `WITH` see the
+/// variables before it, and a name it gives anew is the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opaque_reads_after_a_projection() -> anyhow::Result<()> {
+    opaque_reads(&[
+        (
+            "MATCH (a:A) WITH a.n AS n WHERE {f} = 1 RETURN n AS v",
+            &["a2"],
+        ),
+        (
+            "MATCH (a:A) WITH a.n AS n ORDER BY {f} RETURN n AS v",
+            &["a3", "a2", "a1"],
+        ),
+        (
+            "MATCH (a:A) WITH a.n AS n ORDER BY {f} DESC LIMIT 2 RETURN n AS v",
+            &["a1", "a2"],
+        ),
+        (
+            "MATCH (a:A) RETURN a.n AS v ORDER BY {f}",
+            &["a3", "a2", "a1"],
+        ),
+        // `a` after the `WITH` is `b`: `a1` with two, `a2` with one.
+        (
+            "MATCH (a:A), (b:A) WHERE a.k = 0 AND b.k > 0 WITH b AS a, {f} AS g ORDER BY {f} \
+             RETURN a.n AS v",
+            &["a2", "a1"],
+        ),
+        (
+            "MATCH (a:A), (b:A) WHERE a.k = 0 AND b.k > 0 WITH b AS a, {f} AS g ORDER BY {f} DESC \
+             RETURN a.n AS v",
+            &["a1", "a2"],
+        ),
+    ])
+    .await
+}
+
+/// The map of a pattern reads the variables bound before the pattern.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opaque_reads_in_the_map_of_a_pattern() -> anyhow::Result<()> {
+    opaque_reads(&[
+        (
+            "MATCH (a:A) MATCH (b:B {k: {f}}) RETURN a.n + b.n AS v",
+            &["a1b2", "a2b1", "a3b0"],
+        ),
+        (
+            "MATCH (a:A) MATCH (a)-[:R]->(b:B {k: {f}}) RETURN a.n + b.n AS v",
+            &["a1b2"],
+        ),
+        (
+            "MATCH (a:A)-[:R]->(b:B {k: {f}}) RETURN a.n + b.n AS v",
+            &["a1b2"],
+        ),
+        (
+            "MATCH (a:A)-[:R {w: {f}}]->(b:B) RETURN a.n + b.n AS v",
+            &["a1b2", "a2b2"],
+        ),
+    ])
+    .await
+}
+
+/// A `DISTINCT` ends the variables before it for every expression after it.
+#[tokio::test]
+async fn opaque_reads_of_what_a_distinct_ended_are_refused() -> anyhow::Result<()> {
+    let db = opaque_reads_graph(false, false).await?;
+    let session = db.session();
+    let mut accepted = Vec::new();
+    for read in READS_OF_A {
+        let query = format!(
+            "MATCH (a:A) WITH DISTINCT a.n AS n ORDER BY n LIMIT 3 WHERE {read} = 1 RETURN n AS v"
+        );
+        if let Ok(result) = session.query(&query).await {
+            accepted.push(format!("{query}: {} rows", result.rows().len()));
+        }
+    }
+    assert!(accepted.is_empty(), "{accepted:#?}");
+    Ok(())
+}
+
+/// Delete5 \[1\]: `DELETE` takes an element out of a list, one a comprehension
+/// makes included.
+#[tokio::test]
+async fn opaque_reads_name_what_a_delete_takes() -> anyhow::Result<()> {
+    for flush in [false, true] {
+        let db = opaque_reads_graph(true, flush).await?;
+        for target in [
+            "[(a)-[:R]->(q) | q][0]",
+            "COLLECT { MATCH (a)-[:R]->(q) RETURN q }[0]",
+        ] {
+            let query = format!("MATCH (a:A {{n: 'a1'}}) DETACH DELETE {target}");
+            let tx = db.session().tx().await?;
+            tx.execute(&query).await?;
+            let left = tx.query("MATCH (b:B) RETURN count(b) AS c").await?;
+            // One of `b1` and `b2`; no order is given.
+            assert_eq!(left.rows()[0].get::<i64>("c")?, 2, "{query}");
+            tx.rollback();
+        }
+    }
+    Ok(())
+}

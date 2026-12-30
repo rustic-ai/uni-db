@@ -594,12 +594,17 @@ mod deletion {
 
     /// The directory of the Lance dataset of `table`.
     fn dataset_dir(root: &std::path::Path, table: &str) -> std::path::PathBuf {
-        let name = format!("{table}.lance");
+        // The name of a file may be marked, as that of `vertices_VIP` is.
+        let holds = |dir: &std::path::Path| {
+            dir.file_name()
+                .and_then(|name| name.to_str()?.strip_suffix(".lance"))
+                .is_some_and(|file| uni_store::backend::table_names::table_of_file(file) == table)
+        };
         files_under(root)
             .into_iter()
             .filter_map(|p| {
                 p.ancestors()
-                    .find(|a| a.file_name().is_some_and(|n| n == name.as_str()))
+                    .find(|a| holds(a))
                     .map(std::path::Path::to_path_buf)
             })
             .next()

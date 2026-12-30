@@ -137,26 +137,30 @@ impl SystemLabelSchedulerPersistence {
         });
     }
 
-    fn upsert(
+    /// Changes the stored row of `id`, if there is one, and publishes its
+    /// status.
+    ///
+    /// A run that starts or ends after its job was cancelled finds no row. It
+    /// used to write one, and the next open brought the job back.
+    fn update(
         &self,
         id: &QName,
         status: SchedulerJobStatus,
+        change: impl FnOnce(&mut PersistedJob),
     ) -> Result<(), SchedulerPersistenceError> {
-        let qname_str = id.to_string();
-        let status_str = format!("{status:?}");
-        self.mutate_rows(
-            |rows| match rows.iter_mut().find(|r| r.qname == qname_str) {
-                Some(existing) => existing.status = status_str.clone(),
-                None => rows.push(PersistedJob {
-                    qname: qname_str.clone(),
-                    status: status_str.clone(),
-                    consecutive_failures: 0,
-                    schedule: Schedule::Manual,
-                    next_fire_at: None,
-                }),
-            },
-        )?;
-        self.publish(qname_str, Some(status_str));
+        let qname = id.to_string();
+        let status = format!("{status:?}");
+        let mut stored = false;
+        self.mutate_rows(|rows| {
+            if let Some(row) = rows.iter_mut().find(|r| r.qname == qname) {
+                row.status.clone_from(&status);
+                change(row);
+                stored = true;
+            }
+        })?;
+        if stored {
+            self.publish(qname, Some(status));
+        }
         Ok(())
     }
 }
@@ -174,6 +178,7 @@ impl SchedulerPersistence for SystemLabelSchedulerPersistence {
                 Some(existing) => {
                     // Scheduled anew: an earlier run does not count for it.
                     existing.status = format!("{:?}", SchedulerJobStatus::Pending);
+                    existing.consecutive_failures = 0;
                     existing.schedule = schedule.clone();
                     existing.next_fire_at = next_fire_at;
                 }
@@ -193,13 +198,13 @@ impl SchedulerPersistence for SystemLabelSchedulerPersistence {
         id: &QName,
         _started_at: std::time::SystemTime,
     ) -> Result<(), SchedulerPersistenceError> {
-        self.upsert(id, SchedulerJobStatus::Running)
+        self.update(id, SchedulerJobStatus::Running, |_| {})
     }
 
     fn record_finished(
         &self,
         id: &QName,
-        _finished_at: std::time::SystemTime,
+        finished_at: std::time::SystemTime,
         success: bool,
     ) -> Result<(), SchedulerPersistenceError> {
         let status = if success {
@@ -207,7 +212,21 @@ impl SchedulerPersistence for SystemLabelSchedulerPersistence {
         } else {
             SchedulerJobStatus::FailedRetrying
         };
-        self.upsert(id, status)
+        // What `Scheduler::mark_finished` does to the job in memory.
+        self.update(id, status, |row| {
+            if success {
+                row.consecutive_failures = 0;
+            } else {
+                row.consecutive_failures = row.consecutive_failures.saturating_add(1);
+            }
+            match row.schedule {
+                Schedule::Periodic(_) | Schedule::Cron(_) => {
+                    row.next_fire_at = row.schedule.next_after(finished_at);
+                }
+                _ if success => row.next_fire_at = None,
+                _ => {}
+            }
+        })
     }
 
     fn cancel(&self, id: &QName) -> Result<(), SchedulerPersistenceError> {
@@ -222,18 +241,15 @@ impl SchedulerPersistence for SystemLabelSchedulerPersistence {
         let records: Vec<SchedulerJobRecord> = rows
             .into_iter()
             .filter_map(|r| {
-                // The persisted `qname` is the dotted `namespace.local` form
-                // (`QName::to_string`). Split on the *last* dot so a multi-dot
-                // local part (e.g. `system.ttl_sweep`) stays intact as the
-                // local segment. A qname with no dot can't be reconstructed into
-                // a `(namespace, local)` pair, so the row is dropped — such rows
-                // are never written by this backend (every `QName` it persists
-                // is namespaced) and would only appear from hand-edited or
-                // foreign-written sidecars.
-                let (ns, local) = r.qname.rsplit_once('.')?;
-                let qname = QName::new(ns, local);
+                // The persisted `qname` is the dotted text of the name, which
+                // does not say where the provider's id is split. The scheduler
+                // and the provider lookup compare the text (`QName::same_name`),
+                // so any split does. A name without a dot is never written by
+                // this backend (every `QName` has two parts); such a row of a
+                // hand-edited sidecar is dropped.
+                let id = QName::parse(&r.qname).ok()?;
                 Some(SchedulerJobRecord {
-                    id: qname,
+                    id,
                     // `Scheduler::restore_job` decides what is left to run.
                     status: status_from_str(&r.status),
                     next_fire_at: r.next_fire_at,
@@ -277,6 +293,8 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let p = SystemLabelSchedulerPersistence::new(tmp.path().to_path_buf());
         let id = QName::new("uni", "system.ttl_sweep");
+        p.record_scheduled(&id, &Schedule::Manual)
+            .expect("record_scheduled");
         p.record_started(&id, std::time::SystemTime::now())
             .expect("record_started");
         let loaded = p.load_all().expect("load_all");
@@ -289,6 +307,8 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let p = SystemLabelSchedulerPersistence::new(tmp.path().to_path_buf());
         let id = QName::new("uni", "system.ttl_sweep");
+        p.record_scheduled(&id, &Schedule::Manual)
+            .expect("record_scheduled");
         p.record_started(&id, std::time::SystemTime::now())
             .expect("record_started");
         p.cancel(&id).expect("cancel");
@@ -301,6 +321,8 @@ mod tests {
         let id = QName::new("uni", "system.ttl_sweep");
         {
             let p = SystemLabelSchedulerPersistence::new(tmp.path().to_path_buf());
+            p.record_scheduled(&id, &Schedule::Manual)
+                .expect("record_scheduled");
             p.record_started(&id, std::time::SystemTime::now())
                 .expect("record_started");
         }
@@ -422,6 +444,50 @@ mod tests {
         assert_eq!(status(), SchedulerJobStatus::Idle);
         p.record_scheduled(&id, &Schedule::Once(now)).unwrap();
         assert_eq!(status(), SchedulerJobStatus::Pending);
+    }
+
+    /// What a run leaves in the store is what `Scheduler::mark_finished`
+    /// leaves in memory.
+    #[test]
+    fn a_run_stores_its_failures_and_the_next_instant() {
+        let tmp = TempDir::new().unwrap();
+        let p = SystemLabelSchedulerPersistence::new(tmp.path().to_path_buf());
+        let id = QName::new("myorg", "hourly");
+        let hour = std::time::Duration::from_secs(3600);
+        let end = std::time::SystemTime::now();
+        let stored = || p.load_all().expect("load_all").remove(0);
+        p.record_scheduled(&id, &Schedule::Periodic(hour)).unwrap();
+        for failures in 1..=2 {
+            p.record_finished(&id, end + hour * failures, false)
+                .unwrap();
+            assert_eq!(stored().consecutive_failures, failures);
+            assert_eq!(stored().next_fire_at, Some(end + hour * (failures + 1)));
+        }
+        p.record_finished(&id, end, true).unwrap();
+        assert_eq!(stored().consecutive_failures, 0);
+        assert_eq!(stored().next_fire_at, Some(end + hour));
+
+        p.record_finished(&id, end, false).unwrap();
+        p.record_scheduled(&id, &Schedule::Once(end)).unwrap();
+        assert_eq!(stored().consecutive_failures, 0, "scheduled anew");
+        p.record_finished(&id, end, true).unwrap();
+        assert_eq!(stored().next_fire_at, None, "done");
+    }
+
+    /// A job cancelled while it runs is not written back by the end of the run,
+    /// nor by a run that starts as it is cancelled.
+    #[test]
+    fn a_run_of_a_cancelled_job_does_not_bring_it_back() {
+        let tmp = TempDir::new().unwrap();
+        let p = SystemLabelSchedulerPersistence::new(tmp.path().to_path_buf());
+        let id = QName::new("myorg", "nightly");
+        let now = std::time::SystemTime::now();
+        p.record_scheduled(&id, &Schedule::Manual).unwrap();
+        p.record_started(&id, now).unwrap();
+        p.cancel(&id).unwrap();
+        p.record_finished(&id, now, false).unwrap();
+        p.record_started(&id, now).unwrap();
+        assert!(p.load_all().expect("load_all").is_empty());
     }
 
     #[test]

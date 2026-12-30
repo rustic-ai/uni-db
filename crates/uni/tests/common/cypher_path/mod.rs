@@ -28,3 +28,7 @@ pub mod qpp_region_map_oracle;
 pub mod schemaless_variable_length;
 // Hop bounds past what the path automaton can number.
 pub mod hop_bound_limits;
+// A quantified group in every surrounding a relationship step can have.
+pub mod quantified_step_product;
+// A named path over every sequence of plain, variable-length and quantified parts.
+pub mod named_path_shapes;

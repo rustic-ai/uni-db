@@ -169,8 +169,9 @@ All 8 hosted-API providers (`remote/openai`, `remote/gemini`, etc.) and `remote/
 
 ### Python
 
+<!-- doc-run: skip reason="needs a catalog file and its models" -->
 ```python
-from uni_db import Uni, UniBuilder
+from uni_db import ModelRuntime, UniBuilder
 
 # From JSON file
 db = UniBuilder.open("./my_db") \
@@ -178,14 +179,14 @@ db = UniBuilder.open("./my_db") \
     .build()
 
 # From JSON string
-catalog_json = '[{"alias": "embed/default", "task": "embed", ...}]'
+catalog_json = '''[{"alias": "embed/default", "task": "embed",
+                   "provider_id": "remote/openai", "model_id": "text-embedding-3-small"}]'''
 db = UniBuilder.open("./my_db") \
     .xervo_catalog_from_str(catalog_json) \
     .build()
 
 # Share one runtime (one resident copy of the weights) across databases.
 # xervo_runtime() replaces any catalog set on the same builder.
-from uni_db import ModelRuntime
 runtime = ModelRuntime.from_catalog_file("./catalog.json")
 db_a = UniBuilder.open("./db_a").xervo_runtime(runtime).build()
 db_b = UniBuilder.open("./db_b").xervo_runtime(runtime).build()
@@ -243,6 +244,7 @@ Or use custom env var names per alias:
 
 ### Embeddings
 
+<!-- doc-run: skip reason="needs an embedding model" -->
 ```python
 xervo = db.xervo()
 
@@ -253,12 +255,13 @@ vectors = xervo.embed("embed/default", [
 ])
 # vectors: list[list[float]], one vector per input text
 
-# Async
-vectors = await async_db.xervo().embed("embed/default", texts)
+# Async (`async_db` is an `AsyncUni`)
+vectors = await async_db.xervo().embed("embed/default", ["Hello"])
 ```
 
 ### Text Generation
 
+<!-- doc-run: skip reason="needs a language model" -->
 ```python
 from uni_db import Message
 
@@ -296,6 +299,7 @@ result = xervo.generate("llm/default", [
 
 **Always prefetch models at startup** to avoid cold-start latency on first inference. Without prefetch, the first call to `embed()`, `generate()`, or `rerank()` pays the full model load cost (download, session initialization, warmup). Subsequent calls are served from cache.
 
+<!-- doc-run: skip reason="loads the models of a catalog" -->
 ```python
 xervo = db.xervo()
 
@@ -324,6 +328,12 @@ Both methods are **awaitable** and **fail-fast** — they return when all reques
 
 ### Availability Check
 
+<!-- doc-run: setup
+from uni_db import Uni
+
+db = Uni.temporary()
+texts = ["Hello"]
+-->
 ```python
 if db.xervo().is_available():
     vectors = db.xervo().embed("embed/default", texts)
@@ -338,6 +348,7 @@ A kniv v7 model under an `nlp` alias (default `nlp/default`) extracts typed
 entities and the facts between them, locally, with no LLM. Relations and
 entity types are given per call by name and description.
 
+<!-- doc-run: skip reason="needs an extraction model" -->
 ```python
 facts = db.xervo().extract_facts(
     [{"speaker": "user", "text": "I moved to Lisbon last year."}],   # or a str / list[str]
@@ -436,6 +447,20 @@ class ExtractedEntity:           # rows of uni.nlp.entities
     mentions: list[str]; mention_starts: list[int | None]; mention_ends: list[int | None]
     mention_turns: list[int | None]
     model_alias: str; model_id: str
+
+class AnalyzedWord:              # rows of uni.nlp.words
+    doc: int; window: int; sentence: int | None; word: int; text: str
+    start: int | None; end: int | None; turn: int | None; speaker: str | None
+    pos: str | None; morph: str | None; lemma: str | None
+    head: int | None; deprel: str | None
+    model_alias: str; model_id: str
+
+class AnalyzedSentence:          # rows of uni.nlp.sentences
+    doc: int; window: int; sentence: int; text: str
+    start: int | None; end: int | None; turn: int | None; speaker: str | None
+    sentiment: str | None; acts: list[str]; act_scores: dict[str, float]
+    whole: bool                  # False: the sentence ran past the encoder's limit
+    model_alias: str; model_id: str
 ```
 
 ---
@@ -488,16 +513,10 @@ OPTIONS {
 | Field | Required | Default | Description |
 |---|---|---|---|
 | `alias` | Yes | — | Model alias from Xervo catalog |
-| `source_properties` (Python, Rust) / `source` (Cypher DDL) | Yes | — | Non-empty list of text properties to concatenate and embed |
+| `source_properties` (Python, Rust; Python also takes `source`) / `source` (Cypher DDL) | Yes | — | Non-empty list of text properties to concatenate and embed |
 | `batch_size` | No | `32` | Texts per batch for embedding calls |
 | `document_prefix` | No | none | Prepended to text embedded on write, e.g. `"passage: "` for E5-style models |
 | `query_prefix` | No | none | Prepended to query text embedded at query time, e.g. `"query: "` |
-
-**Use `source_properties` in Python.** Cypher DDL reads `source`, and the Python
-binding now accepts either and rejects malformed configs, but released wheels up
-to 5.0.0 silently ignore `source`: the index is created without auto-embedding,
-and the first insert fails with `Property 'embedding' cannot be null`. Those
-wheels also default `batch_size` to 100 rather than 32.
 
 **Behavior:**
 - **On write**: text from `source` properties is concatenated and embedded automatically
@@ -770,10 +789,19 @@ The `EmbeddingCfg` fields are `{alias, source_properties, batch_size, document_p
 
 ### RAG Pipeline
 
+<!-- doc-run: skip reason="needs a catalog file, an embedding model and a language model" -->
 ```python
+from uni_db import UniBuilder
+
 db = UniBuilder.open("./rag_db") \
     .xervo_catalog_from_file("./catalog.json") \
     .build()
+
+# The width is that of the embedding model
+db.schema().label("Doc") \
+    .property("text", "string").vector("embedding", 1536) \
+    .index("embedding", "vector") \
+    .apply()
 
 xervo = db.xervo()
 xervo.prefetch(["embed/default", "llm/default"])  # avoid cold-start on first call
@@ -807,6 +835,7 @@ print(answer.text)
 
 ### Auto-Embedding (No Manual Embed Calls)
 
+<!-- doc-run: skip reason="needs a catalog file and an embedding model" -->
 ```python
 from uni_db import DataType, UniBuilder
 

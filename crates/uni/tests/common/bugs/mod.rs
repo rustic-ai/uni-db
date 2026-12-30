@@ -354,3 +354,28 @@ pub mod properties_named_like_identities;
 // The columns the engine derives (`_gen_..`, `__fde_..`) are written by it
 // alone, and follow the properties they are computed from.
 pub mod engine_columns_are_the_engines;
+
+// A write whose target cannot be written is refused, never skipped.
+pub mod write_targets_are_checked;
+
+// `n.m.x` is a key of the map `n.m`, never a property of `n`.
+pub mod nested_property_access;
+// #384: a MATCH of several nodes multiplied the rows with all but the last.
+pub mod issue_384_join_each_node_of_a_match;
+// A Locy rule's names inside subqueries, comprehensions and other scopes.
+pub mod locy_names_in_nested_scopes;
+// Indexes, searches and functions that took what they cannot do.
+pub mod index_review_7_0_2;
+// A dropped label or edge type kept its name, its rules and its properties.
+pub mod dropped_names_are_free;
+// Values of deleted or replaced rows refused a declaration; snapshots and forks
+// from before one lost theirs.
+pub mod declared_over_replaced_values;
+// Statements that failed inside, lost rows or took what they could not mean.
+pub mod cypher_review_7_0_2;
+// Locy programs that failed inside, or answered other than documented.
+pub mod locy_review_7_0_2;
+// The parameters of a session in every statement of it.
+pub mod session_review_7_0_2;
+// Promotes that left edges behind, jobs that failed, calls that meant otherwise.
+pub mod jobs_forks_review_7_0_2;

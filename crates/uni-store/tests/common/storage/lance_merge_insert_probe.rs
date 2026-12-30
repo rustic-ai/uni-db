@@ -7,9 +7,7 @@
 //! column.
 //!
 //! This is the blocking question for the "true partial L0 writes"
-//! workstream documented in
-//! `/home/rohit/.claude/plans/plan-and-implement-a-valiant-flame.md`
-//! (Round 3 deferral). If MergeInsert preserves untouched columns and
+//! workstream. If MergeInsert preserves untouched columns and
 //! the HnswSq index continues returning correct nearest-neighbor
 //! results after `optimize_indices(OptimizeOptions::append())`, we can
 //! wire it into `execute_set_items_locked` and skip the

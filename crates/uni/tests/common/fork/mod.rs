@@ -55,8 +55,11 @@ pub mod fork_promote;
 pub mod fork_promote_edges;
 pub mod fork_promote_ext_id_reuse;
 pub mod fork_read_only;
+#[cfg(feature = "failpoints")]
+pub mod fork_rebuild_queue_resilience;
 pub mod fork_schema_evolution;
 pub mod fork_schema_hardening;
+pub mod fork_shared_indexes;
 pub mod fork_strict_schema;
 pub mod fork_tag;
 pub mod fork_target_endpoint_label;

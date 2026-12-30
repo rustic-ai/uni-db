@@ -26,7 +26,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use uni_db::api::fork_diff::PromotePattern;
-use uni_db::{DataType, Uni, UniConfig, Value};
+use uni_db::{DataType, IndexType, ScalarType, Uni, UniConfig, Value};
+
+/// What a store of a binary that did not register the rows of a bulk load lacks:
+/// the feature of a binary that does, and the mark of the finished pass.
+const BEFORE_REGISTRATION: [&str; 2] = ["bulk_uid_index", "stored_uids_registered"];
 
 fn config() -> UniConfig {
     UniConfig {
@@ -77,19 +81,22 @@ pub(super) fn latest_manifest(path: &Path) -> Result<(PathBuf, serde_json::Value
     Ok((manifest_path, body))
 }
 
-/// Whether the latest manifest records the bulk writer's UID registration.
-fn latest_manifest_registers_bulk_uids(path: &Path) -> Result<bool> {
+/// Whether the latest manifest records that the stored vertices are registered.
+fn latest_manifest_records_the_pass(path: &Path) -> Result<bool> {
     Ok(latest_manifest(path)?
         .1
         .get("writer_features")
         .and_then(serde_json::Value::as_array)
-        .is_some_and(|f| f.iter().any(|v| v.as_str() == Some("bulk_uid_index"))))
+        .is_some_and(|f| {
+            f.iter()
+                .any(|v| v.as_str() == Some("stored_uids_registered"))
+        }))
 }
 
 /// Turns the store at `path` into one the pre-fix binary would have left:
-/// no `Doc` UID index, and a latest manifest without the fix's writer
-/// `feature` or a read-cut entry for the index.
-pub(super) fn strip_to_pre_fix(path: &Path, feature: &str) -> Result<()> {
+/// no `Doc` UID index, and a latest manifest without the writer features
+/// `without` or a read-cut entry for the index.
+pub(super) fn strip_to_pre_fix(path: &Path, without: &[&str]) -> Result<()> {
     let uid_root = find_dir(path, "uni_id_to_vid").ok_or_else(|| anyhow!("no UID indexes"))?;
     let doc_index = uid_root.join("Doc");
     anyhow::ensure!(doc_index.is_dir(), "premise: the bulk load registered Doc");
@@ -106,7 +113,7 @@ pub(super) fn strip_to_pre_fix(path: &Path, feature: &str) -> Result<()> {
         .get_mut("writer_features")
         .and_then(serde_json::Value::as_array_mut)
     {
-        features.retain(|f| f.as_str() != Some(feature));
+        features.retain(|f| f.as_str().is_some_and(|f| !without.contains(&f)));
     }
     std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
     Ok(())
@@ -134,13 +141,13 @@ async fn uid_index_backfill_at_open_keeps_promote_from_duplicating() -> Result<(
         db.flush().await?;
         db.shutdown().await?;
     }
-    strip_to_pre_fix(dir.path(), "bulk_uid_index")?;
-    assert!(!latest_manifest_registers_bulk_uids(dir.path())?, "premise");
+    strip_to_pre_fix(dir.path(), &BEFORE_REGISTRATION)?;
+    assert!(!latest_manifest_records_the_pass(dir.path())?, "premise");
 
     for round in 0..2 {
         let db = open(dir.path()).await?;
         assert!(
-            latest_manifest_registers_bulk_uids(dir.path())?,
+            latest_manifest_records_the_pass(dir.path())?,
             "round {round}: the open records the registration, so later opens skip it"
         );
         let fork_name = format!("f{round}");
@@ -182,5 +189,112 @@ async fn uid_index_backfill_at_open_keeps_promote_from_duplicating() -> Result<(
         assert_eq!(titles, want, "round {round}");
         db.shutdown().await?;
     }
+    Ok(())
+}
+
+/// Records the one index of `label` in the stored catalog as being built, as a
+/// crash in the middle of a rebuild leaves it. The next writable open builds it
+/// again and publishes that.
+fn leave_index_unbuilt(path: &Path, label: &str) -> Result<()> {
+    let catalog = path.join("catalog").join("schema.json");
+    let mut schema: serde_json::Value = serde_json::from_slice(&std::fs::read(&catalog)?)?;
+    let indexes = schema
+        .get_mut("indexes")
+        .and_then(serde_json::Value::as_array_mut)
+        .context("the catalog has no indexes")?;
+    let mut found = 0;
+    for index in indexes {
+        if index.get("label").and_then(serde_json::Value::as_str) != Some(label) {
+            continue;
+        }
+        let metadata = index
+            .get_mut("metadata")
+            .context("an index has no metadata")?;
+        metadata["status"] = serde_json::Value::from("Building");
+        found += 1;
+    }
+    anyhow::ensure!(found == 1, "premise: {found} indexes of {label}");
+    std::fs::write(&catalog, serde_json::to_vec_pretty(&schema)?)?;
+    Ok(())
+}
+
+/// The open publishes another repair before it registers the vertices.
+///
+/// A manifest says which binary wrote it, so the one published for the index
+/// says that the binary registers what it loads. Up to 7.0.1 that was taken for
+/// "the vertices are registered", and they never were: not at this open, nor at
+/// a later one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uid_index_backfill_at_open_runs_after_another_repair() -> Result<()> {
+    assert_registered_from(&BEFORE_REGISTRATION).await
+}
+
+/// A store whose manifest 7.0.1 published before the pass, which then never ran:
+/// it has the feature of a binary that registers what it loads, and not the
+/// mark that the pass was finished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uid_index_backfill_at_open_runs_on_a_store_falsely_marked() -> Result<()> {
+    assert_registered_from(&["stored_uids_registered"]).await
+}
+
+/// After an open of a store without the features `without`, whose other label
+/// has an index to build again, promote knows the bulk-loaded vertices.
+async fn assert_registered_from(without: &[&str]) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    {
+        let db = open(dir.path()).await?;
+        db.schema()
+            .label("Doc")
+            .property("title", DataType::String)
+            .label("Other")
+            .property("k", DataType::Int)
+            .index("k", IndexType::Scalar(ScalarType::BTree))
+            .edge_type("CITES", &["Doc"], &["Doc"])
+            .apply()
+            .await?;
+        let tx = db.session().tx().await?;
+        tx.execute("CREATE (:Other {k: 1})").await?;
+        tx.commit().await?;
+        db.flush().await?;
+        let tx = db.session().tx().await?;
+        let mut bulk = tx.bulk_writer().build()?;
+        bulk.insert_vertices("Doc", vec![doc("a"), doc("c")])
+            .await?;
+        bulk.commit().await?;
+        tx.commit().await?;
+        db.flush().await?;
+        db.shutdown().await?;
+    }
+    strip_to_pre_fix(dir.path(), without)?;
+    leave_index_unbuilt(dir.path(), "Other")?;
+
+    let db = open(dir.path()).await?;
+    {
+        let fork = db.session().fork("f").await?;
+        let tx = fork.tx().await?;
+        tx.execute("MATCH (a:Doc {title: 'a'}) CREATE (a)-[:CITES]->(:Doc {title: 'b'})")
+            .await?;
+        tx.commit().await?;
+    }
+    let report = db
+        .promote_from_fork(
+            "f",
+            &[
+                PromotePattern::label("Doc"),
+                PromotePattern::edge_type("CITES"),
+            ],
+        )
+        .await?;
+    assert_eq!(
+        (report.vertices_inserted, report.edges_inserted),
+        (1, 1),
+        "only the vertex and the edge the fork made are new"
+    );
+    let docs = db
+        .session()
+        .query("MATCH (d:Doc) RETURN count(d) AS c")
+        .await?;
+    assert_eq!(docs.rows()[0].get::<i64>("c")?, 3);
+    db.shutdown().await?;
     Ok(())
 }

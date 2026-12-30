@@ -19,22 +19,27 @@ helper: `./scripts/build-wasm-fixtures.sh`.
 
 ## Load from Rust
 
+Needs `uni-db` with the feature `extism-plugins`, and `uni-plugin` and
+`uni-plugin-extism` at the same version.
+
 ```rust
-use uni_db::{Uni, UniBuilder};
+use uni_db::Uni;
 use uni_plugin::{Capability, CapabilitySet};
 use uni_plugin_extism::ExtismLoader;
 
-let uni = UniBuilder::new("memory://test").build().await?;
+let uni = Uni::in_memory().build().await?;
 let loader = ExtismLoader::new();
 let bytes = std::fs::read("target/wasm32-unknown-unknown/release/example_extism_geo.wasm")?;
 let caps = CapabilitySet::from_iter_of([Capability::ScalarFn]);
-let outcome = uni.load_wasm_extism(&loader, &bytes, &[], &caps)?;
+// Host functions: none. Surfaces the plugin may register: scalar functions.
+let outcome = uni.load_wasm_extism(&loader, &bytes, &CapabilitySet::new(), &caps)?;
 assert_eq!(outcome.plugin_id, "ai.example.geo");
 assert!(outcome.scalars_registered.contains(&"ai.example.geo.haversine".to_owned()));
 ```
 
 Once loaded, `ai.example.geo.haversine(lat1, lon1, lat2, lon2)` is
-callable from any Cypher query against this `Uni` instance.
+callable from any Cypher query against this `Uni` instance. The database does
+not keep the plugin: load it again each time it is opened.
 
 ## Scope
 
@@ -58,7 +63,7 @@ the repo root does not try to build it for the host target.
 
 ## End-to-end test
 
-`crates/uni-plugin-extism/tests/example_extism_geo_e2e.rs` loads
+`crates/uni-plugin-extism/tests/it/example_extism_geo_e2e.rs` loads
 this prebuilt artifact and exercises the full path: load → manifest
 → register → registry lookup → `invoke` with single-row and
 multi-row batches. Hard-fails if the artifact is missing; run

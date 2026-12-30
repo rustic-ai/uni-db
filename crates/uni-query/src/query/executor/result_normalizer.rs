@@ -6,13 +6,14 @@
 //! Enforces type system invariants:
 //! - All nodes must be Value::Node (not Value::Map with _vid/_labels)
 //! - All edges must be Value::Edge (not Value::Map with _eid/_type)
+//! - A map that does not spell a whole node or edge is the user's, and stays
 //! - All paths must be Value::Path
 //! - No internal fields exposed in user-facing results
 
 use crate::types::{Edge, Node, Value};
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use std::collections::HashMap;
-use uni_common::core::id::Vid;
+use uni_common::value::{EntityRef, entity_ref_from_map};
 
 /// Converts raw executor output into clean user-facing value types.
 ///
@@ -31,7 +32,14 @@ impl ResultNormalizer {
     }
 
     /// Recursively normalize a single value.
+    ///
+    /// # Errors
+    ///
+    /// None today: a map that is no entity stays a map.
     pub fn normalize_value(value: Value) -> Result<Value> {
+        if let Some(entity) = Self::map_to_entity(&value) {
+            return Ok(entity);
+        }
         match value {
             Value::List(items) => {
                 let normalized: Result<Vec<_>> =
@@ -42,17 +50,11 @@ impl ResultNormalizer {
             Value::Map(map) => {
                 // A path is a value of its own type: a user's map with the keys
                 // `nodes` and `edges` is that map.
-                if Self::is_node_map(&map) {
-                    Self::map_to_node(map)
-                } else if Self::is_edge_map(&map) {
-                    Self::map_to_edge(map)
-                } else {
-                    let normalized: Result<HashMap<_, _>> = map
-                        .into_iter()
-                        .map(|(k, v)| Ok((k, Self::normalize_value(v)?)))
-                        .collect();
-                    Ok(Value::Map(normalized?))
-                }
+                let normalized: Result<HashMap<_, _>> = map
+                    .into_iter()
+                    .map(|(k, v)| Ok((k, Self::normalize_value(v)?)))
+                    .collect();
+                Ok(Value::Map(normalized?))
             }
 
             // Already proper graph types or primitives - pass through unchanged
@@ -82,52 +84,39 @@ impl ResultNormalizer {
         }
     }
 
-    /// Check if map represents a node.
+    /// The node or edge that the map `value` spells, or `None`.
     ///
-    /// Detection is intentionally lenient for top-level result values. Property values
-    /// inside nodes/edges use `normalize_property_value` instead, which skips this check.
-    fn is_node_map(map: &HashMap<String, Value>) -> bool {
-        // The one definition of "this map is an entity" (`entity_ref_from_map`),
-        // which `map_to_node` also requires. A looser gate here sent a user map
-        // with a `_vid` key into `map_to_node`, which then failed and the value
-        // came back NULL.
-        matches!(
-            uni_common::value::entity_ref_from_map(map),
-            Some(uni_common::value::EntityRef::Vertex(_))
-        )
-    }
-
-    /// Check if map represents an edge.
-    ///
-    /// Detection is intentionally lenient for top-level result values. Property values
-    /// inside nodes/edges use `normalize_property_value` instead, which skips this check.
-    fn is_edge_map(map: &HashMap<String, Value>) -> bool {
-        matches!(
-            uni_common::value::entity_ref_from_map(map),
-            Some(uni_common::value::EntityRef::Edge(_))
-        )
-    }
-
-    /// Extract a u64 ID from a Value (Int or parseable String).
-    ///
-    /// An integer is read as id bits (`Value::as_id_bits`): an ephemeral
-    /// endpoint (`uni.create.vNode`) is negative, and refusing it turned a
-    /// `uni.create.vEdge` between virtual nodes into an error.
-    fn value_to_u64(value: &Value) -> Option<u64> {
-        match value {
-            Value::Int(_) => value.as_id_bits(),
-            Value::String(s) => s.parse().ok(),
-            _ => None,
-        }
-    }
-
-    /// Extract a string from a Value.
-    fn value_to_string(value: &Value) -> Option<String> {
-        if let Value::String(s) = value {
-            Some(s.clone())
-        } else {
-            None
-        }
+    /// The rule is [`entity_ref_from_map`]'s. An edge map that lacks an
+    /// endpoint is no edge either: there is none to return. Property values
+    /// inside nodes and edges use `normalize_property_value`, which does not
+    /// ask.
+    fn map_to_entity(value: &Value) -> Option<Value> {
+        let Value::Map(map) = value else { return None };
+        let entity = entity_ref_from_map(map)?;
+        let properties = Self::extract_properties_from_field_or_inline(map);
+        Some(match entity {
+            EntityRef::Vertex(vid) => Value::Node(Node {
+                vid,
+                labels: value.entity_labels()?,
+                properties,
+            }),
+            EntityRef::Edge(eid) => {
+                let (Some(src), Some(dst)) = value.edge_endpoints()? else {
+                    return None;
+                };
+                let edge_type = value.edge_type_ref();
+                Value::Edge(Edge {
+                    eid,
+                    // A type known by its id alone has no name here.
+                    edge_type: edge_type
+                        .and_then(|t| t.name().map(str::to_owned))
+                        .unwrap_or_default(),
+                    src,
+                    dst,
+                    properties,
+                })
+            }
+        })
     }
 
     /// Whether a top-level key of an entity map is a user property.
@@ -191,90 +180,6 @@ impl ResultNormalizer {
     fn prune_null_properties(mut properties: HashMap<String, Value>) -> HashMap<String, Value> {
         properties.retain(|_, v| !v.is_null());
         properties
-    }
-
-    /// Convert map to Node, extracting properties and stripping internal fields.
-    fn map_to_node(map: HashMap<String, Value>) -> Result<Value> {
-        // `value_to_u64` parses a string with a bare `parse()`, so `_vid` carrying
-        // the serde `Display` form of a `Vid` — `"Vid(7)"` — resolved to `None`
-        // and the whole node errored out of the result set. `is_node_map` has
-        // already gated entry here, so the accessor is only being asked to read
-        // an id it has already been decided is a vertex's (#234).
-        let Some(uni_common::value::EntityRef::Vertex(vid)) =
-            uni_common::value::entity_ref_from_map(&map)
-        else {
-            return Err(anyhow!("Missing or invalid _vid in node map"));
-        };
-
-        let labels = if let Some(Value::List(label_list)) = map.get("_labels") {
-            label_list
-                .iter()
-                .filter_map(|v| match v {
-                    Value::String(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .collect()
-        } else if let Some(Value::String(s)) = map.get("_labels") {
-            // Single string fallback for backwards compat within same session
-            if s.is_empty() {
-                vec![]
-            } else {
-                vec![s.clone()]
-            }
-        } else {
-            Vec::new()
-        };
-
-        // Try to extract properties from a dedicated "properties" field.
-        // If not present, fall back to extracting from inline fields
-        let properties = Self::extract_properties_from_field_or_inline(&map);
-
-        Ok(Value::Node(Node {
-            vid,
-            labels,
-            properties,
-        }))
-    }
-
-    /// Convert map to Edge, extracting properties and stripping internal fields.
-    fn map_to_edge(map: HashMap<String, Value>) -> Result<Value> {
-        // Twin of `map_to_node`: `"Eid(7)"` and the `eid` spelling both failed.
-        let Some(uni_common::value::EntityRef::Edge(eid)) =
-            uni_common::value::entity_ref_from_map(&map)
-        else {
-            return Err(anyhow!("Missing or invalid _eid in edge map"));
-        };
-
-        // Prefer _type_name (string) over _type (numeric ID) for user-facing output
-        let edge_type = ["_type_name", "_type", "type"]
-            .iter()
-            .find_map(|key| map.get(*key).and_then(Self::value_to_string))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_default();
-
-        let src = map
-            .get("_src")
-            .and_then(Self::value_to_u64)
-            .map(Vid::new)
-            .ok_or_else(|| anyhow!("Missing _src in edge map"))?;
-
-        let dst = map
-            .get("_dst")
-            .and_then(Self::value_to_u64)
-            .map(Vid::new)
-            .ok_or_else(|| anyhow!("Missing _dst in edge map"))?;
-
-        // Try to extract properties from a dedicated "properties" field.
-        // If not present, fall back to extracting from inline fields
-        let properties = Self::extract_properties_from_field_or_inline(&map);
-
-        Ok(Value::Edge(Edge {
-            eid,
-            edge_type,
-            src,
-            dst,
-            properties,
-        }))
     }
 }
 
@@ -375,6 +280,31 @@ mod tests {
                 assert_eq!(m.get("key2"), Some(&Value::Int(42)));
             }
             _ => panic!("Expected Map variant for regular map"),
+        }
+    }
+
+    /// Half of an edge, and what a document calls its fields.
+    #[test]
+    fn a_map_that_is_no_whole_entity_stays_a_map() {
+        let text = |s: &str| Value::String(s.into());
+        for entries in [
+            vec![("_eid", Value::Int(1)), ("_type", text("R"))],
+            vec![("_eid", Value::Int(1)), ("_src", Value::Int(2))],
+            vec![("_id", Value::Int(1)), ("_type", text("user"))],
+            vec![
+                ("eid", Value::Int(1)),
+                ("src", Value::Int(2)),
+                ("dst", Value::Int(3)),
+            ],
+        ] {
+            let map: HashMap<String, Value> = entries
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect();
+            match ResultNormalizer::normalize_value(Value::Map(map.clone())).unwrap() {
+                Value::Map(kept) => assert_eq!(kept, map),
+                other => panic!("{map:?} became {other:?}"),
+            }
         }
     }
 

@@ -9,6 +9,7 @@
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::Algorithm;
 use crate::algo::interrupt::checkpoint;
+use crate::algo::notices::unsettled;
 use uni_common::core::id::Vid;
 
 pub struct EigenvectorCentrality;
@@ -53,6 +54,7 @@ impl Algorithm for EigenvectorCentrality {
         let mut x = vec![1.0 / (n as f64).sqrt(); n]; // Initial vector (normalized)
         let mut next_x = vec![0.0; n];
         let mut iterations = 0;
+        let mut settled = false;
 
         for iter in 0..config.max_iterations {
             checkpoint();
@@ -90,6 +92,7 @@ impl Algorithm for EigenvectorCentrality {
 
             if norm == 0.0 {
                 // Graph likely has no edges or sink trap
+                settled = true;
                 break;
             }
 
@@ -106,8 +109,12 @@ impl Algorithm for EigenvectorCentrality {
             x.copy_from_slice(&next_x);
 
             if diff < config.tolerance {
+                settled = true;
                 break;
             }
+        }
+        if !settled {
+            unsettled(iterations, config.tolerance);
         }
 
         let scores = x

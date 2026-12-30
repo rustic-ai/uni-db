@@ -84,3 +84,77 @@ async fn test_cypher_merge_relationship() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// Merge5 \[3\]: `MERGE` gives a row for each relationship it matches, whether
+/// or not the pattern names the relationship.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_between_bound_nodes_matches_every_parallel_relationship() -> anyhow::Result<()> {
+    use uni_db::{Transaction, Uni};
+
+    async fn count(tx: &Transaction, cypher: &str) -> anyhow::Result<i64> {
+        Ok(tx.query(cypher).await?.rows()[0].get("c")?)
+    }
+
+    let ends = "MATCH (a:A), (b:B)";
+    let mut wrong = Vec::new();
+    for (declared, flushed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let db = Uni::temporary().build().await?;
+        if declared {
+            db.schema()
+                .label("A")
+                .property_nullable("k", DataType::Int64)
+                .label("B")
+                .property_nullable("k", DataType::Int64)
+                .label("C")
+                .property_nullable("k", DataType::Int64)
+                .edge_type("R", &["A"], &["B"])
+                .property_nullable("w", DataType::Int64)
+                .apply()
+                .await?;
+        }
+        db.session()
+            .run("CREATE (a:A {k: 1}), (b:B {k: 2}), (a)-[:R {w: 1}]->(b), (a)-[:R {w: 1}]->(b)")
+            .await?;
+        if flushed {
+            db.flush().await?;
+        }
+        for name in ["", "r"] {
+            for properties in ["", " {w: 1}"] {
+                for pattern in [
+                    format!("(a)-[{name}:R{properties}]->(b)"),
+                    format!("(b)<-[{name}:R{properties}]-(a)"),
+                    format!("(a)-[{name}:R{properties}]-(b)"),
+                ] {
+                    for action in ["", " ON CREATE SET a.k = 9", " ON MATCH SET a.k = 9"] {
+                        let context = format!("{declared} {flushed} {pattern}{action}");
+                        let tx = db.session().tx().await?;
+                        let matched =
+                            count(&tx, &format!("{ends} MATCH {pattern} RETURN count(*) AS c"))
+                                .await?;
+                        assert_eq!(matched, 2, "MATCH: {context}");
+                        let merged = count(
+                            &tx,
+                            &format!("{ends} MERGE {pattern}{action} RETURN count(*) AS c"),
+                        )
+                        .await?;
+                        // Each row of the MERGE writes once.
+                        tx.execute(&format!("{ends} MERGE {pattern}{action} CREATE (:C)"))
+                            .await?;
+                        let written = count(&tx, "MATCH (c:C) RETURN count(*) AS c").await?;
+                        let relationships =
+                            count(&tx, "MATCH (:A)-[r:R]->(:B) RETURN count(r) AS c").await?;
+                        if (merged, written, relationships) != (2, 2, 2) {
+                            wrong.push(format!(
+                                "{context}: {merged} rows, {written} nodes written, \
+                                 {relationships} relationships"
+                            ));
+                        }
+                        tx.rollback();
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+    Ok(())
+}

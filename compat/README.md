@@ -1,8 +1,13 @@
 # zstd security compatibility facades
 
-Arrow IPC/Parquet 58, compression-codecs and Wasmtime 49 require
-`zstd` 0.13; compression-codecs also requires `zstd-safe` 7. Updating only the
-lockfile cannot select the patched 0.14 / 8 releases for those requirements.
+Arrow IPC/Parquet 58, compression-codecs and Wasmtime 50 require
+`zstd` 0.13; compression-codecs also requires `zstd-safe` 7. When these facades
+were written, only 0.14 / 8 had the fixes, and updating the lockfile could not
+select those for such requirements.
+
+The older lines have the fixes too by now: `zstd` from 0.13.4 and `zstd-safe`
+from 7.4.0 (checked 2026-12-29 in the advisories below and on crates.io), so the
+facades can be [removed](#removal).
 
 These two private crates preserve the required package versions and feature
 names, but contain **no compression implementation**. Each re-exports the
@@ -30,15 +35,15 @@ features through dev-dependencies; production builds retain feature selection.
 Cargo patches apply only at the root of a dependency graph. These patches cover
 repository builds (including CLI and Python wheels) and fuzz builds. They are
 **not inherited by applications depending on a published Uni Rust crate**.
-Those consumers must apply the same patches in their own root manifest until
-the upstream dependencies accept the patched release lines. The facades are
+Such an application gets the fixed releases with `cargo update`: a new lockfile
+for `uni-db` 7.0.1 selects `zstd` 0.13.6 and `zstd-safe` 7.4.2. The facades are
 `publish = false`; they are not additional Uni public crates.
 
 ## Removal
 
-Remove the facades and both patch tables once all upstream consumers accept
-zstd >=0.14.3 and zstd-safe >=8.2.0. Verify the root and fuzz lockfiles contain
-only patched registry implementations, run the security regressions and storage
+Remove the facades and both patch tables, and let the lockfiles select zstd
+0.13.4 or later and zstd-safe 7.4.0 or later on the older lines. Verify the root
+and fuzz lockfiles contain only patched registry implementations, run the security regressions and storage
 round trips, and require `cargo deny check` to pass without new ignores.
 
 Upstream fixes:

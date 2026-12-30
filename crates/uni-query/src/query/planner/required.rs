@@ -120,6 +120,8 @@ pub(crate) struct Reads {
     properties: HashMap<String, HashSet<String>>,
     /// An expression calls a function whose answer is not fixed.
     unrepeatable: bool,
+    /// The variable and the label of each `n:Label` test.
+    pub(super) label_tests: Vec<(String, String)>,
 }
 
 impl Reads {
@@ -214,7 +216,7 @@ impl Reads {
 impl Visitor for Reads {
     fn visit_expr(&mut self, expr: &Expr) {
         if let Expr::FunctionCall { name, .. } = expr {
-            self.unrepeatable |= is_unrepeatable_builtin(name);
+            self.unrepeatable |= !functions::is_repeatable(name);
         }
         match expr {
             Expr::Variable(name) => self.value(name),
@@ -256,6 +258,12 @@ impl Visitor for Reads {
                 return;
             }
             Expr::PatternComprehension { pattern, .. } => self.pattern(pattern),
+            Expr::LabelCheck { expr, labels } => {
+                if let Expr::Variable(name) = &**expr {
+                    let tests = labels.iter().map(|label| (name.clone(), label.clone()));
+                    self.label_tests.extend(tests);
+                }
+            }
             _ => {}
         }
         walk_expr(self, expr);
@@ -308,7 +316,7 @@ impl Reads {
 /// Exhaustive: a variant that reads a name without saying so here would have it
 /// dropped below it.
 #[deny(clippy::wildcard_enum_match_arm)]
-fn reads_of_node(plan: &LogicalPlan, reads: &mut Reads) {
+pub(super) fn reads_of_node(plan: &LogicalPlan, reads: &mut Reads) {
     match plan {
         LogicalPlan::Scan { filter, .. }
         | LogicalPlan::FusedIndexScan { filter, .. }
@@ -516,6 +524,13 @@ fn reads_of_node(plan: &LogicalPlan, reads: &mut Reads) {
 pub(crate) fn calls_unrepeatable_function(plan: &LogicalPlan) -> bool {
     let mut reads = Reads::default();
     reads.body(plan);
+    reads.unrepeatable
+}
+
+/// Whether `expr` calls a built-in that answers differently each time.
+pub(crate) fn is_unrepeatable(expr: &Expr) -> bool {
+    let mut reads = Reads::default();
+    reads.exprs([expr]);
     reads.unrepeatable
 }
 

@@ -22,6 +22,14 @@ pub trait DerivedMaterializer: Send + Sync {
     /// Derives `rules`, returning (at least) their facts keyed by rule name,
     /// and the runtime warnings the derivation raised.
     async fn materialize(&self, rules: &[String]) -> uni_common::Result<Materialized>;
+
+    /// What the last [`Self::materialize`] had to say besides its warnings; see
+    /// [`LocyResult::notices`].
+    ///
+    /// The default has nothing to say.
+    fn notices(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// What a [`DerivedMaterializer`] derived.
@@ -54,6 +62,7 @@ struct LazyInner {
     rules: Vec<String>,
     materializer: std::sync::Mutex<Option<std::sync::Arc<dyn DerivedMaterializer>>>,
     derived: tokio::sync::OnceCell<Materialized>,
+    notices: std::sync::OnceLock<Vec<String>>,
 }
 
 impl LazyDerived {
@@ -64,6 +73,7 @@ impl LazyDerived {
                 rules,
                 materializer: std::sync::Mutex::new(Some(materializer)),
                 derived: tokio::sync::OnceCell::new(),
+                notices: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -82,6 +92,12 @@ impl LazyDerived {
     /// were derived; `None` before.
     pub fn warnings(&self) -> Option<&[RuntimeWarning]> {
         self.inner.derived.get().map(|m| m.warnings.as_slice())
+    }
+
+    /// The notices deriving the left-out rules raised (see
+    /// [`LocyResult::notices`]); empty before they were derived.
+    pub fn notices(&self) -> &[String] {
+        self.inner.notices.get().map_or(&[], Vec::as_slice)
     }
 
     /// The left-out rules' facts, derived now when not yet cached.
@@ -113,6 +129,8 @@ impl LazyDerived {
                 derived
                     .warnings
                     .retain(|w| inner.rules.contains(&w.rule_name));
+                // Set by the one derivation that succeeds.
+                let _ = inner.notices.set(materializer.notices());
                 Ok::<_, uni_common::UniError>(derived)
             })
             .await?;
@@ -162,6 +180,8 @@ pub struct LocyResult {
     /// `warnings` together with those the lazily derived rules raised, built
     /// on the first [`Self::warnings`] call after they were derived.
     all_warnings: std::sync::OnceLock<Vec<RuntimeWarning>>,
+    /// See [`Self::notices`].
+    notices: Vec<String>,
     /// Execution statistics.
     ///
     /// These count the work the evaluation did. Under
@@ -561,6 +581,7 @@ impl LocyResult {
             lazy: None,
             complete: tokio::sync::OnceCell::new(),
             all_warnings: std::sync::OnceLock::new(),
+            notices: Vec::new(),
             stats: LocyStats::default(),
             command_results: Vec::new(),
             warnings: Vec::new(),
@@ -569,6 +590,13 @@ impl LocyResult {
             derived_fact_set: None,
             incomplete: None,
         }
+    }
+
+    /// Sets what [`Self::notices`] returns for the evaluation itself.
+    #[must_use]
+    pub fn with_notices(mut self, notices: Vec<String>) -> Self {
+        self.notices = notices;
+        self
     }
 
     /// Attaches the rules the evaluation left out, derived on first access.
@@ -715,6 +743,26 @@ impl LocyResult {
             }),
             _ => &self.warnings,
         }
+    }
+
+    /// What the program has to say about its answer beyond [`Self::warnings`],
+    /// one text each.
+    ///
+    /// These are a bound that cut an `ABDUCE` (`max_abduce_candidates`,
+    /// `max_abduce_results`), and the warnings that a Cypher statement gives: a
+    /// default hop bound that ended a path search, an algorithm that had not
+    /// settled, a label known only in another case. The texts are for people.
+    ///
+    /// The rules the evaluation left out add theirs once they were derived, as
+    /// with [`Self::warnings`].
+    pub fn notices(&self) -> Vec<String> {
+        let mut all = self.notices.clone();
+        for text in self.lazy.iter().flat_map(LazyDerived::notices) {
+            if !all.contains(text) {
+                all.push(text.clone());
+            }
+        }
+        all
     }
 
     /// Check whether a specific warning code was emitted.

@@ -45,7 +45,8 @@ def validate_notebook(notebook_path):
     # Validate code cells have basic Rust syntax indicators
     has_dep = False
     has_use = False
-    has_run_macro = False
+    has_await = False
+    has_shared = False
 
     for cell in code_cells:
         source = cell.get("source", "")
@@ -54,17 +55,24 @@ def validate_notebook(notebook_path):
 
         if ":dep " in source:
             has_dep = True
-        if "use uni::" in source or "use std::" in source:
+        if "extern crate uni_notebook;" in source:
+            has_shared = True
+        if "use uni_db::" in source:
             has_use = True
-        if "run!(" in source:
-            has_run_macro = True
+        if ".await" in source:
+            has_await = True
 
     if not has_dep:
         print("  WARNING: No :dep statements found (expected for evcxr)")
     if not has_use:
-        print("  WARNING: No 'use' statements found")
-    if not has_run_macro:
-        print("  WARNING: No run!() macro found (async code may not work)")
+        print("  WARNING: No 'use uni_db::' statement found")
+    if not has_await:
+        print("  WARNING: No .await found (the API is async; evcxr runs it at top level)")
+
+    if not has_shared:
+        # Each cell would have a tokio of its own, and a later cell would panic.
+        print("  ERROR: No 'extern crate uni_notebook;' found")
+        return False
 
     print("  OK")
     return True

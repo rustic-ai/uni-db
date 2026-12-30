@@ -1,5 +1,8 @@
 # Correctness Scan — Deferred Findings
 
+**Status:** closed. Every finding below was fixed; the last ones shipped in 3.0.0 and 4.0.0. Kept as a
+record: "uncommitted" and "not pushed" below describe the day of writing.
+
 **Date:** 2026-07-06
 **Context:** deferrals from `docs/correctness_scan_2026-07-05.md` (see the triage in
 `docs/correctness_scan_triage_2026-07-05.md`). This doc captures the findings that were

@@ -28,7 +28,8 @@ async fn periodic_cancel_removes_the_persisted_row() {
     let uri = dir.path().to_str().expect("utf8 path").to_owned();
     let db = Uni::open(&uri).build().await.expect("open db");
 
-    let id = QName::parse("test.job").expect("qname");
+    // A job the database brings; a name nobody provides is refused.
+    let id = QName::parse("uni.system.compaction").expect("qname");
 
     db.periodic_schedule(id.clone(), Schedule::Periodic(Duration::from_secs(3600)))
         .expect("schedule is durable");

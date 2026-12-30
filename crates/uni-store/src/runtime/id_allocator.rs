@@ -493,7 +493,7 @@ async fn load_manifest(
                 version: get_result.meta.version.clone(),
             };
             let bytes = get_result.bytes().await?;
-            let manifest: CounterManifest = serde_json::from_slice(&bytes)?;
+            let manifest: CounterManifest = crate::store_utils::parse_stored(path, &bytes)?;
             Ok((manifest, Some(version)))
         }
         // Typed, not substring: a transient failure whose message merely

@@ -7,6 +7,7 @@ use uni_cypher::locy_ast::{
 };
 
 use uni_common::locy::FoldDirection;
+use uni_cypher::visit::reads_of;
 
 use super::errors::LocyCompileError;
 use super::stratify::StratificationResult;
@@ -146,7 +147,13 @@ pub fn check(
         let is_recursive = strat.is_recursive[scc_idx];
 
         check_mixed_priority(rule_name, definitions)?;
+        if is_recursive && definitions.iter().any(|d| d.priority.is_some()) {
+            return Err(LocyCompileError::PriorityInRecursion {
+                rule: rule_name.clone(),
+            });
+        }
         check_fold_tail_agreement(rule_name, definitions)?;
+        check_computed_columns(rule_name, definitions)?;
         check_count_fold_seed(rule_name, definitions, &mut warnings);
 
         let mut yield_schema = infer_yield_schema(rule_name, definitions)?;
@@ -316,6 +323,12 @@ pub fn check(
             });
         }
 
+        if is_recursive || clauses.iter().any(|clause| clause.fold.is_empty()) {
+            for fold in clauses.iter_mut().flat_map(|clause| &mut clause.fold) {
+                count_a_value(&mut fold.aggregate);
+            }
+        }
+
         let priority = definitions.first().and_then(|d| d.priority);
         let mut parameters: Vec<String> = Vec::new();
         for name in definitions.iter().flat_map(|d| &d.parameters) {
@@ -426,6 +439,11 @@ pub fn check(
 
     // Last, so a program the checks above reject keeps their error.
     super::scope::check_rule_scopes(rule_groups, &compiled_rules, module_ctx)?;
+
+    // After every check, so that their errors speak of the names as written.
+    for rule in compiled_rules.values_mut() {
+        super::rename::separate_names(rule);
+    }
 
     Ok((compiled_rules, warnings))
 }
@@ -576,6 +594,74 @@ fn check_fold_tail_agreement(
     Ok(())
 }
 
+/// Checks that a rule's clauses compute one value under each column that is
+/// computed after the FOLD.
+///
+/// It is computed once, from the groups of all clauses together, so clauses that
+/// wrote different expressions got the first one's in silence. A clause without
+/// FOLD seeds what the FOLD aggregates, and has nothing to seed such a column
+/// with.
+fn check_computed_columns(
+    rule_name: &str,
+    definitions: &[&RuleDefinition],
+) -> Result<(), LocyCompileError> {
+    let mismatch = |detail: String| LocyCompileError::ClauseMismatch {
+        rule: rule_name.to_string(),
+        part: "a YIELD column after the FOLD".to_string(),
+        detail,
+    };
+    // Each clause's non-KEY columns, with its number.
+    let columns_of = |def: &RuleDefinition| -> Vec<(String, Expr)> {
+        match &def.output {
+            RuleOutput::Yield(yc) => resolve_yield_column_names(&yc.items)
+                .into_iter()
+                .zip(&yc.items)
+                .filter(|(_, item)| !item.is_key)
+                .map(|(name, item)| (name, item.expr.clone()))
+                .collect(),
+            RuleOutput::Derive(_) => Vec::new(),
+        }
+    };
+    let numbered = || definitions.iter().enumerate().map(|(i, d)| (i + 1, *d));
+    let Some((first_no, first)) = numbered().find(|(_, d)| !d.fold.is_empty()) else {
+        return Ok(());
+    };
+    let folded = columns_of(first);
+    for (no, def) in numbered().filter(|(no, _)| *no != first_no) {
+        for (column, expr) in columns_of(def) {
+            let Some((_, stated)) = folded.iter().find(|(name, _)| *name == column) else {
+                continue;
+            };
+            if !def.fold.is_empty() {
+                if !stated.is_same(&expr) {
+                    return Err(mismatch(format!(
+                        "clause {first_no} yields `{} AS {column}`, clause {no} yields \
+                         `{} AS {column}`",
+                        stated.to_string_repr(),
+                        expr.to_string_repr()
+                    )));
+                }
+                continue;
+            }
+            // The column takes the seed only where it is the FOLD's output
+            // itself, and the output's only column.
+            let seeded = fold_output_named(first, stated).is_some()
+                && folded.iter().filter(|(_, e)| e.is_same(stated)).count() == 1;
+            if !seeded {
+                return Err(mismatch(format!(
+                    "clause {no} has no FOLD and yields `{} AS {column}`, which clause \
+                     {first_no} computes from its FOLD as `{}`. Yield the FOLD's output itself, \
+                     which a clause without FOLD can seed, and compute from it in a rule that \
+                     reads this one",
+                    expr.to_string_repr(),
+                    stated.to_string_repr()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A clause's FOLD bindings as `(name, aggregate, DISTINCT, has argument)`,
 /// sorted by name: what the rule's single FOLD needs every clause to share.
 fn fold_signature(def: &RuleDefinition) -> Vec<(String, String, bool, bool)> {
@@ -640,6 +726,25 @@ fn describe_best_by(best_by: Option<&uni_cypher::locy_ast::BestByClause>) -> Str
         })
         .collect();
     format!("BEST BY {}", items.join(", "))
+}
+
+/// Makes a count of rows, `COUNT(*)`, the same count of a value that every row
+/// has, `COUNT(1)`.
+///
+/// Rows alone have no column for the count, which a rule needs where one of its
+/// clauses seeds it, and where the rule reads it in its own recursion.
+fn count_a_value(aggregate: &mut Expr) {
+    if let Expr::FunctionCall {
+        name,
+        args,
+        distinct: false,
+        ..
+    } = aggregate
+        && (name.eq_ignore_ascii_case("COUNT") || name.eq_ignore_ascii_case("MCOUNT"))
+        && matches!(args.as_slice(), [] | [Expr::Wildcard])
+    {
+        *args = vec![Expr::Literal(CypherLiteral::Integer(1))];
+    }
 }
 
 /// Rejects `DISTINCT` inside a FOLD aggregate of a recursive rule.
@@ -1390,16 +1495,9 @@ fn check_no_aggregate_outside_fold(
     Ok(())
 }
 
-/// Whether `expr` contains a variable whose name is in `names`.
+/// Whether `expr` may read a name in `names`, a subquery inside it included.
 fn expr_mentions_any(expr: &Expr, names: &HashSet<&str>) -> bool {
-    if let Expr::Variable(v) = expr
-        && names.contains(v.as_str())
-    {
-        return true;
-    }
-    let mut found = false;
-    expr.for_each_child(&mut |child| found = found || expr_mentions_any(child, names));
-    found
+    !reads_of(expr, names.iter().copied()).is_empty()
 }
 
 /// The FOLD binding an expression names, if the expression is exactly that

@@ -161,3 +161,20 @@ fn test_constant_functions() {
     let r = res.as_f64().unwrap();
     assert!((0.0..1.0).contains(&r));
 }
+
+/// Locy recomputes a rule that calls a function whose value varies. Its
+/// compiler does not see the function table and lists the names itself.
+#[test]
+fn locy_knows_every_function_that_varies() {
+    use uni_query_functions::functions;
+
+    let varying: Vec<&str> = functions::names()
+        .flatten()
+        .copied()
+        .filter(|name| !functions::is_repeatable(name))
+        .collect();
+    assert!(varying.contains(&"rand") && varying.contains(&"random"));
+    for name in varying {
+        assert!(uni_locy::incremental::may_vary(name), "{name}");
+    }
+}

@@ -58,6 +58,9 @@ pub struct GraphProjection {
     /// Inbound edges: CSR format (optional, for PageRank/SCC)
     pub(crate) in_offsets: Vec<u32>, // [V+1]
     pub(crate) in_neighbors: Vec<u32>, // [E]
+    /// Whether the inbound CSR was built. An empty one does not tell: a graph
+    /// without an edge has no inbound neighbor either.
+    pub(crate) reverse_built: bool,
 
     /// Optional edge weights
     pub(crate) out_weights: Option<Vec<f64>>,
@@ -71,6 +74,17 @@ pub struct GraphProjection {
 
     /// Identity mapping
     pub(crate) id_map: IdMap,
+}
+
+/// The edges [`GraphProjection::simple_neighbors`] follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Side {
+    /// Those that start at the vertex.
+    Out,
+    /// Those that end at it.
+    In,
+    /// All of them.
+    Both,
 }
 
 impl GraphProjection {
@@ -102,7 +116,8 @@ impl GraphProjection {
 
     /// Inbound neighbors of a vertex (by slot).
     ///
-    /// Panics if projection was built without `include_reverse`.
+    /// Empty for every vertex if the projection was built without
+    /// `include_reverse`; ask [`Self::has_reverse`] first.
     #[inline]
     pub fn in_neighbors(&self, slot: u32) -> &[u32] {
         let start = self.in_offsets[slot as usize] as usize;
@@ -110,10 +125,35 @@ impl GraphProjection {
         &self.in_neighbors[start..end]
     }
 
-    /// Inbound degree of a vertex.
+    /// Inbound degree of a vertex; 0 without the reverse edges, as for
+    /// [`Self::in_neighbors`].
     #[inline]
     pub fn in_degree(&self, slot: u32) -> u32 {
         self.in_offsets[slot as usize + 1] - self.in_offsets[slot as usize]
+    }
+
+    /// The vertices `slot` shares an edge with on the given side: in ascending
+    /// order, each once, without `slot` itself.
+    ///
+    /// A projection keeps parallel edges and self-loops, because flows and
+    /// PageRank read them. An algorithm defined on a simple graph takes its
+    /// neighbors and its degrees from here; the raw adjacency gave a pair with
+    /// two edges a similarity of 2, and a node with a loop a triangle.
+    ///
+    /// Without the reverse edges, [`Side::Both`] is [`Side::Out`] and
+    /// [`Side::In`] is empty.
+    pub(crate) fn simple_neighbors(&self, slot: u32, side: Side) -> Vec<u32> {
+        let mut neighbors = Vec::new();
+        if side != Side::In {
+            neighbors.extend_from_slice(self.out_neighbors(slot));
+        }
+        if side != Side::Out {
+            neighbors.extend_from_slice(self.in_neighbors(slot));
+        }
+        neighbors.sort_unstable();
+        neighbors.dedup();
+        neighbors.retain(|&neighbor| neighbor != slot);
+        neighbors
     }
 
     /// Get edge weight for outbound edge.
@@ -166,10 +206,11 @@ impl GraphProjection {
         self.edge_properties.get(name).map(Vec::as_slice)
     }
 
-    /// Check if reverse edges are available.
+    /// Whether the projection was built with its reverse edges, also when it
+    /// has no edge at all.
     #[inline]
     pub fn has_reverse(&self) -> bool {
-        !self.in_neighbors.is_empty()
+        self.reverse_built
     }
 
     /// Map slot back to VID.
@@ -463,6 +504,7 @@ impl ProjectionBuilder {
             out_neighbors,
             in_offsets,
             in_neighbors,
+            reverse_built: self.config.include_reverse,
             out_weights,
             node_properties,
             edge_properties,
@@ -1110,6 +1152,7 @@ impl GraphProjection {
             out_neighbors,
             in_offsets,
             in_neighbors,
+            reverse_built: include_reverse,
             out_weights,
             node_properties: std::collections::HashMap::new(),
             edge_properties: std::collections::HashMap::new(),
@@ -1158,6 +1201,7 @@ impl GraphProjection {
             out_neighbors,
             in_offsets,
             in_neighbors,
+            reverse_built: include_reverse,
             out_weights,
             node_properties: std::collections::HashMap::new(),
             edge_properties: std::collections::HashMap::new(),

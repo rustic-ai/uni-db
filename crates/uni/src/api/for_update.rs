@@ -136,6 +136,11 @@ fn eval_simple(expr: &Expr, params: &HashMap<String, Value>) -> Option<Value> {
     match expr {
         Expr::Literal(lit) => Some(lit.to_value()),
         Expr::Parameter(name) => params.get(name).cloned(),
+        // `$session.<key>`, or a key of any other map bound as a parameter.
+        Expr::Property(map, key) => match eval_simple(map, params)? {
+            Value::Map(fields) => fields.get(key).cloned(),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -182,6 +187,18 @@ mod tests {
         let k = keys_of("MATCH (a:Counter {id: 'x'})-[:R]->(b) FOR UPDATE RETURN a");
         assert!(k.keys.is_empty());
         assert!(k.unsupported);
+    }
+
+    #[test]
+    fn a_key_of_a_map_parameter_is_the_value_it_holds() {
+        let session = Value::Map(HashMap::from([("id".to_owned(), Value::from("x"))]));
+        let params = HashMap::from([("session".to_owned(), session)]);
+        let query = uni_cypher::parse("MATCH (c:Counter {id: $session.id}) FOR UPDATE RETURN c")
+            .expect("parse");
+        let by_parameter = collect_for_update_keys(&query, &params);
+        assert!(!by_parameter.unsupported);
+        let by_literal = keys_of("MATCH (c:Counter {id: 'x'}) FOR UPDATE RETURN c");
+        assert_eq!(by_parameter.keys, by_literal.keys);
     }
 
     #[test]

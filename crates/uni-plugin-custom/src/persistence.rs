@@ -146,12 +146,31 @@ impl JsonFilePersistence {
             write_guard: Mutex::new(()),
         }
     }
+
+    /// The stored records; none if there is no file.
+    ///
+    /// An empty file is damage: [`SystemSidecar::store`] puts a complete one
+    /// in place. Taken for "no declarations", as the other sidecars take it, it
+    /// opened the store without its triggers and functions, and the next
+    /// declaration replaced what a backup might still have restored.
+    fn read(&self) -> Result<Vec<DeclaredPlugin>, PersistenceError> {
+        let path = self.sidecar.path();
+        match std::fs::metadata(path) {
+            Ok(found) if found.len() == 0 => Err(PersistenceError::Io(io::Error::other(format!(
+                "`{}` is empty, which no write leaves: restore it from a backup, or remove it if \
+                 the database has no declarations",
+                path.display()
+            )))),
+            // A missing file and a failed read are for the load to tell apart.
+            _ => Ok(self.sidecar.load()?),
+        }
+    }
 }
 
 impl Persistence for JsonFilePersistence {
     fn save(&self, plugin: &DeclaredPlugin) -> Result<(), PersistenceError> {
         let _guard = self.write_guard.lock().expect("persistence mutex poisoned");
-        let mut plugins = self.sidecar.load()?;
+        let mut plugins = self.read()?;
         if let Some(slot) = plugins.iter_mut().find(|p| p.qname == plugin.qname) {
             *slot = plugin.clone();
         } else {
@@ -163,7 +182,7 @@ impl Persistence for JsonFilePersistence {
 
     fn delete(&self, qname: &str) -> Result<(), PersistenceError> {
         let _guard = self.write_guard.lock().expect("persistence mutex poisoned");
-        let mut plugins = self.sidecar.load()?;
+        let mut plugins = self.read()?;
         plugins.retain(|p| p.qname != qname);
         self.sidecar.store(&plugins)?;
         Ok(())
@@ -171,6 +190,6 @@ impl Persistence for JsonFilePersistence {
 
     fn load_all(&self) -> Result<Vec<DeclaredPlugin>, PersistenceError> {
         let _guard = self.write_guard.lock().expect("persistence mutex poisoned");
-        Ok(self.sidecar.load()?)
+        self.read()
     }
 }

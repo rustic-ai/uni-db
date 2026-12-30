@@ -408,12 +408,12 @@ class UniTriggerRejectedError(UniError):
     trigger: str
     reason: str
 
-class UniLocyCompileError(UniError):
+class UniLocyCompileError(UniQueryError):
     """Locy program compilation error."""
 
     ...
 
-class UniLocyRuntimeError(UniError):
+class UniLocyRuntimeError(UniQueryError):
     """Locy program runtime error."""
 
     ...
@@ -1441,6 +1441,14 @@ class LocyResult:
     ``groups_detected``, ``groups_fallen_back``,
     ``configured_bdd_variable_limit``, ``effective_bdd_variable_limit``) or
     ``None``."""
+    notices: list[str]
+    """What the program has to say about its answer beyond ``warnings``.
+
+    A bound that cut an ``ABDUCE`` (``max_abduce_candidates``,
+    ``max_abduce_results``), and the warnings a Cypher statement gives: a default
+    hop bound that ended a path search, an algorithm that had not settled. The
+    rules the evaluation left out add theirs when ``derived`` first derives
+    them."""
     compile_warnings: list[dict[str, str]]
     approximate_groups: Any
     derived_fact_set: Any
@@ -1876,7 +1884,12 @@ class PreparedLocyBinder:
 # =============================================================================
 
 class CommitStream:
-    """A synchronous iterator over commit notifications."""
+    """A synchronous iterator over commit notifications.
+
+    ``close()`` also ends the wait of a reader in another thread. A Python
+    callback (a plugin function, a hook) gets a ``RuntimeError`` for a read
+    while another reader waits.
+    """
 
     def close(self) -> None: ...
     def __iter__(self) -> CommitStream: ...
@@ -2071,7 +2084,12 @@ class SessionLocyBuilder:
     def profile(self) -> tuple[LocyResult, LocyProfileOutput]: ...
 
 class Params:
-    """Session-scoped parameter store, returned by ``Session.params()``."""
+    """Session-scoped parameter store, returned by ``Session.params()``.
+
+    Every statement of the session reads a value as ``$session.<key>``, also in
+    its transactions and from its prepared statements, as it is when the
+    statement starts. A dict bound as the parameter ``session`` wins key by key.
+    """
 
     def set(self, key: str, value: Any) -> None: ...
     def get(self, key: str) -> Any | None: ...
@@ -2237,7 +2255,12 @@ class SessionTemplate:
 # =============================================================================
 
 class QueryCursor:
-    """Streaming cursor for large result sets."""
+    """Streaming cursor for large result sets.
+
+    Threads may share one cursor: each row is returned once. A Python callback
+    (a plugin function, a hook) gets a ``RuntimeError`` for a call while another
+    one runs, since it cannot wait for its own statement.
+    """
 
     @property
     def columns(self) -> list[str]: ...
@@ -2521,6 +2544,12 @@ class Transaction:
         with session.tx() as tx:
             tx.execute("CREATE (n:Person {name: 'Alice'})")
             tx.commit()
+
+    Threads may share one transaction. ``commit()`` and ``rollback()`` raise
+    ``RuntimeError`` while another thread runs a statement in it; leaving the
+    ``with`` block cancels that statement, waits for its end and rolls back. A
+    Python callback (a plugin function, a hook) cannot wait for a statement, so
+    leaving the block there raises ``RuntimeError`` too and changes nothing.
     """
 
     # --- Cypher Reads ---
@@ -2658,7 +2687,9 @@ class LocyConfig:
     @property
     def max_iterations(self) -> int: ...
     @property
-    def timeout_secs(self) -> float: ...
+    def timeout_secs(self) -> float | None: ...
+    @property
+    def allow_partial(self) -> bool: ...
     @property
     def max_explain_depth(self) -> int: ...
     @property
@@ -2803,11 +2834,20 @@ class CypherCommandResult:
 # =============================================================================
 
 class HookContext:
-    """Context passed to session hooks before/after query execution."""
+    """
+    What a session's query hooks are told of a statement.
+
+    Hooks receive the attributes as the keys of a dict (``ctx["query_text"]``).
+    ``before_query`` gets ``params``, the parameters of the statement;
+    ``after_query`` gets ``outcome`` instead: ``"completed"``, ``"failed"`` or
+    ``"cancelled"``.
+    """
 
     session_id: str
     query_text: str
     query_type: str
+    params: dict[str, Any]
+    outcome: str | None
 
 class CommitHookContext:
     """Context passed to session hooks before/after transaction commit."""
@@ -3362,6 +3402,11 @@ class AsyncTransaction:
         async with await session.tx() as tx:
             await tx.execute("CREATE (n:Person {name: 'Alice'})")
             await tx.commit()
+
+    While another task runs a statement in it, ``commit()`` and ``rollback()``
+    wait, and leaving the block cancels that statement. A Python callback (a
+    plugin function, a hook) cannot wait for a statement: there all three raise
+    ``RuntimeError`` and change nothing.
     """
 
     # --- Cypher Reads ---
@@ -3669,7 +3714,12 @@ class AsyncSessionTemplate:
     def create(self) -> AsyncSession: ...
 
 class AsyncQueryCursor:
-    """Async streaming cursor for large result sets."""
+    """Async streaming cursor for large result sets.
+
+    Tasks may share one cursor: each row is returned once. A Python callback
+    (a plugin function, a hook) gets a ``RuntimeError`` for a call while another
+    one runs, since it cannot wait for its own statement.
+    """
 
     @property
     def columns(self) -> list[str]: ...
@@ -3688,7 +3738,12 @@ class AsyncQueryCursor:
     ) -> bool: ...
 
 class AsyncCommitStream:
-    """Async iterator over commit notifications."""
+    """Async iterator over commit notifications.
+
+    ``close()`` also ends the wait of a reader in another task. A Python
+    callback (a plugin function, a hook) gets a ``RuntimeError`` for a read
+    while another reader waits.
+    """
 
     async def close(self) -> None: ...
     def __aiter__(self) -> AsyncCommitStream: ...
@@ -4196,8 +4251,10 @@ class UniPropertyChangeBlockedError(UniError):
 
     ``blockers`` names everything in the way: an index, constraint or
     generated column on the property, a fork, rows that have a value under the
-    new name already. Nothing was changed. ``change`` is ``"rename"`` or
-    ``"drop"``, and ``entity`` the label or edge type.
+    new name already. Nothing was changed. ``change`` is ``"rename"``,
+    ``"drop"`` or ``"declare"``, and ``entity`` the label or edge type. A
+    declaration is refused while an open transaction reads a value, replaced
+    since, that the declared type cannot hold.
     """
 
     entity: str

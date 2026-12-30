@@ -5,6 +5,7 @@
 
 use crate::algo::GraphProjection;
 use crate::algo::algorithms::Algorithm;
+use crate::algo::projection::Side;
 use uni_common::core::id::Vid;
 
 pub struct KCore;
@@ -42,23 +43,15 @@ impl Algorithm for KCore {
         // 1. Compute degrees (undirected).
         //
         // The degree convention MUST match the peeling loop below, which counts
-        // UNIQUE neighbors (it sorts + dedups out/in neighbors). Counting raw
-        // multiplicity here (out_degree + in_degree) would double-count a
-        // reciprocal u<->v pair as 2 while peeling only decrements 1 per unique
-        // neighbor, inflating the resulting core numbers. Deduplicate to keep
-        // both sides consistent.
+        // UNIQUE neighbors other than the vertex. Counting raw multiplicity here
+        // (out_degree + in_degree) would double-count a reciprocal u<->v pair as 2
+        // while peeling only decrements 1 per unique neighbor, inflating the
+        // resulting core numbers, and a self-loop, which nothing ever peels.
         let mut degrees = vec![0u32; n];
         let mut max_degree = 0;
 
         for (v, deg_ref) in degrees.iter_mut().enumerate() {
-            let mut neighbors = Vec::new();
-            neighbors.extend_from_slice(graph.out_neighbors(v as u32));
-            if graph.has_reverse() {
-                neighbors.extend_from_slice(graph.in_neighbors(v as u32));
-            }
-            neighbors.sort_unstable();
-            neighbors.dedup();
-            let deg = neighbors.len() as u32;
+            let deg = graph.simple_neighbors(v as u32, Side::Both).len() as u32;
             *deg_ref = deg;
             if deg > max_degree {
                 max_degree = deg;
@@ -112,15 +105,7 @@ impl Algorithm for KCore {
 
             // Iterate neighbors
             // We need unique neighbors to avoid double decrementing if u->v and v->u exist
-            let mut neighbors = Vec::new();
-            neighbors.extend_from_slice(graph.out_neighbors(v));
-            if graph.has_reverse() {
-                neighbors.extend_from_slice(graph.in_neighbors(v));
-            }
-            neighbors.sort_unstable();
-            neighbors.dedup();
-
-            for &u in &neighbors {
+            for u in graph.simple_neighbors(v, Side::Both) {
                 let u_idx = u as usize;
                 if degrees[u_idx] > deg_v {
                     let deg_u = degrees[u_idx] as usize;
@@ -147,7 +132,7 @@ impl Algorithm for KCore {
         let mut results = Vec::new();
         if let Some(k) = config.k {
             for (v, &deg) in degrees.iter().enumerate() {
-                if deg >= k as u32 {
+                if deg as usize >= k {
                     results.push((graph.to_vid(v as u32), deg));
                 }
             }

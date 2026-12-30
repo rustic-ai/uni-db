@@ -23,6 +23,7 @@ pub mod diagnostics;
 pub mod eval_cx;
 pub mod executor;
 pub mod generated_columns;
+mod locy_names;
 pub mod locy_planner;
 pub mod planner;
 pub mod planner_locy_types;

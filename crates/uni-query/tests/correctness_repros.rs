@@ -464,6 +464,7 @@ async fn repro_25_int_div_by_zero() {
     use std::collections::HashMap;
     use uni_cypher::ast::{BinaryOp, CypherLiteral, Expr};
     use uni_cypher::locy_ast::{LocyBinaryOp, LocyExpr};
+    #[expect(deprecated, reason = "the public forms until 8.0.0")]
     use uni_query::query::df_graph::locy_eval::{eval_expr, eval_locy_expr};
 
     let bindings: HashMap<String, Value> = HashMap::new();
@@ -475,6 +476,7 @@ async fn repro_25_int_div_by_zero() {
         op: BinaryOp::Div,
         right: Box::new(int_lit(0)),
     };
+    #[expect(deprecated, reason = "the public form until 8.0.0")]
     let div_res = eval_expr(&div0, &bindings);
     println!("[25] eval_expr(10/0) -> {div_res:?}");
     assert!(
@@ -488,6 +490,7 @@ async fn repro_25_int_div_by_zero() {
         op: BinaryOp::Mod,
         right: Box::new(int_lit(0)),
     };
+    #[expect(deprecated, reason = "the public form until 8.0.0")]
     let mod_res = eval_expr(&mod0, &bindings);
     println!("[25] eval_expr(10%0) -> {mod_res:?}");
     assert!(
@@ -501,6 +504,7 @@ async fn repro_25_int_div_by_zero() {
         op: LocyBinaryOp::Mod,
         right: Box::new(LocyExpr::Cypher(int_lit(0))),
     };
+    #[expect(deprecated, reason = "the public form until 8.0.0")]
     let locy_res = eval_locy_expr(&locy_mod0, &bindings, None);
     println!("[25] eval_locy_expr(10%0) -> {locy_res:?}");
     assert!(

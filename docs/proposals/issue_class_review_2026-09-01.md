@@ -1,5 +1,7 @@
 # Issue review: one-off or class? — 2026-09-01
 
+> **State on 2026-12-29:** The classes were worked through in 4.0.0.
+
 Every open issue, plus defects found and not filed, reviewed against one
 question: **is this a single site, or one face of a mechanism with others?**
 

@@ -1,5 +1,7 @@
 # Remediation plan for the LDBC SNB SF1 readiness run — 2026-09-13
 
+> **State on 2026-12-29:** Tier 0 and the memory findings of tier 1 shipped in 4.0.0. The other items are not tracked here any more.
+
 A fresh SF1 load on `main` (`caada7420`) first returned **0 of 14** Interactive
 complex reads: the load was clean, but every query died before executing, in
 parameter derivation. One derivation query was at fault. With it corrected

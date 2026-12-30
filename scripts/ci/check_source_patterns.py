@@ -24,7 +24,11 @@ allowlist entry carrying its reason. The rules:
                       plugin registry, PROFILE without parameters or
                       statistics, Locy without the L0 manager). Derive from
                       `PlannerEnv::planner()`, `QueryPlanner::child()` or
-                      `Executor::child()` instead.
+                      `Executor::child()` instead. The same holds for
+                      `IndexManager::new(`: four built by hand did not know
+                      that they served a fork and wrote primary's postings.
+                      Ask `StorageManager::index_manager` or
+                      `StorageManager::rebuild_index_manager`.
   exhaustive-match    every function listed in scripts/ci/exhaustive_fns.txt
                       still exists and carries
                       `#[deny(clippy::wildcard_enum_match_arm)]` among the
@@ -203,6 +207,16 @@ allowlist entry carrying its reason. The rules:
                       Not seen: any other error that is only logged by
                       `if let Err(e) = ..` (a failed cleanup, mostly), and a
                       `Result` first stored in a variable.
+  open-path-panic     no `.expect(`, `.unwrap()`, `panic!`, `unreachable!`,
+                      `todo!` or `unimplemented!` in the files an open runs
+                      through (OPEN_PATH_FILES), a poisoned lock aside. What an
+                      open reads was written by another process, maybe another
+                      release, and may be damaged: it must fail with an error
+                      that names the file (`store_utils::parse_stored`). The
+                      stored declarations were read below an `expect` that spoke
+                      of the built-in functions, so a cut file was a panic at
+                      every open. A site that no stored data reaches is in
+                      OPEN_PATH_ALLOWLIST by file and function with its reason.
   silent-default      a trait of SILENT_DEFAULT_TRAITS (the storage backend, its
                       branching half, Locy's fact source) has no default body
                       that succeeds quietly: a default refuses (`bail!`,
@@ -251,6 +265,20 @@ allowlist entry carrying its reason. The rules:
                       writer or appender froze it at 16 sites); `Shared<T>`
                       hands out no guard, so it cannot be.
 
+  binding-future      no `tokio::future_into_py(` of pyo3_async_runtimes in
+                      bindings/uni-db/src: `crate::completion::future_into_py`
+                      counts the threads inside Python, and the exit waits for
+                      them. One it did not wait for crashed the process.
+
+  pyclass-borrow      in bindings/uni-db/src, no `.borrow(..)` / `.borrow_mut(..)`
+                      of a Python object, and no method with `&mut self` or
+                      `mut slf` that releases the interpreter lock, except the
+                      three of EXCLUSIVE_DETACH_ALLOWLIST. The borrow flag of a
+                      Python class is no lock: a second thread is refused, or
+                      panics with an exception that `except Exception` does not
+                      catch. `Session.cancel()` could not stop a query, and
+                      leaving a transaction's block did not roll it back.
+
   cancel-lock         in bindings/uni-db/src/async_api.rs, `cancel`,
                       `cancellation_token` and `__aexit__` of AsyncSession and
                       AsyncTransaction await no lock before they have
@@ -276,6 +304,21 @@ allowlist entry carrying its reason. The rules:
                       so one name meant different things by route, and a policy
                       asked about `secret` guarded a read of `Secret`.
 
+  free-variables      `Expr::free_variables` does not list what a subquery or a
+                      pattern comprehension reads, and says so in `complete`.
+                      In non-test code, except where it is defined and in
+                      `uni_cypher::visit`, a function that calls it looks at
+                      `complete` too. Without that a filter was moved below the
+                      step that binds what it reads. Ask `visit::reads_of`,
+                      `may_read`, `reads_only` or `unbound_name`.
+
+  write-target        in the executor of the write clauses (executor/write.rs)
+                      an `if let` that takes a target or a map apart
+                      (`Expr::Property(..)`, `Value::Map(..)`) has an `else`.
+                      `SET n.a.b = 1` and `CREATE (a)-[:R $p]->(b)` with a `$p`
+                      that is no map reported success and wrote nothing. Take
+                      them with `property_target` and `pattern_properties`.
+
   file-name           a path in a store or a file system is built from anything
                       but a constant (`Path::from(..)`, `Path::parse(..)`,
                       `PathBuf::from(..)`, `PathPart`, `.join(..)`, `uri_path(..)`,
@@ -289,6 +332,46 @@ allowlist entry carrying its reason. The rules:
                       of 128 bytes could not be declared. `Path::from` also
                       percent-encodes, so it finds nothing of a stored path
                       with an `\u00e9` or a `|`: such a path takes `Path::parse`.
+                      Nor does a table get a name made from another table's
+                      (`format!("{table}_copy")`): labels may have any name, so
+                      it is the name of another label's table. The table of
+                      label `X_staging` was dropped as an old copy of `X`'s.
+
+  ogm-state           in bindings/uni-pydantic/src, what a session knows of an
+                      entity (unsaved, pending, clean, changed, to be deleted)
+                      is written only in _core.py and base.py: no assignment to
+                      or mutation of `_identity_map`, `_pending_*`, `_changed`,
+                      `_created_nodes`, `_dirty`, `_writing`, `_waits_in` or
+                      `_vid`, and no call of the entity's own state methods
+                      elsewhere. Each session method kept its own part of that
+                      state, so 38 of 62 combinations of state and operation
+                      stored an entity twice, lost a change or kept a wrong
+                      state.
+  name-split          `QName::parse(` and `.rsplit_once('.')` only at the
+                      sites of NAME_SPLIT_ALLOWLIST. A dotted name given as
+                      text does not say which dot ends its namespace, and the
+                      registrations differ in it: a lookup that split
+                      `uni.system.ttl_sweep` at the last dot never found the
+                      job registered as `uni` + `system.ttl_sweep`, and a drop
+                      left `acme.geo.dbl` callable. Compare whole names with
+                      `QName::same_name`, or try `QName::candidate_splits`.
+
+  user-wait           `Instant::now() + ..` only with a constant, a
+                      `Duration::from_*` or `uni_common::deadline::bounded_wait`,
+                      and a timer (`tokio::time::interval(`) only at the sites of
+                      USER_WAIT_ALLOWLIST, each with what bounds its interval.
+                      Both panic on a duration the clock cannot hold, a timer on
+                      zero too, and `Duration::MAX` is how a caller says "no
+                      limit". In a background task the panic is seen by nobody:
+                      the database went on without its flushes.
+
+  answer-bound        every integer constant of crates/uni-algo/src and
+                      crates/uni-query/src with MAX, LIMIT, CAP or BOUND in its
+                      name has a line in scripts/ci/answer_bounds.txt that says
+                      what reaching it does: `error`, `warning`, or `plan only`
+                      when it never changes the answer. A thousand circuits, a
+                      thousand vector candidates and 20 abduced changes were
+                      cut without a word.
 
   raw-seconds         no `from_secs_f64(` / `from_secs_f32(` in
                       bindings/uni-db/src, and `try_from_secs_f64(` only in
@@ -345,9 +428,11 @@ SKIP_DIRS = {"tests", "benches", "examples", "fuzz", "target"}
 FAIL_POINT = re.compile(r'(?:fail_point!|fail::eval)\s*\(\s*"([^"]*)"\s*(,)?')
 TEST_MOD = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\(crate\))?\s+)?mod\s")
 
-# Constructors that build a planner or executor without inheriting anything.
+# Constructors that build a planner, an executor or an index manager without
+# inheriting anything.
 CONSTRUCTION = re.compile(
-    r"\b(QueryPlanner::new|PlannerEnv::detached|Executor::root_with_writer|Executor::root)\s*\("
+    r"\b(QueryPlanner::new|PlannerEnv::detached|Executor::root_with_writer"
+    r"|Executor::root|IndexManager::new)\s*\("
 )
 
 # (path, constructor) -> (allowed occurrences, reason). Every other non-test
@@ -368,6 +453,10 @@ CONSTRUCTION_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         "execute_inner_query on a host built from components with no parent executor "
         "(QueryProcedureHost::from_components in low-level tests); every database path "
         "sets one with with_parent_executor",
+    ),
+    ("crates/uni-store/src/storage/manager.rs", "IndexManager::new"): (
+        1,
+        "StorageManager::index_manager, which the rebuild's manager derives from",
     ),
 }
 
@@ -457,6 +546,19 @@ STATEMENT_TEXT_ALLOWLIST: dict[str, tuple[int, str]] = {
 OGM_SOURCES = "bindings/uni-pydantic/src"
 DOLLAR_ANCHOR = re.compile(r"re\.(?:compile|match|search)\(\s*r?[\"'][^\"'\n]*\$[\"']")
 
+OGM_STATE_HOME = ("_core.py", "base.py")
+OGM_STATE_FIELD = (
+    r"\._(?:identity_map|pending_\w+|changed|created_nodes|dirty|writing|waits_in|vid)"
+)
+# `= $` is a parameter in Cypher text.
+OGM_STATE = re.compile(
+    rf"({OGM_STATE_FIELD})(?:\[[^\]\n]*\])?(?::[^=\n]*)?\s*(?:[-+|&]|)=(?!=|\s*\$)"
+    rf"|\bdel\s+[\w.]+({OGM_STATE_FIELD})\b"
+    rf"|({OGM_STATE_FIELD})\.(?:append|extend|insert|remove|clear|pop|popitem|add|discard"
+    r"|update|setdefault)\("
+    r"|(\._(?:mark_clean|attach_session|detach_session|begin_write|end_write))\("
+)
+
 # Building a constraint key, or taking a constraint apart to build one.
 CONSTRAINT_KEY = re.compile(r"(serialize_constraint_key|\.unique_properties)\s*\(")
 CONSTRAINT_KEY_ROOTS = (
@@ -532,24 +634,33 @@ BINDING_SRC = "bindings/uni-db/src"
 BINDING_LOCK = re.compile(
     r"\b(\w+)\s*:\s*(?!:)[^,;={}()]*?(?<!tokio::sync::)\b(?:Fair|Reentrant)?Mutex\s*<"
 )
+# An async call whose threads the exit of the interpreter does not wait for.
+BINDING_FUTURE = re.compile(r"\btokio::(?:local_)?future_into_py(?:_with_locals)?\b")
 # file -> reason; every field in it is allowed.
 BINDING_LOCK_FILES: dict[str, str] = {
     f"{BINDING_SRC}/shared.rs": "Shared<T>, the wrapper itself",
+    f"{BINDING_SRC}/completion.rs": "guards a count, and is never held while Python is waited for",
 }
 # (path, field) -> reason.
 BINDING_LOCK_ALLOWLIST: dict[tuple[str, str], str] = {
-    (f"{BINDING_SRC}/sync_api.rs", "cursor"): (
-        "QueryCursor takes the cursor out before it releases the interpreter lock"
-    ),
-    (f"{BINDING_SRC}/sync_api.rs", "buffer"): (
-        "QueryCursor pops or refills the buffer without releasing the interpreter lock"
+    (f"{BINDING_SRC}/sync_api.rs", "live"): (
+        "Transaction only looks at the slot or takes it, with the interpreter lock held"
     ),
     (f"{BINDING_SRC}/types.rs", "lazy"): (
         "PyLocyResult copies or takes the handle without releasing the interpreter lock"
     ),
-    (f"{BINDING_SRC}/types.rs", "inner"): (
-        "PyCommitStream takes the stream out before it releases the interpreter lock"
-    ),
+}
+
+PY_BORROW = re.compile(r"\.borrow(?:_mut)?\(")
+EXCLUSIVE_FN = re.compile(r"\bfn\s+(\w+)\s*(?:<[^>]*>)?\(\s*(?:&(?:'\w+\s+)?mut\s+self\b|mut\s+slf\s*:)")
+DETACH = re.compile(r"\.detach\(")
+# (path, method) -> reason.
+EXCLUSIVE_DETACH_ALLOWLIST: dict[tuple[str, str], str] = {
+    (f"{BINDING_SRC}/builders.rs", name): (
+        "the engine re-pins a session through `&mut`; refused while a statement runs, since "
+        "waiting would deadlock a function that calls back into its session"
+    )
+    for name in ("pin_to_version", "pin_to_timestamp", "refresh")
 }
 
 CANCEL_FILE = f"{BINDING_SRC}/async_api.rs"
@@ -593,6 +704,14 @@ FILE_NAME = re.compile(
 JOINED_PATH = re.compile(rf"(\.(?:join|child))(?=\s*\(\s*(?!\)|'|{CONSTANT_ARG}))")
 HANDLES_PATHS = re.compile(r"\bobject_store\b|\bPathBuf\b|\bstd::(?:fs|path)\b|\btokio::fs\b")
 FILE_NAME_SKIP = ("crates/uni-tck/", "crates/uni-locy-tck/")
+# The name of a table with something after it, in the crates that name tables.
+DERIVED_TABLE = re.compile(
+    r"\b(format!)(?=\s*\(\s*\"(?:"
+    r"\{(?:\w*table\w*|name)\}_[a-z]"
+    r"|\{\}_[a-z][^\"]*\"\s*,\s*&?(?:self\.)?(?:\w*table\w*(?:\([^)]*\))?|name)\s*\)))"
+)
+TABLE_NAME_CRATES = ("crates/uni-store/", "crates/uni-bulk/", "crates/uni-fork/")
+TABLE_NAMES_FILE = "crates/uni-store/src/backend/table_names.rs"
 
 ID = "the id of a fork, snapshot, load or WAL, which the engine makes"
 CALLER = "a location that the caller gives in full"
@@ -617,6 +736,7 @@ FILE_NAME_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         1,
         "a data file that Lance named",
     ),
+    ("crates/uni-store/src/storage/index_rebuild.rs", "queue_path"): (2, ID),
     ("crates/uni-store/src/backend/lance_branch.rs", "dataset_uri"): (3, STORED),
     ("crates/uni-store/src/backend/lance_branch.rs", "branch_or_zombie_exists"): (
         1,
@@ -636,6 +756,10 @@ FILE_NAME_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         "a path the store listed, taken as it is",
     ),
     ("crates/uni-store/src/backend/lance_directory.rs", "table_path"): (2, STORED),
+    ("crates/uni-store/src/backend/lance_fork_files.rs", "inspect_branch"): (
+        1,
+        "the address of a missing branch, shown in a report and never opened",
+    ),
     ("crates/uni-store/src/backend/lance_fork_files.rs", "local_dir"): (
         1,
         "the address of a dataset, as Lance recorded it",
@@ -672,6 +796,10 @@ FILE_NAME_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         3,
         "a sequence number and a random id",
     ),
+    ("crates/uni-store/src/runtime/wal.rs", "set_aside_torn_tail"): (
+        4,
+        "the time, and the name of a segment",
+    ),
     ("crates/uni-store/src/runtime/wal_lineage.rs", "set_aside"): (2, ID),
     ("crates/uni-store/src/runtime/writer.rs", "create_snapshot"): (1, ID),
     ("crates/uni-store/src/runtime/writer.rs", "replace_state"): (1, ID),
@@ -679,7 +807,9 @@ FILE_NAME_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
     ("crates/uni-store/src/snapshot/backup.rs", "copy_if_present"): (2, "called with constants"),
     ("crates/uni-store/src/snapshot/manager.rs", "compaction_horizon_path"): (2, ID),
     ("crates/uni-store/src/snapshot/manager.rs", "fsync_catalog_files"): (1, ID),
-    ("crates/uni-store/src/snapshot/manager.rs", "fsync_snapshot_pointer"): (3, ID),
+    ("crates/uni-store/src/snapshot/manager.rs", "fsync_snapshot_pointer"): (2, ID),
+    ("crates/uni-store/src/snapshot/manager.rs", "local_prefix"): (1, ID),
+    ("crates/uni-store/src/snapshot/manager.rs", "sync_manifest"): (2, ID),
     ("crates/uni-store/src/snapshot/manager.rs", "latest_ptr_path"): (1, ID),
     ("crates/uni-store/src/snapshot/manager.rs", "list_snapshots"): (1, ID),
     ("crates/uni-store/src/snapshot/manager.rs", "load_snapshot"): (2, ID),
@@ -725,6 +855,11 @@ def check_file_names(root: Path) -> list[str]:
         if rel.startswith(FILE_NAME_SKIP) or path.name == "tests.rs":
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
+        if rel.startswith(TABLE_NAME_CRATES) and rel != TABLE_NAMES_FILE:
+            problems += [
+                f"file-name: `{spelling}` at {rel}:{line} makes a table's name from another's"
+                for spelling, line in production_matches(text, DERIVED_TABLE)
+            ]
         hits = production_matches(text, FILE_NAME)
         if HANDLES_PATHS.search(text):
             hits += production_matches(text, JOINED_PATH)
@@ -806,8 +941,9 @@ def check_fresh_construction(root: Path) -> list[str]:
             continue
         where = ", ".join(f"{rel}:{n}" for n in lines)
         if allowed == 0:
+            what = "an index manager" if ctor == "IndexManager::new" else "a planner/executor"
             problems.append(
-                f"fresh-construction: `{ctor}(` at {where} builds a planner/executor from "
+                f"fresh-construction: `{ctor}(` at {where} builds {what} from "
                 "scratch outside the factory files"
             )
         else:
@@ -1023,6 +1159,52 @@ def check_value_keys(root: Path, listing: Path) -> list[str]:
         VALUE_KEY_ROOTS,
         "compares or keys values",
     )
+
+
+ANSWER_BOUND = re.compile(
+    r"\bconst ((?:[A-Z0-9]+_)*(?:MAX|LIMIT|CAP|BOUND)(?:_[A-Z0-9]+)*)\s*:\s*[ui](?:size|\d+)\b"
+)
+ANSWER_BOUND_ROOTS = ("crates/uni-algo/src/", "crates/uni-query/src/")
+ANSWER_BOUNDS = Path("scripts/ci/answer_bounds.txt")
+ANSWER_BOUND_EFFECTS = {"error", "warning", "plan only"}
+
+
+def check_answer_bounds(root: Path, listing: Path) -> list[str]:
+    """Every constant that may cut an answer is listed with what reaching it does."""
+    listed: set[tuple[str, str]] = set()
+    problems = []
+    for n, raw in enumerate(listing.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = [f.strip() for f in line.split("|", 3)]
+        if (
+            len(fields) != 4
+            or fields[2] not in ANSWER_BOUND_EFFECTS
+            or not fields[3]
+            or (fields[0], fields[1]) in listed
+        ):
+            problems.append(
+                f"answer-bound: line {n} of the listing is not a new "
+                "`file | constant | error, warning or plan only | reason`"
+            )
+            continue
+        listed.add((fields[0], fields[1]))
+    seen: set[tuple[str, str]] = set()
+    for path in source_files(root):
+        rel = path.relative_to(root).as_posix()
+        if not rel.startswith(ANSWER_BOUND_ROOTS):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for name, line in production_matches(text, ANSWER_BOUND):
+            seen.add((rel, name))
+            if (rel, name) not in listed:
+                problems.append(f"answer-bound: `{name}` at {rel}:{line} is not listed")
+    problems += [
+        f"answer-bound: `{name}` is listed for {rel} but is not there"
+        for rel, name in sorted(listed - seen)
+    ]
+    return problems
 
 
 EXPRESSION_TEXT = re.compile(r"\b(to_string_repr)\b")
@@ -1255,6 +1437,23 @@ def check_query_text(root: Path) -> list[str]:
     return problems
 
 
+def check_ogm_state(root: Path) -> list[str]:
+    problems = []
+    ogm = root / OGM_SOURCES
+    for path in sorted(ogm.rglob("*.py")) if ogm.is_dir() else []:
+        if path.name in OGM_STATE_HOME:
+            continue
+        rel = path.relative_to(root).as_posix()
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            for m in OGM_STATE.finditer(line.split("#", 1)[0]):
+                found = next(filter(None, m.groups()))
+                problems.append(
+                    f"ogm-state: `{found}` at {rel}:{number} changes the state of an entity "
+                    "outside the session core"
+                )
+    return problems
+
+
 NAME_LOOKUP_HOME = "crates/uni-common/src/core/"
 NAME_LOOKUP = re.compile(
     r"((?:schema(?:\(\))?\s*\.\s*(?:labels|edge_types)\s*\.\s*(?:get|contains_key)"
@@ -1276,6 +1475,60 @@ def check_name_lookups(root: Path) -> list[str]:
                 f"name-lookup: `{found}(` at {rel}:{line} looks a label or relationship type up "
                 "beside the catalog's lookup"
             )
+    return problems
+
+
+FREE_VARIABLES_HOME = ("crates/uni-cypher/src/ast.rs", "crates/uni-cypher/src/visit.rs")
+FREE_VARIABLES = re.compile(r"\.(free_variables)\(\)")
+
+
+def check_free_variables(root: Path) -> list[str]:
+    problems = []
+    for path in source_files(root):
+        rel = path.relative_to(root).as_posix()
+        if rel in FREE_VARIABLES_HOME:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
+        for _name, line in production_matches(text, FREE_VARIABLES):
+            # The rest of the function, by the indentation of its last brace.
+            head = next(
+                (n for n in range(line - 1, -1, -1) if re.match(r"\s*(pub\S* )?(async )?fn ", lines[n])),
+                line - 1,
+            )
+            indent = re.match(r"\s*", lines[head]).group(0)
+            end = next(
+                (n for n in range(line, len(lines)) if lines[n].rstrip() == indent + "}"),
+                len(lines),
+            )
+            if ".complete" not in "\n".join(lines[line - 1 : end]):
+                problems.append(
+                    f"free-variables: `.free_variables()` at {rel}:{line} is read without "
+                    "`complete`"
+                )
+    return problems
+
+
+WRITE_FILE = "crates/uni-query/src/query/executor/write.rs"
+WRITE_TARGET = re.compile(r"(?:\bif|&&)\s+let\s+(Expr::Property|Value::Map)\(")
+
+
+def check_write_targets(root: Path) -> list[str]:
+    path = root / WRITE_FILE
+    if not path.exists():
+        return []
+    text = path.read_text(encoding="utf-8", errors="replace")
+    code = blank_literals(text)
+    cut = TEST_MOD.search(text)
+    problems = []
+    for m in WRITE_TARGET.finditer(code, 0, cut.start() if cut else len(code)):
+        open_at = code.find("{", m.end())
+        if open_at < 0 or re.match(r"\s*else\b", code[block_end(code, open_at) :]):
+            continue
+        line = code.count("\n", 0, m.start()) + 1
+        problems.append(
+            f"write-target: `if let {m.group(1)}(..)` at {WRITE_FILE}:{line} has no `else`"
+        )
     return problems
 
 
@@ -1345,6 +1598,48 @@ def check_binding_locks(root: Path) -> list[str]:
     for rel, field in sorted(set(BINDING_LOCK_ALLOWLIST) - seen):
         if rel in present:
             problems.append(f"binding-lock: allowlisted `{field}` is no longer a mutex in {rel}")
+    return problems
+
+
+def check_binding_futures(root: Path) -> list[str]:
+    return [
+        f"binding-future: `{m.group(0)}` at {rel}:{code.count(chr(10), 0, m.start()) + 1} is a "
+        "call the exit does not wait for; use crate::completion::future_into_py"
+        for rel, code in binding_files(root)
+        for m in BINDING_FUTURE.finditer(code)
+    ]
+
+
+def check_pyclass_borrows(root: Path) -> list[str]:
+    problems = []
+    seen: set[tuple[str, str]] = set()
+    present: set[str] = set()
+    for rel, code in binding_files(root):
+        present.add(rel)
+        for m in PY_BORROW.finditer(code):
+            line = code.count("\n", 0, m.start()) + 1
+            problems.append(
+                f"pyclass-borrow: `{m.group(0)}` at {rel}:{line} panics while another thread "
+                "uses the object"
+            )
+        for m in EXCLUSIVE_FN.finditer(code):
+            name = m.group(1)
+            line = code.count("\n", 0, m.start()) + 1
+            # `fn_bodies` searches from the start of what it is given.
+            start, end = fn_bodies(code[m.start() :], name)[0]
+            if not DETACH.search(code[m.start() :], start, end):
+                continue
+            seen.add((rel, name))
+            if (rel, name) not in EXCLUSIVE_DETACH_ALLOWLIST:
+                problems.append(
+                    f"pyclass-borrow: `{name}` at {rel}:{line} borrows its object exclusively "
+                    "while other threads run"
+                )
+    for rel, name in sorted(set(EXCLUSIVE_DETACH_ALLOWLIST) - seen):
+        if rel in present:
+            problems.append(
+                f"pyclass-borrow: allowlisted `{name}` no longer detaches exclusively in {rel}"
+            )
     return problems
 
 
@@ -2118,6 +2413,10 @@ SWALLOW_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         1,
         "aborts an upload whose error is returned",
     ),
+    ("crates/uni-store/src/snapshot/manager.rs", "latest_unusable"): (
+        1,
+        "names the manifests that can be read, in an error",
+    ),
     ("crates/uni-store/src/snapshot/manager.rs", "put_expecting_once"): (
         2,
         "as `put_registry_once`: unreadable, the fence trips",
@@ -2154,6 +2453,12 @@ SWALLOW_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
     ("crates/uni-store/src/storage/read_cut.rs", "wait"): (
         1,
         "a bounded wait for an earlier stream; logged",
+    ),
+    ("crates/uni-store/src/storage/repairs.rs", "refill_staging_labels"): (
+        2,
+        "rows that cannot be copied are tried again at the next open, as in "
+        "`recover_label_backfills`; an index that cannot be built is recorded as such; "
+        "both logged",
     ),
     ("crates/uni-store/src/storage/manager.rs", "recover_label_backfills"): (
         1,
@@ -2236,9 +2541,8 @@ SWALLOW_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         "a provider whose checkpoint cannot be read is not started; logged",
     ),
     ("crates/uni-plugin-host/src/scheduler.rs", "run_job"): (
-        2,
-        "a job that panicked counts as failed; the second waits for a cancelled body "
-        "to end",
+        1,
+        "waits for a cancelled body to end; the outcome is recorded",
     ),
     ("crates/uni-plugin-host/src/triggers.rs", "dispatch_after"): (
         1,
@@ -2286,6 +2590,9 @@ SILENT_DEFAULT_TRAITS: dict[str, tuple[str, ...]] = {
 }
 # (trait, method) -> why its default does not refuse.
 SILENT_DEFAULT_ALLOWLIST: dict[tuple[str, str], str] = {
+    ("DerivedFactSource", "params"): (
+        "hands over none, so each `$name` is refused as `ParameterMissing`, by name"
+    ),
     ("StorageBackend", "filter_batch"): (
         "evaluates the filter, and fails on one it cannot"
     ),
@@ -2296,6 +2603,10 @@ SILENT_DEFAULT_ALLOWLIST: dict[tuple[str, str], str] = {
     ("StorageBackend", "branching"): (
         "`None` makes forks unavailable, not unisolated"
     ),
+    ("LocyExecutionContext", "notice"): (
+        "the default logs; a required method would break the public trait"
+    ),
+    ("StorageBackend", "recover_staging"): "deprecated; there is nothing to do for any backend",
     ("StorageBackend", "supports_vector_search"): "`false` refuses the search",
     ("StorageBackend", "supports_full_text_search"): "`false` refuses the search",
     ("StorageBackend", "supports_scalar_index"): "`false` refuses the index",
@@ -2365,6 +2676,112 @@ def check_swallowed_lookups(root: Path) -> list[str]:
     return problems
 
 
+# The files an open runs through, up to the first statement.
+OPEN_PATH_FILES = (
+    "crates/uni-bulk/src/endpoint_check.rs",
+    "crates/uni-bulk/src/flush_intent.rs",
+    "crates/uni-common/src/core/fork.rs",
+    "crates/uni-common/src/core/schema.rs",
+    "crates/uni-common/src/core/snapshot.rs",
+    "crates/uni-common/src/core/stored.rs",
+    "crates/uni-plugin-custom/src/",
+    "crates/uni-plugin-host/src/persistence.rs",
+    "crates/uni-sidecar/src/",
+    "crates/uni-store/src/fork/",
+    "crates/uni-store/src/lease.rs",
+    "crates/uni-store/src/location.rs",
+    "crates/uni-store/src/runtime/id_allocator.rs",
+    "crates/uni-store/src/runtime/wal.rs",
+    "crates/uni-store/src/runtime/wal_lineage.rs",
+    "crates/uni-store/src/snapshot/",
+    "crates/uni-store/src/storage/index_rebuild.rs",
+    "crates/uni-store/src/storage/property_change.rs",
+    "crates/uni-store/src/store_utils.rs",
+    "crates/uni/src/api/fork.rs",
+    "crates/uni/src/api/fork_check.rs",
+    "crates/uni/src/api/locy_rule_catalog.rs",
+    "crates/uni/src/api/mod.rs",
+    "crates/uni/src/api/plugins.rs",
+    "crates/uni/src/api/wal_recovery.rs",
+)
+OPEN_PATH_PANIC = re.compile(
+    r"(\.expect\s*\(|\.unwrap\s*\(\s*\)"
+    r"|\b(?:panic|unreachable|todo|unimplemented)!\s*[({\[])"
+)
+# What fails only when another thread panicked while it held the lock.
+POISONED = re.compile(
+    r"(?:\.(?:lock|read|write|into_inner|wait|wait_while)|\bacquire_(?:read|write))"
+    r"\s*\([^()]*\)\s*$"
+)
+# (path, function) -> (allowed occurrences, why no stored data reaches it).
+OPEN_PATH_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
+    ("crates/uni/src/api/mod.rs", "temporary"): (1, "creates a directory for a new store"),
+    ("crates/uni/src/api/mod.rs", "build_holding"): (3, "constants: a version, a manifest"),
+    ("crates/uni/src/api/plugins.rs", "new"): (1, "a constant: the ABI range"),
+    ("crates/uni-plugin-custom/src/aggregate.rs", "build_manifest"): (
+        1,
+        "a constant: the ABI range",
+    ),
+    ("crates/uni-plugin-custom/src/lib.rs", "manifest_value"): (1, "a constant: the ABI range"),
+    ("crates/uni-plugin-custom/src/lib.rs", "new_in_memory"): (
+        1,
+        "`NullPersistence`, which reads nothing",
+    ),
+    ("crates/uni-plugin-custom/src/procedures.rs", "build_manifest"): (
+        1,
+        "a constant: the ABI range",
+    ),
+    ("crates/uni-common/src/core/schema.rs", "normalize_function_names"): (
+        1,
+        "takes the character it has just peeked at",
+    ),
+    ("crates/uni-common/src/core/schema.rs", "next_type_id"): (
+        1,
+        "out of ids for edge types, which takes 2^31 declarations",
+    ),
+    ("crates/uni-common/src/core/schema.rs", "validate_identifier"): (
+        1,
+        "the name was checked not to be empty",
+    ),
+}
+
+
+def check_open_path_panics(root: Path) -> list[str]:
+    problems = []
+    seen: set[tuple[str, str]] = set()
+    for path in source_files(root):
+        rel = path.relative_to(root).as_posix()
+        if not rel.startswith(OPEN_PATH_FILES):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        cut = TEST_MOD.search(text)
+        code = blank_literals(text[: cut.start()] if cut else text)
+        by_fn: dict[str, list[tuple[str, int]]] = {}
+        for m in OPEN_PATH_PANIC.finditer(code):
+            if m.group(1).startswith(".") and POISONED.search(code[: m.start()]):
+                continue
+            owner = enclosing_fn(code, 0, m.start()) or "?"
+            spelling = "".join(m.group(1).split()).rstrip("({[)")
+            by_fn.setdefault(owner, []).append((spelling, code.count("\n", 0, m.start()) + 1))
+        for owner, hits in by_fn.items():
+            seen.add((rel, owner))
+            allowed, _reason = OPEN_PATH_ALLOWLIST.get((rel, owner), (0, ""))
+            if len(hits) == allowed:
+                continue
+            where = ", ".join(f"`{spelling}` at {rel}:{line}" for spelling, line in hits)
+            problems.append(
+                f"open-path-panic: {where} in `{owner}` can stop an open with a panic"
+                + (f" (the allowlist has {allowed})" if allowed else "")
+            )
+    if root == ROOT:
+        problems += [
+            f"open-path-panic: the allowlist entry for `{owner}` in {rel} matches nothing; "
+            "remove it"
+            for rel, owner in sorted(set(OPEN_PATH_ALLOWLIST) - seen)
+        ]
+    return problems
+
+
 def check_silent_defaults(root: Path) -> list[str]:
     problems = []
     for rel, traits in SILENT_DEFAULT_TRAITS.items():
@@ -2403,6 +2820,76 @@ def check_silent_defaults(root: Path) -> list[str]:
 
 
 GATED_FEATURE = "failpoints"
+
+# Taking a dotted name apart at its last dot.
+NAME_SPLIT = re.compile(r"""(QName::parse\s*\(|\.rsplit_once\s*\(\s*['"]\.['"]\s*\))""")
+REGISTERS = "registration: every call resolves through `candidate_splits`"
+RULE_NAME = "the module and the name of a Locy rule, not a plugin item"
+
+# path -> (occurrences, reason).
+NAME_SPLIT_ALLOWLIST: dict[str, tuple[int, str]] = {
+    "crates/uni-plugin/src/qname.rs": (1, "`QName::parse` itself"),
+    "crates/uni-plugin-builtin/src/procedures/periodic.rs": (
+        2,
+        "the name of a job, which the scheduler compares with `same_name`",
+    ),
+    "crates/uni-plugin-host/src/scheduler_persistence.rs": (
+        1,
+        "the stored name of a job, which the scheduler compares with `same_name`",
+    ),
+    "crates/uni-plugin-extism/src/loader.rs": (1, REGISTERS),
+    "crates/uni-plugin-wasm/src/loader.rs": (1, REGISTERS),
+    "crates/uni-query/src/query/planner.rs": (
+        1,
+        "the name handed to a replacement scan, which reads it and compares nothing",
+    ),
+    "crates/uni-query/src/query/df_graph/mutation_common.rs": (1, "the name of a column"),
+    "crates/uni-query/src/query/df_graph/locy_assume.rs": (1, RULE_NAME),
+    "crates/uni-locy/src/compiler/mod.rs": (1, RULE_NAME),
+    "crates/uni-locy/src/names.rs": (1, RULE_NAME),
+}
+
+
+# Adding a duration a caller chose to the present instant, or timing with one.
+USER_WAIT = re.compile(
+    r"(Instant::now\(\)\s*\+(?!\s*(?:(?:uni_common|crate)::deadline::bounded_wait\("
+    r"|(?:std::time::)?Duration::from_|[A-Z][A-Z_]+\b))|tokio::time::interval(?:_at)?\s*\()"
+)
+REFUSED_AT_OPEN = "the interval is refused at open (`UniConfig::unsupported_option`)"
+
+# path -> (occurrences, reason).
+USER_WAIT_ALLOWLIST: dict[str, tuple[int, str]] = {
+    "crates/uni/src/api/fork.rs": (1, "`bulk_publish_wait`, a constant outside of tests"),
+    "crates/uni/src/api/mod.rs": (2, REFUSED_AT_OPEN + ", and a constant"),
+    "crates/uni-fork/src/maintenance.rs": (1, REFUSED_AT_OPEN),
+    "crates/uni-store/src/storage/index_rebuild.rs": (1, REFUSED_AT_OPEN),
+    "crates/uni-store/src/storage/manager.rs": (1, REFUSED_AT_OPEN),
+    "crates/uni-plugin-host/src/scheduler.rs": (1, "`DEFAULT_TICK_INTERVAL`"),
+}
+
+
+def check_counted(
+    root: Path, rule: str, pattern: re.Pattern[str], allowlist: dict[str, tuple[int, str]]
+) -> list[str]:
+    """Every file holds as many matches of `pattern` as `allowlist` says, or none."""
+    problems = []
+    seen: set[str] = set()
+    for path in source_files(root):
+        rel = path.relative_to(root).as_posix()
+        found = production_matches(path.read_text(encoding="utf-8", errors="replace"), pattern)
+        if not found:
+            continue
+        seen.add(rel)
+        allowed = allowlist.get(rel, (0, ""))[0]
+        if len(found) != allowed:
+            where = ", ".join(f"`{' '.join(text.split())}` at {rel}:{line}" for text, line in found)
+            problems.append(f"{rule}: {where}; the allowlist has {allowed}")
+    if root == ROOT:
+        problems += [
+            f"{rule}: the allowlist entry for {rel} matches nothing; remove it"
+            for rel in sorted(set(allowlist) - seen)
+        ]
+    return problems
 FAILPOINTS_WORKFLOW = Path(".github/workflows/ci.yml")
 NIGHTLY_WORKFLOW = Path(".github/workflows/nightly.yml")
 RUNBOOK = Path("docs/local_ci_runbook.md")
@@ -2600,6 +3087,7 @@ def main() -> int:
     parser.add_argument("--exhaustive", type=Path, default=None)
     parser.add_argument("--consumed", type=Path, default=None)
     parser.add_argument("--value-keys", type=Path, default=None)
+    parser.add_argument("--answer-bounds", type=Path, default=None)
     parser.add_argument("--value-decode", type=Path, default=None)
     parser.add_argument("--expression-text", type=Path, default=None)
     args = parser.parse_args()
@@ -2608,6 +3096,7 @@ def main() -> int:
     exhaustive = args.exhaustive or (ROOT / EXHAUSTIVE)
     consumed = args.consumed or (ROOT / CONSUMED)
     value_keys = args.value_keys or (ROOT / VALUE_KEY_SITES)
+    answer_bounds = args.answer_bounds or (ROOT / ANSWER_BOUNDS)
     value_decode = args.value_decode or (ROOT / VALUE_DECODE_SITES)
     expression_text = args.expression_text or (ROOT / EXPRESSION_TEXT_SITES)
     failpoint_problems = check_failpoint_registry(root, registry)
@@ -2622,6 +3111,8 @@ def main() -> int:
     classifier_problems = check_text_classifiers(root)
     discard_problems = check_discarded_fields(root)
     name_lookup_problems = check_name_lookups(root)
+    free_variable_problems = check_free_variables(root)
+    write_target_problems = check_write_targets(root)
     constraint_problems = check_constraint_keys(root)
     dispatch_problems = check_function_dispatch(root)
     truth_problems = check_silent_truth(root)
@@ -2629,6 +3120,7 @@ def main() -> int:
     value_decode_problems = check_value_decode(root, value_decode)
     expression_text_problems = check_expression_text(root, expression_text)
     binding_lock_problems = check_binding_locks(root)
+    pyclass_borrow_problems = check_pyclass_borrows(root)
     cancel_lock_problems = check_cancel_locks(root)
     notify_problems = check_notify_order(root)
     raw_seconds_problems = check_raw_seconds(root)
@@ -2636,11 +3128,18 @@ def main() -> int:
     file_name_problems = check_file_names(root)
     swallow_problems = check_swallowed_lookups(root)
     default_problems = check_silent_defaults(root)
+    open_path_problems = check_open_path_panics(root)
     query_text_problems = check_query_text(root)
+    ogm_state_problems = check_ogm_state(root)
     gated_test_problems = check_gated_tests(root)
+    name_split_problems = check_counted(root, "name-split", NAME_SPLIT, NAME_SPLIT_ALLOWLIST)
+    user_wait_problems = check_counted(root, "user-wait", USER_WAIT, USER_WAIT_ALLOWLIST)
+    answer_bound_problems = check_answer_bounds(root, answer_bounds)
     problems = (
         failpoint_problems
+        + answer_bound_problems
         + query_text_problems
+        + ogm_state_problems
         + construction_problems
         + exhaustive_problems
         + crdt_problems
@@ -2652,6 +3151,8 @@ def main() -> int:
         + classifier_problems
         + discard_problems
         + name_lookup_problems
+        + free_variable_problems
+        + write_target_problems
         + constraint_problems
         + dispatch_problems
         + truth_problems
@@ -2659,6 +3160,8 @@ def main() -> int:
         + value_decode_problems
         + expression_text_problems
         + binding_lock_problems
+        + check_binding_futures(root)
+        + pyclass_borrow_problems
         + cancel_lock_problems
         + notify_problems
         + raw_seconds_problems
@@ -2666,7 +3169,10 @@ def main() -> int:
         + file_name_problems
         + swallow_problems
         + default_problems
+        + open_path_problems
         + gated_test_problems
+        + name_split_problems
+        + user_wait_problems
     )
     if problems:
         print("source-pattern violations:\n")
@@ -2700,6 +3206,11 @@ def main() -> int:
                 "the operator's metrics set from `fn metrics()`; an operator that cannot goes "
                 "in METERED_ALLOWLIST with its reason"
             )
+        if ogm_state_problems:
+            print(
+                "\nfix: give `_SessionCore` or `_TransactionCore` (_core.py) a method for the "
+                "step, and call it from both sessions"
+            )
         if query_text_problems:
             print(
                 "\nfix: bind the value as a parameter; write a name with "
@@ -2718,6 +3229,17 @@ def main() -> int:
                 "\nfix: start the thread with `StatementScope::of(&graph_ctx).on_thread(..)` "
                 "(crates/uni-query/src/query/statement_scope.rs); background work that runs no "
                 "caller's statement goes in THREAD_ALLOWLIST with its reason"
+            )
+        if write_target_problems:
+            print(
+                "\nfix: take the target with `property_target` and the map with "
+                "`pattern_properties`, which refuse everything else, or refuse in an `else`"
+            )
+        if free_variable_problems:
+            print(
+                "\nfix: ask `uni_cypher::visit::reads_of` for the names of a scope that the "
+                "expression may read, `reads_only` whether it reads no others, or "
+                "`unbound_name` for a name to refuse"
             )
         if name_lookup_problems:
             print(
@@ -2788,6 +3310,12 @@ def main() -> int:
                 "`is_dataset_not_found`); a site where the failure is harmless goes in "
                 "SWALLOW_ALLOWLIST with its reason"
             )
+        if open_path_problems:
+            print(
+                "\nfix: return an error that names the file "
+                "(`uni_store::store_utils::parse_stored`); a site that no stored data can "
+                "reach goes in OPEN_PATH_ALLOWLIST with its reason"
+            )
         if default_problems:
             print(
                 "\nfix: make the method required, or refuse in its default body; a default "
@@ -2807,6 +3335,12 @@ def main() -> int:
                 "`with` / `with_detached`; a mutex whose guard is never held across `py.detach` "
                 "or a callback goes in BINDING_LOCK_ALLOWLIST with its reason"
             )
+        if pyclass_borrow_problems:
+            print(
+                "\nfix: take `&self` and keep what changes in `Shared<T>`, or make the class "
+                "`#[pyclass(frozen)]` and use `Py::get`; where a borrow is needed, "
+                "`try_borrow(py)?` raises RuntimeError instead of a panic"
+            )
         if cancel_lock_problems:
             print(
                 "\nfix: cancel through a handle captured when the object was built "
@@ -2824,6 +3358,24 @@ def main() -> int:
                 "`mod resilience`, so that ci.yml's failpoints job selects it; copy a changed "
                 f"filter to {RUNBOOK}"
             )
+        if name_split_problems:
+            print(
+                "\nfix: compare a name given as text with `QName::same_name`, or look it up "
+                "through `QName::candidate_splits`; a site that registers goes in "
+                "NAME_SPLIT_ALLOWLIST with its reason"
+            )
+        if user_wait_problems:
+            print(
+                "\nfix: bound the wait with `uni_common::deadline::bounded_wait` (or use "
+                "`deadline_after`); refuse an impossible interval in "
+                "`UniConfig::unsupported_option` and list its timer in USER_WAIT_ALLOWLIST"
+            )
+        if answer_bound_problems:
+            print(
+                "\nfix: tell the statement when the constant cut its answer (`notices::notice` in "
+                "an algorithm, `push_warning` in an operator) or return an error, then list it in "
+                "scripts/ci/answer_bounds.txt"
+            )
         if raw_seconds_problems:
             print("\nfix: convert the caller's seconds with `convert::duration_from_seconds`")
         if file_name_problems:
@@ -2831,7 +3383,8 @@ def main() -> int:
                 "\nfix: name the file of a table or index with `table_names::StoredNames` and "
                 "any other file that belongs to a user's name with `table_names::record_file`; "
                 "take a path that a store listed with `Path::parse`; then list the function in "
-                "FILE_NAME_ALLOWLIST with what makes its path safe"
+                "FILE_NAME_ALLOWLIST with what makes its path safe; a table's name comes from "
+                "`table_names` alone, and never from another table's"
             )
         return 1
     kinds = [entry[0] for entry in read_consumed(consumed)]
@@ -2853,7 +3406,8 @@ def main() -> int:
         f"({len(PLUGIN_SCOPE_ALLOWLIST)} allowlisted sites); "
         f"statement threads only through StatementScope ({len(THREAD_ALLOWLIST)} allowlisted); "
         f"binding locks go through Shared ({len(BINDING_LOCK_ALLOWLIST)} allowlisted), cancel "
-        f"waits for no lock, waiters register first, seconds are validated; "
+        f"waits for no lock, no exclusive borrow outlives the interpreter lock ({len(EXCLUSIVE_DETACH_ALLOWLIST)} allowlisted), waiters register first, seconds are validated; "
+        f"OGM entity states change only in {' and '.join(OGM_STATE_HOME)}; "
         f"no failed lookup read as absence outside {len(SWALLOW_ALLOWLIST)} allowlisted "
         f"functions; "
         f"no silent trait default ({len(SILENT_DEFAULT_ALLOWLIST)} allowlisted); "

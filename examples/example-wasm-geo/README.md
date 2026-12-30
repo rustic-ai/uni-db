@@ -24,6 +24,9 @@ component (verifiable via the magic header `\0asm 0d 00 01 00`).
 
 ## Load from Rust
 
+Needs `uni-db` with the feature `wasm-plugins`, and `uni-plugin` and
+`uni-plugin-wasm` at the same version.
+
 ```rust
 use uni_db::Uni;
 use uni_plugin::{Capability, CapabilitySet};
@@ -33,13 +36,15 @@ let uni = Uni::in_memory().build().await?;
 let loader = WasmLoader::new();
 let bytes = std::fs::read("target/wasm32-wasip2/release/example_wasm_geo.wasm")?;
 let caps = CapabilitySet::from_iter_of([Capability::ScalarFn]);
-let outcome = uni.load_wasm_component(&loader, &bytes, &[], &caps)?;
+// Host functions: none. Surfaces the plugin may register: scalar functions.
+let outcome = uni.load_wasm_component(&loader, &bytes, &CapabilitySet::new(), &caps)?;
 assert_eq!(outcome.plugin_id, "ai.example.geo");
 assert!(outcome.scalars_registered.contains(&"ai.example.geo.haversine".to_owned()));
 ```
 
 Once loaded, `ai.example.geo.haversine(lat1, lon1, lat2, lon2)` is
-callable from any Cypher query against this `Uni` instance.
+callable from any Cypher query against this `Uni` instance. The database does
+not keep the plugin: load it again each time it is opened.
 
 ## Scope
 
@@ -62,7 +67,7 @@ Standalone `[workspace]` declaration in `Cargo.toml` — `cargo build
 
 ## End-to-end test
 
-`crates/uni-plugin-wasm/tests/example_wasm_geo_e2e.rs` loads this
+`crates/uni-plugin-wasm/tests/it/example_wasm_geo_e2e.rs` loads this
 prebuilt artifact and exercises the full path: load → manifest →
 register → registry lookup → `invoke-scalar` with single-row and
 multi-row batches. Hard-fails if the artifact is missing; run

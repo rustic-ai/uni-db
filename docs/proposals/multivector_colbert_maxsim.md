@@ -1,7 +1,9 @@
 # Design Proposal: Multi-vector (late-interaction / ColBERT) storage + MaxSim retrieval
 
+> **State on 2026-12-29:** Shipped in 2.3.0.
+
 - **Issue:** rustic-ai/uni-db#96
-- **Status:** Phases 1 **and 2** IMPLEMENTED (Rust + Cypher scope), uncommitted. **Phase 1**:
+- **Status:** Phases 1 **and 2** IMPLEMENTED (Rust + Cypher scope). **Phase 1**:
   storage `List<Vector>` column, in-process `maxsim()`, `reranker: "maxsim"` mode. **Phase 2**:
   native first-stage index over multivector columns — the **full `VectorIndexType` menu**
   (Flat/IVF_FLAT/PQ/SQ/RQ/HNSW_FLAT/SQ/PQ), `nprobes`/`refine_factor` query options, the

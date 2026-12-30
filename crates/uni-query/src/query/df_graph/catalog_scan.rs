@@ -23,6 +23,10 @@
 //!   native vids (sequentially allocated from 0, well below
 //!   `0xFF00_0000_0000_0000`). Row offset increments across batches
 //!   within a single `execute()` call via an `AtomicU64`.
+//! - A scan reads every row, in the order the table gives them, and the
+//!   table is never handed a filter or a limit: with rows left out, a row
+//!   would have another offset and so another id than in the reads of
+//!   relationship ends. The planner filters the adapted rows.
 //! - `_labels` is **synthesized** as a single-element `[label_name]`
 //!   `List<Utf8>` per row.
 //! - Property columns are projected from the catalog table's columns
@@ -31,6 +35,9 @@
 //!   expose materialize as null columns of `Utf8` type (loose typing
 //!   for now; tighten when the planner gains a property-type oracle
 //!   for virtual labels).
+//! - As one label of `(n:A|B)` the scan has the columns of a scan of the main
+//!   table instead (`CatalogVertexScanExec::try_new_untyped`), which the other
+//!   labels are read from.
 //! - Reserved system column names (`_vid`, `_labels`, etc., and any
 //!   name starting with `_`) on the catalog table are rejected at
 //!   constructor time — they would collide with our synthesized
@@ -44,26 +51,34 @@
 //! exec can populate `_src_vid`/`_dst_vid`. Without them the
 //! constructor errors immediately.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
-use arrow_array::builder::ListBuilder;
-use arrow_array::{ArrayRef, RecordBatch, StringArray, UInt64Array};
+use arrow_array::builder::{LargeBinaryBuilder, ListBuilder};
+use arrow_array::{ArrayRef, RecordBatch, StringArray, UInt64Array, new_null_array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::Expr as DfExpr;
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
-use futures::Stream;
+use futures::{Stream, StreamExt};
+use uni_common::Properties;
+use uni_common::arrow_value::{CellType, cell_to_value};
+use uni_common::core::id::{Eid, Vid};
+use uni_common::{Value, cypher_value_codec};
 use uni_plugin::metered::OperatorMeter;
 use uni_plugin::traits::catalog::CatalogTable;
 
-use crate::query::df_graph::common::{compute_plan_properties, labels_data_type};
+use crate::query::df_graph::GraphExecutionContext;
+use crate::query::df_graph::common::{
+    column_as_vid_array, compute_plan_properties, exec_err, labels_data_type,
+};
+use crate::query::df_graph::scan::GraphScanExec;
 
 /// Per-row virtual-vid base. Encodes the label id in the high 16 bits.
 #[inline]
@@ -118,20 +133,241 @@ fn property_fields(
 }
 
 /// Open a catalog table scan, mapping an empty projection to "all columns".
+///
+/// The table is asked for every row, without a filter or a limit: the position
+/// of a row gives its node or relationship an id, and a scan that leaves rows
+/// out moves the others up. Whoever filters does it on the adapted rows.
 fn scan_table(
     table: &dyn CatalogTable,
     projection: &[usize],
-    filters: &[DfExpr],
-    limit: Option<usize>,
 ) -> DFResult<SendableRecordBatchStream> {
     let projection_opt = if projection.is_empty() {
         None
     } else {
         Some(projection)
     };
-    table.scan(projection_opt, filters, limit).map_err(|e| {
+    table.scan(projection_opt, &[], None).map_err(|e| {
         crate::typed_error::df_error_with(format!("CatalogTable::scan failed: {e}"), e)
     })
+}
+
+/// Opens a scan of every row of the label `entry`, with all its columns.
+///
+/// The position of a row is the offset in the id of its node.
+///
+/// # Errors
+///
+/// Returns an error if the table declares a reserved column, or if the plugin
+/// refuses the scan.
+fn scan_vertices(
+    entry: &uni_plugin::registry::VirtualEntry,
+) -> DFResult<SendableRecordBatchStream> {
+    check_no_reserved_columns(&entry.table.schema()).map_err(|bad| {
+        datafusion::error::DataFusionError::Execution(format!(
+            "CatalogTable for label `{}` declares reserved column `{bad}`",
+            entry.name
+        ))
+    })?;
+    scan_table(entry.table.as_ref(), &[])
+}
+
+// ── Single nodes and relationships ───────────────────────────────────
+
+/// The plugin's label that the node `vid` has, or `None` for a stored node.
+pub(super) fn virtual_label_of(
+    graph_ctx: &GraphExecutionContext,
+    vid: Vid,
+) -> Option<uni_plugin::registry::VirtualEntry> {
+    let id = u16::try_from(vid.as_u64() >> 48).ok()?;
+    uni_common::core::schema::is_virtual_label_id(id)
+        .then(|| {
+            graph_ctx
+                .planner_env()
+                .plugin_registry
+                .virtual_label_by_id(id)
+        })
+        .flatten()
+}
+
+/// The non-null values of `row` in `columns`, each under its property's name.
+fn virtual_properties(
+    columns: &[(String, CellType<'_>, &ArrayRef)],
+    row: usize,
+) -> DFResult<Properties> {
+    let mut props = Properties::new();
+    for (name, cell, column) in columns {
+        let value = cell_to_value(column.as_ref(), row, *cell).map_err(exec_err)?;
+        if !value.is_null() {
+            props.insert(name.clone(), value);
+        }
+    }
+    Ok(props)
+}
+
+/// The properties of the nodes `vids`, which plugins serve.
+///
+/// A node the plugin has no row for is left out. `properties` are those to
+/// read, where `_all_props` stands for every one.
+///
+/// # Errors
+///
+/// Returns an error if a plugin's scan fails, if a value has no counterpart, or
+/// if the statement runs out of time.
+pub(super) async fn read_virtual_vertices(
+    graph_ctx: &GraphExecutionContext,
+    vids: &HashSet<Vid>,
+    properties: &[String],
+) -> DFResult<HashMap<Vid, Properties>> {
+    let every = properties.iter().any(|p| p == "_all_props");
+    let label_ids: BTreeSet<u64> = vids.iter().map(|vid| vid.as_u64() >> 48).collect();
+    let mut found = HashMap::with_capacity(vids.len());
+    for label_id in label_ids {
+        let mut next = label_id << 48;
+        let Some(entry) = virtual_label_of(graph_ctx, Vid::from(next)) else {
+            continue;
+        };
+        let mut rows = scan_vertices(&entry)?;
+        while let Some(batch) = rows.next().await {
+            let batch = batch?;
+            graph_ctx.check_timeout().map_err(exec_err)?;
+            let schema = batch.schema();
+            let columns: Vec<_> = schema
+                .fields()
+                .iter()
+                .zip(batch.columns())
+                .filter(|(field, _)| every || properties.contains(field.name()))
+                .map(|(field, column)| {
+                    (field.name().clone(), CellType::plugin(field, false), column)
+                })
+                .collect();
+            for row in 0..batch.num_rows() {
+                let vid = Vid::from(next + row as u64);
+                if vids.contains(&vid) {
+                    found.insert(vid, virtual_properties(&columns, row)?);
+                }
+            }
+            next += batch.num_rows() as u64;
+        }
+    }
+    Ok(found)
+}
+
+/// The names of the properties that the relationships in `table` have.
+pub(crate) fn edge_properties(table: &dyn CatalogTable) -> Vec<String> {
+    let schema = table.schema();
+    let names = schema.fields().iter().map(|field| field.name());
+    names
+        .filter(|name| !matches!(name.as_str(), "src_id" | "dst_id"))
+        .cloned()
+        .collect()
+}
+
+/// The rows of a [`CatalogEdgeScanExec`] over a type, read as relationships.
+pub(super) struct VirtualEdgeRows<'b> {
+    eids: Cow<'b, UInt64Array>,
+    starts: Cow<'b, UInt64Array>,
+    ends: Cow<'b, UInt64Array>,
+    columns: Vec<(String, CellType<'b>, &'b ArrayRef)>,
+}
+
+impl<'b> VirtualEdgeRows<'b> {
+    /// Reads `batch`, whose columns are named after the variable `variable`.
+    pub(super) fn new(batch: &'b RecordBatch, variable: &str) -> DFResult<Self> {
+        let ids = |i: usize| column_as_vid_array(batch.column(i).as_ref());
+        let columns = batch
+            .schema_ref()
+            .fields()
+            .iter()
+            .zip(batch.columns())
+            .skip(3)
+            .map(|(field, column)| {
+                let name = field
+                    .name()
+                    .strip_prefix(variable)
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    .unwrap_or(field.name());
+                (name.to_string(), CellType::plugin(field, false), column)
+            })
+            .collect();
+        Ok(Self {
+            eids: ids(0)?,
+            starts: ids(1)?,
+            ends: ids(2)?,
+            columns,
+        })
+    }
+
+    /// The relationship of `row`, its start and its end.
+    pub(super) fn ids(&self, row: usize) -> (Eid, Vid, Vid) {
+        (
+            Eid::from(self.eids.value(row)),
+            Vid::from(self.starts.value(row)),
+            Vid::from(self.ends.value(row)),
+        )
+    }
+
+    /// The properties of `row` that are not null.
+    pub(super) fn properties(&self, row: usize) -> DFResult<Properties> {
+        virtual_properties(&self.columns, row)
+    }
+}
+
+/// A relationship that a plugin serves, as a path holds it.
+#[derive(Debug)]
+pub(crate) struct VirtualEdge {
+    pub(crate) type_name: String,
+    pub(crate) start: Vid,
+    pub(crate) end: Vid,
+    pub(crate) properties: Properties,
+}
+
+/// Whether a plugin serves the relationship `eid`.
+pub(super) fn is_virtual_edge(eid: Eid) -> bool {
+    u32::try_from(eid.as_u64() >> 32).is_ok_and(uni_common::core::edge_type::is_virtual_edge_type)
+}
+
+/// The relationships `eids`, which plugins serve.
+///
+/// # Errors
+///
+/// Returns an error if a plugin's scan fails, if a value has no counterpart, or
+/// if the statement runs out of time.
+pub(super) async fn read_virtual_edges(
+    graph_ctx: &GraphExecutionContext,
+    eids: &HashSet<Eid>,
+) -> DFResult<HashMap<Eid, VirtualEdge>> {
+    let type_ids: BTreeSet<u32> = eids
+        .iter()
+        .filter_map(|eid| u32::try_from(eid.as_u64() >> 32).ok())
+        .collect();
+    let registry = &graph_ctx.planner_env().plugin_registry;
+    let mut found = HashMap::with_capacity(eids.len());
+    for id in type_ids {
+        let Some(entry) = registry.virtual_edge_type_by_id(id) else {
+            continue;
+        };
+        let name = entry.name.as_str();
+        let scan = CatalogEdgeScanExec::every_property(&entry, id).map_err(exec_err)?;
+        let mut rows = scan.open()?;
+        while let Some(batch) = rows.next().await {
+            let batch = batch?;
+            graph_ctx.check_timeout().map_err(exec_err)?;
+            let rows = VirtualEdgeRows::new(&batch, name)?;
+            for row in 0..batch.num_rows() {
+                let (eid, start, end) = rows.ids(row);
+                if eids.contains(&eid) {
+                    let edge = VirtualEdge {
+                        type_name: name.to_string(),
+                        start,
+                        end,
+                        properties: rows.properties(row)?,
+                    };
+                    found.insert(eid, edge);
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 // ── Vertex scan ──────────────────────────────────────────────────────
@@ -147,12 +383,9 @@ pub struct CatalogVertexScanExec {
     /// a catalog-table column name (case-sensitive) or be served as a
     /// nullable `Utf8` column of nulls.
     properties: Vec<String>,
-    /// DataFusion filter expressions to pass to `table.scan(filters=)`.
-    /// The catalog is free to ignore them; the planner re-applies the
-    /// same predicates as a top-level `FilterExec` for safety.
-    pushdown_filters: Vec<DfExpr>,
-    /// Limit to pass to `table.scan(limit=)`; same "advisory" semantics.
-    pushdown_limit: Option<usize>,
+    /// Whether the property columns are those of a scan of the main table: one
+    /// tagged value per cell, and `_all_props` with all of a row's properties.
+    untyped: bool,
     /// Output schema with graph-row convention.
     schema: SchemaRef,
     properties_plan: Arc<PlanProperties>,
@@ -169,8 +402,6 @@ impl fmt::Debug for CatalogVertexScanExec {
             )
             .field("variable", &self.variable)
             .field("properties", &self.properties)
-            .field("pushdown_filters", &self.pushdown_filters.len())
-            .field("pushdown_limit", &self.pushdown_limit)
             .finish()
     }
 }
@@ -189,8 +420,6 @@ impl CatalogVertexScanExec {
         label_name: impl Into<String>,
         variable: impl Into<String>,
         properties: Vec<String>,
-        pushdown_filters: Vec<DfExpr>,
-        pushdown_limit: Option<usize>,
     ) -> anyhow::Result<Self> {
         let label_name = label_name.into();
         let variable = variable.into();
@@ -210,11 +439,47 @@ impl CatalogVertexScanExec {
             label_name,
             variable,
             properties,
-            pushdown_filters,
-            pushdown_limit,
+            untyped: false,
             schema,
             properties_plan,
             metrics: ExecutionPlanMetricsSet::new(),
+        })
+    }
+
+    /// A scan with the columns that a scan of an undeclared label has, so that
+    /// a union can hold both.
+    ///
+    /// `properties` may name `_all_props`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_new`].
+    pub(crate) fn try_new_untyped(
+        table: Arc<dyn CatalogTable>,
+        virtual_label_id: u16,
+        label_name: &str,
+        variable: &str,
+        properties: &[String],
+    ) -> anyhow::Result<Self> {
+        // Both have a column of their own.
+        let properties: Vec<String> = properties
+            .iter()
+            .filter(|name| !matches!(name.as_str(), "_vid" | "_labels"))
+            .cloned()
+            .collect();
+        // No label is declared in an empty catalog.
+        let schema = GraphScanExec::build_schemaless_vertex_schema(
+            variable,
+            &[label_name],
+            &properties,
+            &uni_common::core::schema::Schema::default(),
+        );
+        let typed = Self::try_new(table, virtual_label_id, label_name, variable, properties)?;
+        Ok(Self {
+            untyped: true,
+            properties_plan: compute_plan_properties(schema.clone()),
+            schema,
+            ..typed
         })
     }
 
@@ -238,14 +503,7 @@ impl DisplayAs for CatalogVertexScanExec {
             f,
             "CatalogVertexScanExec: label={}, virtual_id={:#x}, variable={}, props={:?}",
             self.label_name, self.virtual_label_id, self.variable, self.properties
-        )?;
-        if !self.pushdown_filters.is_empty() {
-            write!(f, ", filters={}", self.pushdown_filters.len())?;
-        }
-        if let Some(lim) = self.pushdown_limit {
-            write!(f, ", limit={lim}")?;
-        }
-        Ok(())
+        )
     }
 }
 
@@ -289,17 +547,16 @@ impl ExecutionPlan for CatalogVertexScanExec {
         // doesn't expose are populated as null columns by the adapter
         // (no projection index).
         let table_schema = self.table.schema();
-        let projection: Vec<usize> = self
-            .properties
-            .iter()
-            .filter_map(|p| table_schema.index_of(p).ok())
-            .collect();
-        let stream = scan_table(
-            self.table.as_ref(),
-            &projection,
-            &self.pushdown_filters,
-            self.pushdown_limit,
-        )?;
+        let every = self.untyped && self.properties.iter().any(|p| p == "_all_props");
+        let projection: Vec<usize> = if every {
+            Vec::new()
+        } else {
+            self.properties
+                .iter()
+                .filter_map(|p| table_schema.index_of(p).ok())
+                .collect()
+        };
+        let stream = scan_table(self.table.as_ref(), &projection)?;
         Ok(meter.output(Box::pin(VertexAdapterStream {
             inner: stream,
             output_schema: self.schema.clone(),
@@ -307,6 +564,7 @@ impl ExecutionPlan for CatalogVertexScanExec {
             label_name: self.label_name.clone(),
             variable: self.variable.clone(),
             properties: self.properties.clone(),
+            untyped: self.untyped,
             next_offset: AtomicU64::new(0),
         })))
     }
@@ -323,6 +581,8 @@ struct VertexAdapterStream {
     label_name: String,
     variable: String,
     properties: Vec<String>,
+    /// As in [`CatalogVertexScanExec`].
+    untyped: bool,
     next_offset: AtomicU64,
 }
 
@@ -353,11 +613,52 @@ impl Stream for VertexAdapterStream {
                     &self.label_name,
                     &self.variable,
                     &self.properties,
+                    self.untyped,
                 );
                 Poll::Ready(Some(adapted))
             }
         }
     }
+}
+
+/// The columns of `properties` as a scan of the main table gives them, whose
+/// fields are those of `output_schema` after the id and the labels.
+fn untyped_columns(
+    in_batch: &RecordBatch,
+    output_schema: &SchemaRef,
+    properties: &[String],
+) -> DFResult<Vec<ArrayRef>> {
+    let in_schema = in_batch.schema();
+    let cells: Vec<_> = in_schema
+        .fields()
+        .iter()
+        .zip(in_batch.columns())
+        .map(|(field, column)| (field.name().clone(), CellType::plugin(field, false), column))
+        .collect();
+    let rows: Vec<Properties> = (0..in_batch.num_rows())
+        .map(|row| virtual_properties(&cells, row))
+        .collect::<DFResult<_>>()?;
+    let fields = output_schema.fields().iter().skip(2);
+    properties
+        .iter()
+        .zip(fields)
+        .map(|(name, field)| {
+            // A plugin's node has no time of creation or of its last change.
+            if field.data_type() != &DataType::LargeBinary {
+                return Ok(new_null_array(field.data_type(), rows.len()));
+            }
+            let mut column = LargeBinaryBuilder::new();
+            for row in &rows {
+                if name == "_all_props" {
+                    let every = (!row.is_empty()).then(|| Value::Map(row.clone()));
+                    column.append_option(every.as_ref().map(cypher_value_codec::encode));
+                } else {
+                    column.append_option(row.get(name).map(cypher_value_codec::encode));
+                }
+            }
+            Ok(Arc::new(column.finish()) as ArrayRef)
+        })
+        .collect()
 }
 
 /// Build a graph-row-shaped batch from the catalog table's batch. The
@@ -369,6 +670,7 @@ fn adapt_vertex_batch(
     label_name: &str,
     variable: &str,
     properties: &[String],
+    untyped: bool,
 ) -> DFResult<RecordBatch> {
     let n = in_batch.num_rows();
     let vid_array: ArrayRef = Arc::new(UInt64Array::from_iter_values(
@@ -393,12 +695,16 @@ fn adapt_vertex_batch(
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(output_schema.fields().len());
     columns.push(vid_array);
     columns.push(labels_array);
-    for prop in properties {
-        let col = in_by_name
-            .get(prop.as_str())
-            .cloned()
-            .unwrap_or_else(|| Arc::new(StringArray::new_null(n)));
-        columns.push(col);
+    if untyped {
+        columns.extend(untyped_columns(in_batch, output_schema, properties)?);
+    } else {
+        for prop in properties {
+            let col = in_by_name
+                .get(prop.as_str())
+                .cloned()
+                .unwrap_or_else(|| Arc::new(StringArray::new_null(n)));
+            columns.push(col);
+        }
     }
     RecordBatch::try_new(output_schema.clone(), columns).map_err(|e| {
         crate::typed_error::df_error_with(
@@ -419,8 +725,6 @@ pub struct CatalogEdgeScanExec {
     type_name: String,
     variable: String,
     properties: Vec<String>,
-    pushdown_filters: Vec<DfExpr>,
-    pushdown_limit: Option<usize>,
     schema: SchemaRef,
     properties_plan: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -450,8 +754,6 @@ impl CatalogEdgeScanExec {
         type_name: impl Into<String>,
         variable: impl Into<String>,
         properties: Vec<String>,
-        pushdown_filters: Vec<DfExpr>,
-        pushdown_limit: Option<usize>,
     ) -> anyhow::Result<Self> {
         let type_name = type_name.into();
         let variable = variable.into();
@@ -481,12 +783,22 @@ impl CatalogEdgeScanExec {
             type_name,
             variable,
             properties,
-            pushdown_filters,
-            pushdown_limit,
             schema,
             properties_plan,
             metrics: ExecutionPlanMetricsSet::new(),
         })
+    }
+
+    /// The scan of all rows of the type `entry` with all its properties, under
+    /// the name of the type.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_new`].
+    fn every_property(entry: &uni_plugin::registry::VirtualEntry, id: u32) -> anyhow::Result<Self> {
+        let name = entry.name.as_str();
+        let properties = edge_properties(entry.table.as_ref());
+        Self::try_new(Arc::clone(&entry.table), id, name, name, properties)
     }
 
     fn build_output_schema(
@@ -508,6 +820,33 @@ impl CatalogEdgeScanExec {
             &["src_id", "dst_id"],
         ));
         Arc::new(Schema::new(fields))
+    }
+
+    /// Opens the scan of the table, its rows adapted to relationships.
+    fn open(&self) -> DFResult<SendableRecordBatchStream> {
+        let table_schema = self.table.schema();
+        // The projection must include src_id/dst_id (so the adapter
+        // can populate _src_vid/_dst_vid) plus the requested
+        // properties. Build the projection list deterministically.
+        let mut wanted: Vec<&str> = vec!["src_id", "dst_id"];
+        for p in &self.properties {
+            if p != "src_id" && p != "dst_id" {
+                wanted.push(p.as_str());
+            }
+        }
+        let projection: Vec<usize> = wanted
+            .iter()
+            .filter_map(|p| table_schema.index_of(p).ok())
+            .collect();
+        let stream = scan_table(self.table.as_ref(), &projection)?;
+        Ok(Box::pin(EdgeAdapterStream {
+            inner: stream,
+            output_schema: self.schema.clone(),
+            virtual_type_id: self.virtual_type_id,
+            variable: self.variable.clone(),
+            properties: self.properties.clone(),
+            next_offset: AtomicU64::new(0),
+        }))
     }
 }
 
@@ -551,34 +890,7 @@ impl ExecutionPlan for CatalogEdgeScanExec {
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
         let meter = OperatorMeter::new(&self.metrics, partition);
-        let table_schema = self.table.schema();
-        // The projection must include src_id/dst_id (so the adapter
-        // can populate _src_vid/_dst_vid) plus the requested
-        // properties. Build the projection list deterministically.
-        let mut wanted: Vec<&str> = vec!["src_id", "dst_id"];
-        for p in &self.properties {
-            if p != "src_id" && p != "dst_id" {
-                wanted.push(p.as_str());
-            }
-        }
-        let projection: Vec<usize> = wanted
-            .iter()
-            .filter_map(|p| table_schema.index_of(p).ok())
-            .collect();
-        let stream = scan_table(
-            self.table.as_ref(),
-            &projection,
-            &self.pushdown_filters,
-            self.pushdown_limit,
-        )?;
-        Ok(meter.output(Box::pin(EdgeAdapterStream {
-            inner: stream,
-            output_schema: self.schema.clone(),
-            virtual_type_id: self.virtual_type_id,
-            variable: self.variable.clone(),
-            properties: self.properties.clone(),
-            next_offset: AtomicU64::new(0),
-        })))
+        Ok(meter.output(self.open()?))
     }
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
@@ -646,23 +958,34 @@ fn adapt_edge_batch(
         .enumerate()
         .map(|(i, f)| (f.name().as_str(), in_batch.column(i).clone()))
         .collect();
-    let to_u64 = |arr: &ArrayRef| -> DFResult<ArrayRef> {
+    let to_u64 = |arr: &ArrayRef, name: &str| -> DFResult<ArrayRef> {
+        let refused = |why: String| {
+            datafusion::error::DataFusionError::Execution(format!(
+                "CatalogEdgeScanExec: relationship type `{variable}`: {name} {why}"
+            ))
+        };
+        if arr.null_count() > 0 {
+            return Err(refused(
+                "is null in a row; a relationship has two ends".into(),
+            ));
+        }
         match arr.data_type() {
             DataType::UInt64 => Ok(arr.clone()),
             DataType::Int64 => {
-                let a = arr.as_primitive::<Int64Type>();
-                Ok(Arc::new(UInt64Array::from_iter_values(
-                    (0..a.len()).map(|i| a.value(i) as u64),
-                )))
+                let ids = arr.as_primitive::<Int64Type>().values().iter();
+                let ids = ids
+                    .map(|&id| u64::try_from(id).map_err(|_| refused(format!("is {id}, no id"))))
+                    .collect::<DFResult<Vec<u64>>>()?;
+                Ok(Arc::new(UInt64Array::from(ids)))
             }
             DataType::UInt32 => {
                 let a = arr.as_primitive::<arrow_array::types::UInt32Type>();
                 Ok(Arc::new(UInt64Array::from_iter_values(
-                    (0..a.len()).map(|i| u64::from(a.value(i))),
+                    a.values().iter().map(|&id| u64::from(id)),
                 )))
             }
-            other => Err(datafusion::error::DataFusionError::Execution(format!(
-                "CatalogEdgeScanExec: src_id/dst_id must be Int64/UInt64/UInt32, got {other:?}"
+            other => Err(refused(format!(
+                "must be Int64/UInt64/UInt32, got {other:?}"
             ))),
         }
     };
@@ -672,8 +995,8 @@ fn adapt_edge_batch(
     let dst_arr = in_by_name.get("dst_id").ok_or_else(|| {
         datafusion::error::DataFusionError::Execution("missing dst_id column".into())
     })?;
-    let src_vid = to_u64(src_arr)?;
-    let dst_vid = to_u64(dst_arr)?;
+    let src_vid = to_u64(src_arr, "src_id")?;
+    let dst_vid = to_u64(dst_arr, "dst_id")?;
 
     let _ = variable;
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(output_schema.fields().len());

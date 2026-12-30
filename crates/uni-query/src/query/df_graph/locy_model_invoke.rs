@@ -63,6 +63,9 @@ pub struct GraphAlgoHandle {
     /// without a `QueryContext`; topology procedures don't need this
     /// because they consume `L0Manager` directly via `AlgoContext`.
     pub(crate) l0_buffers: Option<L0Buffers>,
+    /// The warnings of the program, for what an algorithm says about its
+    /// answer.
+    pub(crate) warnings: super::SharedWarnings,
 }
 
 #[derive(Clone)]

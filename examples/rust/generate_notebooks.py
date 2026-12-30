@@ -10,6 +10,9 @@ The five use-case notebooks are written to two places:
 in the ``:dep`` paths, which evcxr resolves relative to the notebook's
 directory, so each copy points at ``crates/uni`` from where it lives.
 
+The kernel links every dependency into each cell. ``uni_notebook`` is a shared
+library instead, so that all cells use one ``tokio`` and one ``uni-db``.
+
 Edit the cells here, never the ``.ipynb`` files, then regenerate.
 
 The notebooks use evcxr_jupyter as the Rust kernel. Install it with
@@ -61,10 +64,15 @@ def deps_cell(out_dir: Path):
     for _ in out_dir.relative_to(REPO_ROOT).parts[1:]:
         crate = crate / ".."
     crate_path = (crate / "crates" / "uni").as_posix()
+    shared_path = (crate / "examples" / "rust" / "uni_notebook").as_posix()
     return code_cell(
         [
             f':dep uni-db = {{ path = "{crate_path}" }}',
             ':dep tokio = { version = "1", features = ["full"] }',
+            f':dep uni_notebook = {{ path = "{shared_path}" }}',
+            "",
+            "// Loads uni-db once for all cells; without it a later cell panics.",
+            "extern crate uni_notebook;",
             "",
         ]
     )

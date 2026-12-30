@@ -27,8 +27,9 @@ fn normalize_error_message(raw: &str, cypher: &str) -> String {
     let cypher_upper = cypher.to_uppercase();
     let cypher_lower = cypher.to_lowercase();
 
-    if raw.contains("_cypher_in(): second argument must be a list") {
-        normalized = format!("TypeError: InvalidArgumentType - {}", raw);
+    if let Some(at) = raw.find("TypeError: InvalidArgumentType - IN takes a list") {
+        // Without what the layers in between put before it.
+        normalized = raw[at..].to_string();
     } else if raw.contains("InvalidNumberOfArguments: Procedure") && raw.contains("got 0") {
         if cypher_upper.contains("YIELD") {
             normalized = format!("SyntaxError: InvalidArgumentPassingMode - {}", raw);
@@ -296,11 +297,15 @@ pub(crate) fn columns_for_results(
 /// [`ResultNormalizer::normalize_value`] so Node/Edge/Path types are produced;
 /// the streaming cursor paths skip normalization (it is applied downstream).
 /// Missing columns become `Null`.
+///
+/// # Errors
+///
+/// If a value cannot be normalized.
 pub(crate) fn rows_for_results(
     results: Vec<HashMap<String, ApiValue>>,
     columns: &ResultColumns,
     normalize: bool,
-) -> Vec<Row> {
+) -> Result<Vec<Row>> {
     results
         .into_iter()
         .map(|map| {
@@ -308,13 +313,16 @@ pub(crate) fn rows_for_results(
             for col in columns.keys.iter() {
                 let value = map.get(col).cloned().unwrap_or(ApiValue::Null);
                 let value = if normalize {
-                    ResultNormalizer::normalize_value(value).unwrap_or(ApiValue::Null)
+                    ResultNormalizer::normalize_value(value).map_err(|e| UniError::Query {
+                        message: format!("cannot return column `{col}`: {e:#}"),
+                        query: None,
+                    })?
                 } else {
                     value
                 };
                 values.push(value);
             }
-            Row::new(Arc::clone(&columns.names), values)
+            Ok(Row::new(Arc::clone(&columns.names), values))
         })
         .collect()
 }
@@ -819,7 +827,7 @@ impl crate::api::UniInner {
         };
         let (ast, _) = split_time_travel(ast.clone());
         let env = self.planner_env(uni_query::ParamBinding::bound(params.clone()), false);
-        match env.planner().plan(ast) {
+        match env.planner().plan_statement(ast) {
             Err(e) => match into_query_error(e, cypher) {
                 UniError::ParameterMissing { .. } => Err(missing),
                 semantic => Err(semantic),
@@ -1018,7 +1026,7 @@ impl crate::api::UniInner {
                         columns
                     }
                 };
-                Ok(rows_for_results(results, &columns, false))
+                rows_for_results(results, &columns, false)
             })
             // Re-chunk into batch_size-sized pieces
             .flat_map(

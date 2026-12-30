@@ -39,6 +39,6 @@ Recursive analysis and document storage for complex component hierarchies.
 Uni excels in scenarios that require:
 
 1.  **Multiple Data Models**: You need Graph for relationships and Vector for similarity.
-2.  **Low Latency**: You need to traverse deep relationships faster than a relational JOIN.
+2.  **Low Latency**: You need to follow many relationships in one query, without a relational JOIN per hop.
 3.  **Simplified Stack**: You want to avoid maintaining a separate vector DB and graph DB.
 4.  **High Ingest**: You need to handle real-time write streams without locking readers.

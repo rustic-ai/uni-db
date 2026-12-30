@@ -78,7 +78,7 @@ build on the restored state.
 - Only snapshots taken with `create_snapshot` / `uni.admin.snapshot.create` can
   be restored. They keep the storage versions they need for as long as they
   exist. Other entries in `uni.admin.snapshot.list` (written by ordinary
-  flushes), and snapshots taken by earlier releases, are refused.
+  flushes), and snapshots taken before 5.0.0, are refused.
 - A restore is refused while a transaction is open or a bulk load is publishing
   (`UniError::RestoreBlocked`, in Python `UniRestoreBlockedError`), inside a
   transaction, and on a fork. It cannot be undone except by
@@ -145,3 +145,5 @@ kept. Other snapshots keep their own versions and still restore.
 ## When To Use
 
 Use snapshots and time travel when you need historical reads or safe rollbacks without exporting or duplicating data.
+
+See also [Operations](../guides/operations.md#back-up) for backups, which a snapshot does not replace, and [Forks](forks.md) for a version you can write to.

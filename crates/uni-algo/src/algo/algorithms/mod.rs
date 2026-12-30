@@ -86,6 +86,34 @@ impl<'g> Distances<'g> {
     /// The distance from `source` to every slot, `f64::INFINITY` where there
     /// is no path. Edges have weight 1 when the projection carries no weights.
     pub(crate) fn search_from(&self, source: u32) -> Vec<f64> {
+        self.search(source, |_, _| {})
+    }
+
+    /// A shortest path from `source` to `target`, both included; `None` if
+    /// there is none.
+    pub(crate) fn path(&self, source: u32, target: u32) -> Option<Vec<u32>> {
+        let mut before = vec![source; self.graph.vertex_count()];
+        let dist = self.search(source, |u, v| before[v as usize] = u);
+        if dist[target as usize].is_infinite() {
+            return None;
+        }
+        let mut path = vec![target];
+        let mut at = target;
+        while at != source {
+            at = before[at as usize];
+            path.push(at);
+        }
+        path.reverse();
+        Some(path)
+    }
+
+    /// Searches from `source` and calls `shorter(u, v)` for each edge from `u`
+    /// that ends a shorter path to `v` than any before.
+    ///
+    /// No reduced weight is negative, so a vertex that was visited gets no
+    /// shorter path: the last `u` for each `v` was visited before `v`, and
+    /// following them back ends at `source`.
+    fn search(&self, source: u32, mut shorter: impl FnMut(u32, u32)) -> Vec<f64> {
         let graph = self.graph;
         let mut dist = vec![f64::INFINITY; graph.vertex_count()];
         let mut heap = BinaryHeap::new();
@@ -111,6 +139,7 @@ impl<'g> Distances<'g> {
                 let new_dist = d + weight;
                 if new_dist < dist[v as usize] {
                     dist[v as usize] = new_dist;
+                    shorter(u, v);
                     heap.push(Reverse((new_dist.to_bits(), v)));
                 }
             }
@@ -368,7 +397,9 @@ mod ford_fulkerson;
 pub use ford_fulkerson::{FordFulkerson, FordFulkersonConfig, FordFulkersonResult};
 
 mod graph_metrics;
-pub use graph_metrics::{GraphMetrics, GraphMetricsConfig, GraphMetricsResult};
+pub use graph_metrics::{
+    Diameter, DiameterResult, GraphMetrics, GraphMetricsConfig, GraphMetricsResult,
+};
 
 mod degree_centrality;
 pub use degree_centrality::{

@@ -71,8 +71,26 @@ impl DiskHarness {
     ///
     /// When no segment holds a mutation.
     pub fn tear_wal_tail(&self) -> Result<()> {
-        let wal_dir = std::path::PathBuf::from(self.uri()).join("wal");
-        let mut segments: Vec<std::path::PathBuf> = std::fs::read_dir(&wal_dir)?
+        Self::tear_tail_in(&std::path::PathBuf::from(self.uri()).join("wal"))
+    }
+
+    /// [`Self::tear_wal_tail`] of the log of the database's one fork.
+    ///
+    /// # Panics
+    ///
+    /// When there is no fork log or more than one, or no segment of it holds a
+    /// mutation.
+    pub fn tear_fork_wal_tail(&self) -> Result<()> {
+        let forks = std::path::PathBuf::from(self.uri()).join("storage/wal_forks");
+        let logs = std::fs::read_dir(&forks)?
+            .map(|entry| Ok(entry?.path()))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(logs.len(), 1, "one fork log: {logs:?}");
+        Self::tear_tail_in(&logs[0])
+    }
+
+    fn tear_tail_in(wal_dir: &std::path::Path) -> Result<()> {
+        let mut segments: Vec<std::path::PathBuf> = std::fs::read_dir(wal_dir)?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|x| x == "wal"))
             .collect();

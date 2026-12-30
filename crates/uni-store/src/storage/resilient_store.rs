@@ -160,7 +160,8 @@ impl ResilientObjectStore {
                     );
 
                     tokio::time::sleep(backoff).await;
-                    backoff = std::cmp::min(backoff * 2, self.config.retry_backoff_max);
+                    backoff =
+                        std::cmp::min(backoff.saturating_mul(2), self.config.retry_backoff_max);
                 }
             }
         }

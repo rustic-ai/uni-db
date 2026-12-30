@@ -464,8 +464,18 @@ impl RuleReads {
 /// Functions whose result depends on more than their arguments.
 ///
 /// Recomputed in every hypothetical state, never reused: a reused fact would
-/// carry the value of the earlier call.
-const NON_DETERMINISTIC: &[&str] = &["rand", "randomuuid", "timestamp"];
+/// carry the value of the earlier call. The functions themselves live in
+/// `uni_query_functions::functions`, which a test of `uni-query` holds this to.
+const NON_DETERMINISTIC: &[&str] = &["rand", "random", "randomuuid", "timestamp"];
+
+/// Whether two calls of the function `name` with equal arguments may differ.
+///
+/// `name` is in lower case. A dotted name is a plugin's or a temporal one.
+#[doc(hidden)]
+#[must_use]
+pub fn may_vary(name: &str) -> bool {
+    name.contains('.') || NON_DETERMINISTIC.contains(&name)
+}
 
 /// Temporal constructors that read the clock when called without arguments.
 const CLOCK_WHEN_NULLARY: &[&str] = &["date", "datetime", "time", "localtime", "localdatetime"];
@@ -650,8 +660,7 @@ fn expr_reads(expr: &Expr, reads: &mut RuleReads) {
         Expr::Property(_, key) => reads.properties.insert(key),
         Expr::FunctionCall { name, args, .. } => {
             let lower = name.to_ascii_lowercase();
-            let opaque = lower.contains('.')
-                || NON_DETERMINISTIC.contains(&lower.as_str())
+            let opaque = may_vary(&lower)
                 || RETRIEVAL.contains(&lower.as_str())
                 || (args.is_empty() && CLOCK_WHEN_NULLARY.contains(&lower.as_str()));
             if opaque {

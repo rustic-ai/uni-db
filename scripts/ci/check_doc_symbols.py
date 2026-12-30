@@ -8,6 +8,10 @@ Rust Locy result accesses or malformed raw programs. Partial snippets and
 unknown receiver types are left alone; this is not a full language compiler.
 Dated proposals/release notes and historical skill evaluations are excluded.
 
+In the Black Book and AGENTS.md every function and type name in backticks must
+occur in the code of the repository. `doc_symbol_exceptions.txt` lists those that
+are right without it, each with its reason; an entry nothing needs is drift too.
+
 Exit code 0 = checked contracts match, 1 = drift.
 """
 
@@ -16,6 +20,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import subprocess
 import sys
 from functools import cache
 from pathlib import Path
@@ -68,20 +73,20 @@ def known_methods() -> set[str]:
     return names
 
 
-def live_docs() -> list[Path]:
+def live_docs(base: Path = ROOT) -> list[Path]:
     out: list[Path] = []
     for root in DOC_ROOTS:
-        for p in [ROOT / root] if (ROOT / root).is_file() else (ROOT / root).rglob("*"):
+        for p in [base / root] if (base / root).is_file() else (base / root).rglob("*"):
             if p.suffix not in (".md", ".ipynb"):
                 continue
-            rel = p.relative_to(ROOT)
+            rel = p.relative_to(base)
             if any(part in EXCLUDED_PARTS for part in rel.parts):
                 continue
             out.append(p)
     return sorted(out)
 
 
-def code_blocks(text: str, languages=("python", "py")):
+def code_blocks(text: str, languages=("python", "py", "pyi")):
     """Yield source lines and text for fenced blocks in selected languages."""
     lang = None
     buf: list[str] = []
@@ -322,9 +327,158 @@ def config_declaration_errors(text: str) -> list[str]:
     return errors
 
 
+# Documents about the inside of the engine, whose names are those of its code.
+INTERNALS = ("docs/UNI_BLACK_BOOK.md", "AGENTS.md")
+EXCEPTIONS = ROOT / "scripts/ci/doc_symbol_exceptions.txt"
+
+# Where a name counts as existing. Documentation is not among it: a page cannot
+# vouch for another.
+SOURCE_SUFFIXES = (
+    ".rs .py .pyi .pest .toml .yml .yaml .sh .wit .rhai .feature .json .txt".split()
+)
+NOT_SOURCE = ("docs/", "website/", "skills/", "compliance_reports/")
+# `a // b` in a string is no comment, so strings are matched first.
+RUST_TOKEN = re.compile(
+    r'r(#+)".*?"\1|b?"(?:[^"\\]|\\.)*"|//[^\n]*|/\*.*?\*/', re.DOTALL
+)
+WORD = re.compile(r"[A-Za-z_]\w*")
+CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+# `snake_case` of two words at least, or `CamelCase` of two humps: one plain word
+# may be anything (`push`, `Node`).
+SYMBOL = re.compile(r"_*[a-z][a-z0-9]*(?:_[a-z0-9]+)+_*|(?:[A-Z][a-z0-9]+){2,}[A-Z]*")
+# A file of the documentation or of another project; links are checked elsewhere.
+FILE_NAME = re.compile(r"[\w./{}<>*-]+\.(?:md|json|csv|txt|ipynb|lance)\b")
+
+
+def rust_words(source: str) -> set[str]:
+    """The words of Rust code and its strings; a comment may name what is gone."""
+
+    def keep(token: re.Match) -> str:
+        return " " if token[0].startswith("/") else token[0]
+
+    return set(WORD.findall(RUST_TOKEN.sub(keep, source)))
+
+
+@cache
+def source_words() -> set[str]:
+    """Every name of the repository's code, configuration and file paths."""
+    listed = subprocess.run(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    words: set[str] = set()
+    for name in filter(None, listed.stdout.split("\0")):
+        path = ROOT / name
+        # The exceptions name what the code does not have.
+        if name.startswith(NOT_SOURCE) or path == EXCEPTIONS or not path.is_file():
+            continue
+        words |= set(WORD.findall(name))
+        if path.suffix in SOURCE_SUFFIXES:
+            text = path.read_text(errors="replace")
+            words |= (
+                rust_words(text) if path.suffix == ".rs" else set(WORD.findall(text))
+            )
+    return words
+
+
+def named_symbols(text: str) -> dict[str, int]:
+    """The function and type names in inline code, with the line of the first use.
+
+    A part given for many names has a `*` where it goes on: `__key_dt_{property}` and
+    `__key_dt_*` give `__key_dt_*`, and `_eid_hwm` gives `*_eid_hwm`.
+    """
+    found: dict[str, int] = {}
+    fence = None
+    for number, line in enumerate(text.splitlines(), 1):
+        opened = re.match(r"\s*(`{3,}|~{3,})", line)
+        if fence:
+            if opened and opened[1].startswith(fence):
+                fence = None
+            continue
+        if opened:
+            fence = opened[1]
+            continue
+        for span in CODE_SPAN.finditer(line):
+            code = f" {FILE_NAME.sub(' ', span[2])} "
+            for match in WORD.finditer(code):
+                name = match[0]
+                if not SYMBOL.fullmatch(name):
+                    continue
+                before, after = code[match.start() - 1], code[match.end()]
+                single = name.startswith("_") and not name.startswith("__")
+                if name.endswith("_") or after in "*{<":
+                    name += "*"
+                if single or before in "*}>":
+                    name = "*" + name
+                found.setdefault(name, number)
+    return found
+
+
+def is_known(name: str, words: set[str]) -> bool:
+    """Whether the code has the name, or one that a part with a `*` stands for."""
+    part = name.strip("*")
+    if part in words:
+        return True
+    if name.startswith("*") and name.endswith("*"):
+        return any(part in word for word in words)
+    if name.endswith("*"):
+        return any(word.startswith(part) for word in words)
+    return name.startswith("*") and any(word.endswith(part) for word in words)
+
+
+def read_exceptions(text: str) -> tuple[dict[str, str], list[str]]:
+    """The listed names with their reasons, and the lines that are wrong."""
+    entries: dict[str, str] = {}
+    errors = []
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        name, _, reason = line.partition(":")
+        if not reason.strip():
+            errors.append(f"line {number}: `{name.strip()}` has no reason")
+        elif name.strip() in entries:
+            errors.append(f"line {number}: `{name.strip()}` is listed twice")
+        entries[name.strip()] = reason.strip()
+    return entries, errors
+
+
+def internal_symbol_errors(
+    documents: dict[str, str], words: set[str], exceptions: str
+) -> list[str]:
+    """Names of the internals documents that the code does not have."""
+    entries, wrong = read_exceptions(exceptions)
+    listing = EXCEPTIONS.relative_to(ROOT).as_posix()
+    errors = [f"{listing}: {error}" for error in wrong]
+    used = set()
+    for document, text in documents.items():
+        for name, line in named_symbols(text).items():
+            if is_known(name, words):
+                continue
+            name = name.strip("*")
+            used.add(name)
+            if name not in entries:
+                errors.append(
+                    f"{document}:{line}: `{name}` is not in the code: name its "
+                    f"successor, or list it with a reason in {listing}"
+                )
+    errors += [
+        f"{listing}: `{name}` needs no exception (the code has it, or no document "
+        "names it)"
+        for name in entries.keys() - used
+    ]
+    return errors
+
+
 def main() -> int:
     known = known_methods()
-    failures: list[str] = []
+    failures = internal_symbol_errors(
+        {name: (ROOT / name).read_text() for name in INTERNALS},
+        source_words(),
+        EXCEPTIONS.read_text(),
+    )
     paths = live_docs()
     python_count = rust_count = 0
 

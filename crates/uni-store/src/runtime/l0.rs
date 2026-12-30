@@ -546,6 +546,10 @@ pub struct L0Buffer {
     /// L0. A commit that finds the schema moved since re-validates the
     /// declared properties it carries (`Writer::revalidate_declared_properties`).
     pub validated_schema_version: Option<u32>,
+    /// The live catalog, in a transaction's buffer: it tells which of the edges
+    /// here are of a type that was declared since they were written
+    /// (`Self::is_of_type`).
+    pub(crate) catalog: Option<Arc<uni_common::core::schema::SchemaManager>>,
     /// Optimistic-concurrency read-set (SSI). `Some` on a read-write
     /// transaction's private L0 when SSI tracking is active; the read path
     /// records observed ids here and commit checks them for antidependencies.
@@ -717,6 +721,7 @@ impl Clone for L0Buffer {
             loads_seen: self.loads_seen.clone(),
             state_seen: self.state_seen.clone(),
             validated_schema_version: self.validated_schema_version,
+            catalog: self.catalog.clone(),
             // Forked L0s (ASSUME/ABDUCE) do not participate in OCC tracking.
             occ_read_set: None,
             // Inherit the registry so forked buffers merge custom CRDTs the
@@ -1269,6 +1274,7 @@ impl L0Buffer {
             loads_seen: None,
             state_seen: None,
             validated_schema_version: None,
+            catalog: None,
             occ_read_set: None,
             plugin_registry: None,
         }
@@ -1611,6 +1617,15 @@ impl L0Buffer {
             || !self.vertex_label_overwrites.is_empty()
             || !self.edge_endpoints.is_empty()
             || !self.tombstones.is_empty()
+    }
+
+    /// Whether this buffer deletes a node or relationship, or takes a label
+    /// from a node: storage may still hold the row as it was.
+    #[must_use]
+    pub fn takes_rows_away(&self) -> bool {
+        !self.vertex_tombstones.is_empty()
+            || !self.tombstones.is_empty()
+            || !self.vertex_label_overwrites.is_empty()
     }
 
     /// Add labels to an existing vertex.
@@ -2017,6 +2032,48 @@ impl L0Buffer {
         self.estimated_size += 80;
     }
 
+    /// Whether an edge held here under the type id `held` is of type `asked`.
+    ///
+    /// An edge keeps the schemaless id it was written with when its type is
+    /// declared while the transaction is open; the plans made since then ask
+    /// for the declared id.
+    pub(crate) fn is_of_type(&self, held: u32, asked: u32) -> bool {
+        use uni_common::core::edge_type::is_schemaless_edge_type;
+        held == asked
+            || (is_schemaless_edge_type(held)
+                && !is_schemaless_edge_type(asked)
+                && self
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|c| c.schema().current_edge_type_id(held) == asked))
+    }
+
+    /// Gives every edge whose type was declared since it was written the
+    /// declared id, deleted edges included.
+    ///
+    /// For a commit: the shared adjacency knows an edge by its id only, and
+    /// nothing asks for the schemaless one any more.
+    pub(crate) fn adopt_declared_edge_types(&mut self, schema: &uni_common::Schema) {
+        for (_, _, edge_type) in self.edge_endpoints.values_mut() {
+            *edge_type = schema.current_edge_type_id(*edge_type);
+        }
+        for tombstone in self.tombstones.values_mut() {
+            tombstone.edge_type = schema.current_edge_type_id(tombstone.edge_type);
+        }
+        let stale: Vec<_> = self
+            .graph
+            .edges()
+            .filter(|e| schema.current_edge_type_id(e.edge_type) != e.edge_type)
+            .copied()
+            .collect();
+        for edge in stale {
+            let edge_type = schema.current_edge_type_id(edge.edge_type);
+            self.graph.remove_edge(edge.eid);
+            self.graph
+                .add_edge(edge.src_vid, edge.dst_vid, edge.eid, edge_type);
+        }
+    }
+
     /// Returns neighbors in the specified direction.
     /// O(degree) complexity - iterates only edges connected to the vertex.
     pub fn get_neighbors(
@@ -2029,7 +2086,7 @@ impl L0Buffer {
 
         edges
             .iter()
-            .filter(|e| e.edge_type == edge_type && !self.is_tombstoned(e.eid))
+            .filter(|e| self.is_of_type(e.edge_type, edge_type) && !self.is_tombstoned(e.eid))
             .map(|e| {
                 let neighbor = match direction {
                     Direction::Outgoing => e.dst_vid,
@@ -2681,6 +2738,7 @@ mod tests {
             entity: "Doc".to_string(),
             property: "a".to_string(),
             renamed_to: Some("c".to_string()),
+            only_unused: false,
         };
         let mut found = RowsInTheWay::default();
         l0.look_for_rows_in_the_way(&schema, &change, &labels, &mut found);
@@ -2722,6 +2780,7 @@ mod tests {
             entity: "KNOWS".to_string(),
             property: "a".to_string(),
             renamed_to: None,
+            only_unused: false,
         };
         l0.change_property(&schema, &change, &HashMap::new());
         assert!(l0.edge_properties[&named].is_empty());
@@ -2745,6 +2804,7 @@ mod tests {
             entity: "SAME".to_string(),
             property: "a".to_string(),
             renamed_to: Some("c".to_string()),
+            only_unused: false,
         };
         for (schema, node_has) in [(schema, "c"), (only_edges, "a")] {
             let (vid, eid) = (Vid::new(1), Eid::new(1));

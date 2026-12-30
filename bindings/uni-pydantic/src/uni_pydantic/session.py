@@ -13,35 +13,26 @@ from typing import (
     TypeVar,
     cast,
 )
-from weakref import WeakValueDictionary
 
-from pydantic import ValidationError as PydanticValidationError
-
+from ._core import (
+    _Gone,
+    _SessionCore,
+    _TransactionCore,
+    _Work,
+    edge_changes,
+    new_edge,
+    raise_first,
+    refuse_uid_lookup,
+    run_after,
+)
 from ._identifiers import bind_properties, validate_identifier
 from .base import UniEdge, UniNode, _resolve_type_hints
-from .exceptions import (
-    BulkLoadError,
-    NotPersisted,
-    SessionError,
-    TransactionError,
-)
+from .exceptions import NotPersisted, TransactionError
 from .fields import RelationshipDescriptor
-from .hooks import (
-    _AFTER_CREATE,
-    _AFTER_DELETE,
-    _AFTER_LOAD,
-    _AFTER_UPDATE,
-    _BEFORE_CREATE,
-    _BEFORE_DELETE,
-    _BEFORE_LOAD,
-    _BEFORE_UPDATE,
-    run_class_hooks,
-    run_hooks,
-)
+from .hooks import _AFTER_CREATE
 from .query import (
     QueryBuilder,
     _row_to_node_dict,
-    _unhydratable,
     _validate_property,
     check_relationship_names,
     eager_relationship_names,
@@ -49,7 +40,7 @@ from .query import (
     relationship_query,
 )
 from .schema import SchemaGenerator
-from .types import db_to_python_value, python_to_db_value
+from .types import python_to_db_value
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -107,7 +98,7 @@ def _cypher_node_target[NodeT: UniNode](
     return None
 
 
-class UniTransaction:
+class UniTransaction(_TransactionCore):
     """
     Transaction context for atomic operations.
 
@@ -120,15 +111,11 @@ class UniTransaction:
         ...     # Auto-commits on success, rolls back on exception
     """
 
+    _session: UniSession
+    _tx: uni_db.Transaction | None
+
     def __init__(self, session: UniSession) -> None:
-        self._session = session
-        self._tx: uni_db.Transaction | None = None
-        self._pending_nodes: list[UniNode] = []
-        self._pending_edges: list[tuple[UniNode, str, UniNode, UniEdge | None]] = []
-        # Nodes this transaction's commit created, detached again on rollback.
-        self._created_nodes: list[UniNode] = []
-        self._committed = False
-        self._rolled_back = False
+        super().__init__(session)
 
     def __enter__(self) -> UniTransaction:
         self._tx = self._session._db_session.tx()
@@ -146,73 +133,39 @@ class UniTransaction:
         if not self._committed and not self._rolled_back:
             self.commit()
 
-    def add(self, entity: UniNode) -> None:
-        """Add a node to be created in this transaction."""
-        self._pending_nodes.append(entity)
-
-    def create_edge(
-        self,
-        source: UniNode,
-        edge_type: str,
-        target: UniNode,
-        properties: UniEdge | None = None,
-    ) -> None:
-        """Create an edge between two nodes in this transaction.
-
-        Edge properties go in ``properties`` (a ``UniEdge`` instance); there
-        are no keyword properties.
-        """
-        validate_identifier(edge_type, "edge type")
-        for node in (source, target):
-            if not node.is_persisted and not self._is_pending(node):
-                raise NotPersisted(node)
-        self._pending_edges.append((source, edge_type, target, properties))
-
-    def _is_pending(self, node: UniNode) -> bool:
-        """Whether ``node`` was ``add``-ed to this transaction.
-
-        Commit creates pending nodes before edges, so an edge may name one.
-        """
-        return any(pending is node for pending in self._pending_nodes)
-
     def commit(self) -> None:
-        """Commit the transaction."""
-        if self._committed:
-            raise TransactionError("Transaction already committed")
-        if self._rolled_back:
-            raise TransactionError("Transaction already rolled back")
+        """Commit the transaction.
 
-        if self._tx is None:
-            raise TransactionError("Transaction not started")
-
+        Every ``after_create`` hook runs once it has committed; the first
+        error one raises is raised then, with the others as its notes, and the
+        nodes are stored all the same.
+        """
+        self._start_commit()
+        tx = cast("uni_db.Transaction", self._tx)
+        nodes, edges = 0, 0
         try:
-            # Create pending nodes
-            for node in self._pending_nodes:
-                was_persisted = node.is_persisted
-                self._session._create_node_in_tx(node, self._tx)
-                if not was_persisted and node.is_persisted:
-                    self._created_nodes.append(node)
-
-            # Create pending edges
-            for source, edge_type, target, props in self._pending_edges:
-                self._session._create_edge_in_tx(
-                    source, edge_type, target, props, self._tx
-                )
-
-            self._tx.commit()
-            self._committed = True
-        except Exception as e:
-            self.rollback()
+            # Nodes before edges, since an edge may name a node of this
+            # transaction. A `before_create` hook may add more of both.
+            while nodes < len(self._pending_nodes) or edges < len(self._pending_edges):
+                if nodes < len(self._pending_nodes):
+                    node = self._pending_nodes[nodes]
+                    self._session._create_node_in_tx(node, tx)
+                    self._created(node)
+                    nodes += 1
+                else:
+                    self._session._create_edge_in_tx(*self._pending_edges[edges], tx)
+                    edges += 1
+            self._sealed = True
+            tx.commit()
+        except BaseException as e:
+            self._abandon()
+            if not isinstance(e, Exception):
+                raise
             raise TransactionError(f"Commit failed: {e}") from e
 
         # Committed: a later rollback has nothing to undo, and the creates are
         # final, so their `after_create` hooks run now and not before.
-        created = self._created_nodes
-        self._created_nodes = []
-        for node in created:
-            run_hooks(node, _AFTER_CREATE)
-        for node in self._pending_nodes:
-            node._mark_clean()
+        raise_first(run_after(self._settle(), _AFTER_CREATE))
 
     def rollback(self) -> None:
         """Rollback the transaction.
@@ -221,30 +174,20 @@ class UniTransaction:
         explicit ``commit()`` inside the ``with`` block leaves the committed
         nodes as they are.
         """
-        if self._rolled_back or self._committed:
-            return
+        if self._starts_rollback():
+            self._abandon()
+
+    def _abandon(self) -> None:
+        """Roll the database transaction back; its nodes are unsaved again."""
         try:
-            if self._tx is not None:
+            # A failed commit has ended the database transaction.
+            if self._tx is not None and not self._tx.is_completed():
                 self._tx.rollback()
         finally:
-            self._rolled_back = True
-            self._detach_created_nodes()
-            self._pending_nodes.clear()
-            self._pending_edges.clear()
-
-    def _detach_created_nodes(self) -> None:
-        """Drop the ids and identity-map entries of nodes the rollback undid."""
-        identity_map = self._session._identity_map
-        for node in self._created_nodes:
-            if node._vid is not None:
-                key = (node.__class__.__label__, node._vid)
-                if identity_map.get(key) is node:
-                    del identity_map[key]
-            node._detach_session()
-        self._created_nodes.clear()
+            self._undo()
 
 
-class UniSession:
+class UniSession(_SessionCore):
     """
     Session for interacting with the graph database using Pydantic models.
 
@@ -269,11 +212,7 @@ class UniSession:
         self._db = db
         self._db_session = db.session()
         self._schema_gen = SchemaGenerator()
-        self._identity_map: WeakValueDictionary[tuple[str, int], UniNode] = (
-            WeakValueDictionary()
-        )
-        self._pending_new: list[UniNode] = []
-        self._pending_delete: list[UniNode] = []
+        self._init_core()
 
     def __enter__(self) -> UniSession:
         return self
@@ -285,11 +224,6 @@ class UniSession:
         exc_tb: TracebackType | None,
     ) -> None:
         self.close()
-
-    def close(self) -> None:
-        """Close the session and clear all pending state."""
-        self._pending_new.clear()
-        self._pending_delete.clear()
 
     @property
     def db(self) -> uni_db.Uni:
@@ -338,28 +272,6 @@ class UniSession:
         """
         return QueryBuilder(self, model)
 
-    def add(self, entity: UniNode) -> None:
-        """
-        Add a new entity to be persisted.
-
-        The entity will be inserted on the next commit().
-        """
-        if entity.is_persisted:
-            raise SessionError(f"Entity {entity!r} is already persisted")
-        entity._session = self
-        self._pending_new.append(entity)
-
-    def add_all(self, entities: Sequence[UniNode]) -> None:
-        """Add multiple entities to be persisted."""
-        for entity in entities:
-            self.add(entity)
-
-    def delete(self, entity: UniNode) -> None:
-        """Mark an entity for deletion."""
-        if not entity.is_persisted:
-            raise NotPersisted(entity)
-        self._pending_delete.append(entity)
-
     def get(
         self,
         model: type[NodeT],
@@ -373,13 +285,19 @@ class UniSession:
         Args:
             model: The model type to retrieve.
             vid: Vertex ID to look up.
-            uid: Unique ID to look up.
+            uid: Refused: a node cannot be looked up by its content id.
             **kwargs: Property equality filters.
 
         Returns:
             The model instance or None if not found. Relationships declared
             ``eager=True`` are loaded on it (one level).
+
+        Raises:
+            QueryError: ``uid`` is given.
         """
+        if uid is not None:
+            refuse_uid_lookup(model)
+
         # Check identity map first
         if vid is not None:
             cached = self._identity_map.get((model.__label__, vid))
@@ -393,9 +311,6 @@ class UniSession:
         if vid is not None:
             cypher = f"MATCH (n:{label}) WHERE id(n) = $vid RETURN {_NODE_RETURN}"
             params["vid"] = vid
-        elif uid is not None:
-            cypher = f"MATCH (n:{label}) WHERE n._uid = $uid RETURN {_NODE_RETURN}"
-            params["uid"] = uid
         elif kwargs:
             # Validate property names
             for k in kwargs:
@@ -404,7 +319,7 @@ class UniSession:
             cypher = f"MATCH (n:{label}) WHERE {' AND '.join(conditions)} RETURN {_NODE_RETURN} LIMIT 1"
             params.update(kwargs)
         else:
-            raise ValueError("Must provide vid, uid, or property filters")
+            raise ValueError("Must provide vid or property filters")
 
         results = self._db_session.query(cypher, params)
         if not results:
@@ -421,7 +336,13 @@ class UniSession:
         return instance
 
     def refresh(self, entity: UniNode) -> None:
-        """Refresh an entity's properties from the database."""
+        """Give an entity the values stored now, as ``get`` would load it.
+
+        Unsaved changes are discarded. The load hooks run.
+
+        Raises:
+            SessionError: The node is no longer stored.
+        """
         if not entity.is_persisted:
             raise NotPersisted(entity)
 
@@ -429,23 +350,8 @@ class UniSession:
         cypher = f"MATCH (n:{label}) WHERE id(n) = $vid RETURN {_NODE_RETURN}"
         results = self._db_session.query(cypher, {"vid": entity._vid})
 
-        if not results:
-            raise SessionError(f"Entity with vid={entity._vid} no longer exists")
-
-        # Update properties
-        props = _row_to_node_dict(results[0].to_dict())
-        if props is None:
-            raise SessionError(f"Entity with vid={entity._vid} no longer exists")
-        hints = _resolve_type_hints(type(entity))
-
-        for field_name in entity.get_property_fields():
-            if field_name in props:
-                value = props[field_name]
-                if field_name in hints:
-                    value = db_to_python_value(value, hints[field_name])
-                setattr(entity, field_name, value)
-
-        entity._mark_clean()
+        row = _row_to_node_dict(results[0].to_dict()) if results else None
+        self._reload(entity, row)
 
     def commit(self) -> None:
         """
@@ -461,70 +367,55 @@ class UniSession:
         pending changes -- new entities stay unpersisted, dirty entities stay
         dirty, deletions stay pending -- so the cause can be fixed and
         ``commit()`` called again.
+
+        An update of a node that is no longer stored fails with
+        ``SessionError``; ``rollback()`` forgets the node.
+
+        Once the transaction has committed, every ``after_*`` hook runs. The
+        first error one raises is raised after the last, with the others as
+        its notes; the changes are stored all the same.
         """
-        to_create = list(self._pending_new)
-        to_update = [
-            entity
-            for entity in self._identity_map.values()
-            if entity.is_dirty and entity.is_persisted
-        ]
-        to_delete = list(self._pending_delete)
-
-        for entity in to_create:
-            run_hooks(entity, _BEFORE_CREATE)
-        for entity in to_update:
-            run_hooks(entity, _BEFORE_UPDATE)
-        for entity in to_delete:
-            run_hooks(entity, _BEFORE_DELETE)
-
-        created: list[tuple[UniNode, int | None]] = []
-        tx = self._db_session.tx()
+        work = self._take_work()
+        if not work:
+            self._db.flush()
+            return
         try:
-            for entity in to_create:
-                created.append((entity, self._insert_node(entity, tx)))
-            for entity in to_update:
+            tx = self._db_session.tx()
+        except BaseException:
+            self._undo(work)
+            raise
+        try:
+            vids = [self._insert_node(entity, tx) for entity in work.new]
+            for entity in work.changed:
                 self._write_update(entity, tx)
-            for entity in to_delete:
+            for entity in work.deleted:
                 self._write_delete(entity, tx)
             tx.commit()
         except BaseException:
+            self._undo(work)
             if not tx.is_completed():
                 tx.rollback()
             raise
-
-        for entity, vid in created:
-            if vid is not None:
-                entity._attach_session(self, vid)
-                self._identity_map[(entity.__class__.__label__, vid)] = entity
-            run_hooks(entity, _AFTER_CREATE)
-            entity._mark_clean()
-        for entity in to_update:
-            run_hooks(entity, _AFTER_UPDATE)
-            entity._mark_clean()
-        for entity in to_delete:
-            self._forget_deleted(entity)
-            run_hooks(entity, _AFTER_DELETE)
-
-        self._pending_new.clear()
-        self._pending_delete.clear()
-
-        # Flush to storage
-        self._db.flush()
+        self._settle(work, vids)
+        errors = self._run_after(work)
+        try:
+            self._db.flush()
+        except Exception as error:
+            errors.append(error)
+        raise_first(errors)
 
     def rollback(self) -> None:
-        """Discard all pending changes."""
-        # Clear pending new — detach entities
-        for entity in self._pending_new:
-            entity._session = None
-        self._pending_new.clear()
+        """Discard all pending changes.
 
-        # Clear pending deletes
-        self._pending_delete.clear()
-
-        # Invalidate dirty identity map entries
-        for entity in list(self._identity_map.values()):
-            if entity.is_dirty:
+        Changed entities get their stored values back. One whose node is no
+        longer stored becomes unsaved.
+        """
+        self._drop_pending()
+        for entity in list(self._changed.values()):
+            try:
                 self.refresh(entity)
+            except _Gone:
+                self._forget(entity)
 
     @contextmanager
     def transaction(self) -> Iterator[UniTransaction]:
@@ -620,22 +511,27 @@ class UniSession:
         properties: dict[str, Any] | UniEdge | None,
         edge_models: dict[str, type[UniEdge]],
     ) -> tuple[list[tuple[str, str]], dict[str, Any]]:
-        """Validate edge property keys and bind their values.
+        """Validate the properties of a new edge and bind their values.
 
-        Every key must be a plain identifier; a dict's keys must also be
-        fields of the edge model registered for ``edge_type``, when one is.
+        Every key must be a plain identifier; a dict is taken as the edge model
+        registered for ``edge_type`` has it, when one is (see ``new_edge``).
         Values are bound under generated names (``$p0``, ...), apart from the
         statement's own ``$src`` / ``$dst``.
         """
-        model: type[UniEdge] | None = None
-        if isinstance(properties, UniEdge):
-            props = properties.to_properties()
-        else:
-            props = dict(properties) if properties else {}
-            model = edge_models.get(edge_type)
+        edge = new_edge(edge_type, properties, edge_models)
+        props = edge.to_properties() if isinstance(edge, UniEdge) else edge
         for key in props:
-            _validate_property(key, model)
+            _validate_property(key)
         return bind_properties(props)
+
+    @staticmethod
+    def _edge_change_params(
+        edge_type: str,
+        properties: dict[str, Any],
+        edge_models: dict[str, type[UniEdge]],
+    ) -> tuple[list[tuple[str, str]], dict[str, Any]]:
+        """As ``_edge_property_params``, for a change of stored edges."""
+        return bind_properties(edge_changes(edge_type, properties, edge_models))
 
     @staticmethod
     def _create_edge_cypher(
@@ -683,7 +579,16 @@ class UniSession:
         target: UniNode,
         properties: dict[str, Any] | UniEdge | None = None,
     ) -> None:
-        """Create an edge between two nodes."""
+        """Create an edge between two nodes, in a transaction of its own.
+
+        A dict of ``properties`` is checked against the edge model registered
+        for ``edge_type``, when one is, and gets its defaults.
+
+        Raises:
+            CypherInjectionError: a key is no plain identifier, or no field of
+                the model.
+            pydantic.ValidationError: the model refuses the values.
+        """
         src_vid, dst_vid, src_label, dst_label = self._validate_edge_endpoints(
             source, target, edge_type
         )
@@ -723,11 +628,22 @@ class UniSession:
         target: UniNode,
         properties: dict[str, Any],
     ) -> int:
-        """Update properties on edges between two nodes. Returns the number of updated edges."""
+        """Update properties on edges between two nodes. Returns the number of updated edges.
+
+        Each value is checked against its field of the edge model registered
+        for ``edge_type``, when one is. Properties not named keep their stored
+        values: no defaults are filled in, and validators of the whole model do
+        not run.
+
+        Raises:
+            CypherInjectionError: a key is no plain identifier, or no field of
+                the model.
+            pydantic.ValidationError: a field refuses its value.
+        """
         src_vid, dst_vid, src_label, dst_label = self._validate_edge_endpoints(
             source, target, edge_type
         )
-        pairs, prop_params = self._edge_property_params(
+        pairs, prop_params = self._edge_change_params(
             edge_type, properties, self._schema_gen._edge_models
         )
         cypher = self._update_edge_cypher(src_label, edge_type, dst_label, pairs)
@@ -811,52 +727,44 @@ class UniSession:
             uni_db.UniBulkCommitOutcomeUnknownError: Whether the load committed
                 is unknown; check ``bulk_load_applied(e.load_id)`` after
                 reopening before retrying.
+            SessionError: An entity is already stored, waits for a commit, or
+                is given twice. Nothing was written.
+
+        Any other error comes from after the commit of the load (an
+        ``after_create`` hook, say): the entities are stored, and know it.
         """
         if not entities:
             return []
 
-        # Group by label
-        by_label: dict[str, list[UniNode]] = {}
-        for entity in entities:
-            label = entity.__class__.__label__
-            if label not in by_label:
-                by_label[label] = []
-            by_label[label].append(entity)
-
-        import uni_db
-
-        assigned: list[tuple[str, list[UniNode], list[int]]] = []
+        by_label = self._start_load(entities)
+        stored = _Work()
+        vids: list[int] = []
+        landed = False
+        errors: list[Exception] = []
         try:
-            tx = self._db_session.tx()
-            with tx.bulk_writer().build() as bw:
-                for label, group in by_label.items():
-                    for entity in group:
-                        run_hooks(entity, _BEFORE_CREATE)
-                    prop_dicts = [e.to_properties() for e in group]
-                    assigned.append(
-                        (label, group, bw.insert_vertices(label, prop_dicts))
-                    )
-                bw.commit()
-            tx.commit()
-        except (
-            uni_db.UniBulkCommitIncompleteError,
-            uni_db.UniBulkCommitOutcomeUnknownError,
-        ):
-            # Committed, or possibly committed: a BulkLoadError would invite a
-            # retry that loads the entities twice.
-            raise
-        except Exception as e:
-            raise BulkLoadError(f"Bulk insert failed: {e}") from e
+            with self._db_session.tx() as tx:
+                with tx.bulk_writer().build() as bw:
+                    for label, group in by_label.items():
+                        vids += bw.insert_vertices(label, self._load_rows(group))
+                        stored.new += group
+                    bw.commit()
+                    landed = True
+                tx.commit()
+        except BaseException as e:
+            if not landed:
+                failure = self._undo_load(entities, e)
+                if failure is e:
+                    raise
+                raise failure from e
+            if not isinstance(e, Exception):
+                self._settle(stored, vids)
+                raise
+            errors.append(e)
 
-        all_vids: list[int] = []
-        for label, group, vids in assigned:
-            for entity, vid in zip(group, vids):
-                entity._attach_session(self, vid)
-                self._identity_map[(label, vid)] = entity
-                run_hooks(entity, _AFTER_CREATE)
-                entity._mark_clean()
-            all_vids.extend(vids)
-        return all_vids
+        self._settle(stored, vids)
+        errors += self._run_after(stored)
+        raise_first(errors)
+        return vids
 
     def explain(self, cypher: str) -> uni_db.ExplainOutput:
         """Get the query execution plan without running it."""
@@ -881,14 +789,14 @@ class UniSession:
     # -------------------------------------------------------------------------
 
     @staticmethod
-    def _insert_node(entity: UniNode, tx: uni_db.Transaction) -> int | None:
+    def _insert_node(entity: UniNode, tx: uni_db.Transaction) -> int:
         """Write ``entity`` as a new vertex in ``tx`` and return its vid."""
         label = entity.__class__.__label__
         pairs, params = UniSession._node_property_params(entity.to_properties())
         props_str = ", ".join(f"{k}: ${p}" for k, p in pairs)
         cypher = f"CREATE (n:{label} {{{props_str}}}) RETURN id(n) as vid"
         results = tx.query(cypher, params)
-        return cast(int, results[0]["vid"]) if results else None
+        return cast(int, results[0]["vid"])
 
     def _create_node_in_tx(self, entity: UniNode, tx: uni_db.Transaction) -> None:
         """Create a node within a transaction and attach its id.
@@ -897,18 +805,16 @@ class UniSession:
         name the node; the caller detaches it again if the transaction rolls
         back, and runs the ``after_create`` hooks once it commits.
         """
-        run_hooks(entity, _BEFORE_CREATE)
+        self._start_create(entity)
         vid = self._insert_node(entity, tx)
-        if vid is not None:
-            entity._attach_session(self, vid)
-            self._identity_map[(entity.__class__.__label__, vid)] = entity
+        self._track(entity, vid)
 
     def _create_edge_in_tx(
         self,
         source: UniNode,
         edge_type: str,
         target: UniNode,
-        properties: UniEdge | None,
+        properties: dict[str, Any] | UniEdge,
         tx: uni_db.Transaction,
     ) -> None:
         """Create an edge within a transaction."""
@@ -930,7 +836,7 @@ class UniSession:
         hints = _resolve_type_hints(type(entity))
 
         dirty_props = {}
-        for name in entity._dirty:
+        for name in entity._writing or ():
             value = getattr(entity, name)
             if name in hints:
                 value = python_to_db_value(value, hints[name])
@@ -941,8 +847,11 @@ class UniSession:
 
         pairs, params = UniSession._node_property_params(dirty_props)
         set_clause = ", ".join(f"n.{k} = ${p}" for k, p in pairs)
-        cypher = f"MATCH (n:{label}) WHERE id(n) = $vid SET {set_clause}"
-        tx.execute(cypher, {"vid": entity._vid, **params})
+        cypher = (
+            f"MATCH (n:{label}) WHERE id(n) = $vid SET {set_clause} RETURN id(n) AS vid"
+        )
+        if not tx.query(cypher, {"vid": entity._vid, **params}):
+            raise _Gone(entity)
 
     @staticmethod
     def _write_delete(entity: UniNode, tx: uni_db.Transaction) -> None:
@@ -951,63 +860,6 @@ class UniSession:
         # DETACH DELETE to also remove connected edges
         cypher = f"MATCH (n:{label}) WHERE id(n) = $vid DETACH DELETE n"
         tx.execute(cypher, {"vid": entity._vid})
-
-    def _forget_deleted(self, entity: UniNode) -> None:
-        """Drop a committed deletion's identity-map entry and database ids."""
-        label = entity.__class__.__label__
-        vid = entity._vid
-        if vid is not None and (label, vid) in self._identity_map:
-            del self._identity_map[(label, vid)]
-        entity._vid = None
-        entity._uid = None
-        entity._session = None
-
-    def _result_to_model(
-        self,
-        data: dict[str, Any],
-        model: type[NodeT],
-    ) -> NodeT | None:
-        """Convert a query result row to a model instance.
-
-        Does not mutate the input dict.
-        """
-        if not data:
-            return None
-
-        # Work on a copy
-        data = dict(data)
-
-        # Run before_load hooks
-        data = run_class_hooks(model, _BEFORE_LOAD, data) or data
-
-        # Extract _id → vid (uni-db returns _id as string or int)
-        vid = data.pop("_id", None)
-        if vid is None:
-            vid = data.pop("_vid", None)
-        if vid is None:
-            vid = data.pop("vid", None)
-        if vid is not None and not isinstance(vid, int):
-            vid = int(vid)
-
-        # Remove _label (informational)
-        data.pop("_label", None)
-
-        try:
-            instance = model.from_properties(data, vid=vid, session=self)
-        except PydanticValidationError as exc:
-            raise _unhydratable(model, vid, exc) from exc
-
-        # Add to identity map if we have a vid
-        if vid is not None:
-            existing = self._identity_map.get((model.__label__, vid))
-            if existing is not None:
-                return cast(NodeT, existing)
-            self._identity_map[(model.__label__, vid)] = instance
-
-        # Run after_load hooks
-        run_hooks(instance, _AFTER_LOAD)
-
-        return instance
 
     def _load_relationship(
         self,

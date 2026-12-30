@@ -434,11 +434,10 @@ pub enum EntityRef {
 
 /// The relationship type of an edge, as the value actually spells it.
 ///
-/// Produced by [`Value::edge_type_ref`]. An edge names its type four different
+/// Produced by [`Value::edge_type_ref`]. An edge names its type three different
 /// ways depending on which plan produced it — `_type` holding a name, `_type`
-/// holding a numeric type id, `_type_name`, or `edge_type` — and
-/// [`Value::Edge`] holds the name directly. Every reader hand-rolled its own
-/// subset, so `type(r)` raised "requires a relationship argument" on an edge
+/// holding a numeric type id, or `_type_name` — and [`Value::Edge`] holds the
+/// name directly. Every reader hand-rolled its own subset, so `type(r)` raised "requires a relationship argument" on an edge
 /// straight out of `CREATE` (numeric `_type`), and a sort key silently used the
 /// empty string for the same edge.
 ///
@@ -798,10 +797,8 @@ impl Value {
     /// "not a vertex", which reads downstream as an empty result rather than an
     /// error.
     ///
-    /// The map form appears with either key, since the two round-trips spell it
-    /// differently: `_vid` from a path/struct column via `field_cell_value`,
-    /// `_id` from a `Value::Node` through serde, which renders the id as the
-    /// string `"Vid(7)"`.
+    /// The map form is the one the engine makes: `_vid`, an integer, beside
+    /// `_labels`.
     ///
     /// Deliberately narrow: a bare [`Value::Int`] is **not** a vertex. It may
     /// well be a vertex id, but "this value is the entity with id 7" and "this
@@ -824,11 +821,10 @@ impl Value {
     ///
     /// # Vertices and edges are not interchangeable
     ///
-    /// `_id` is a spelling **both** encodings accept, so a map is read as an
-    /// edge when it carries edge structure (an endpoint pair, or a relationship
-    /// type) and as a vertex otherwise. Without that split an edge map with
-    /// `_id` reads as the vertex of the same number — two different entities
-    /// reporting one identity.
+    /// The variant is part of the identity: vertex 7 is not edge 7. A map says
+    /// which one it is by the fields the engine gives it, `_vid` with `_labels`
+    /// or `_eid` with a type or an endpoint. Any other map is the user's, with
+    /// whatever keys it has (`_id` with `_type`, `eid` with `src` and `dst`).
     ///
     /// Deliberately narrow, as [`Value::entity_vid`] is: a bare [`Value::Int`]
     /// is not an entity. Callers holding a raw id want [`Value::coerce_vid`].
@@ -1023,8 +1019,7 @@ impl Value {
                 // "left alone rather than guessed at"; this makes the code
                 // agree with it. `edge_endpoints` is the sibling that got this
                 // right, keeping each endpoint independently optional.
-                let edge_type = match get_with_fallback(map, &["_type", "_type_name", "edge_type"])
-                {
+                let edge_type = match get_with_fallback(map, &["_type", "_type_name"]) {
                     Some(Value::String(s)) => Some(s.clone()),
                     _ => None,
                 };
@@ -1035,8 +1030,8 @@ impl Value {
                 };
                 match (
                     edge_type,
-                    endpoint(&["_src", "_src_vid", "src"]),
-                    endpoint(&["_dst", "_dst_vid", "dst"]),
+                    endpoint(&["_src", "_src_vid"]),
+                    endpoint(&["_dst", "_dst_vid"]),
                 ) {
                     (Some(edge_type), Some(src), Some(dst)) => Some(Value::Edge(Edge {
                         eid,
@@ -1098,7 +1093,8 @@ impl Value {
     ///
     /// A null-valued property does not exist on an *entity* under the property
     /// graph model, so those names are dropped. On a plain map — a literal or a
-    /// parameter — a null value is a legitimate entry and its key is kept.
+    /// parameter — a null value is a legitimate entry and its key is kept, and
+    /// so is a key the engine reserves on an entity (`_type`).
     #[must_use]
     pub fn property_names(&self) -> Option<Vec<String>> {
         let (props, is_entity): (&HashMap<String, Value>, bool) = match self {
@@ -1118,7 +1114,7 @@ impl Value {
         };
         let mut names: Vec<String> = props
             .iter()
-            .filter(|(k, v)| !is_reserved_property_name(k) && (!is_entity || !v.is_null()))
+            .filter(|(k, v)| !is_entity || !(is_reserved_property_name(k) || v.is_null()))
             .map(|(k, _)| k.clone())
             .collect();
         names.sort();
@@ -1130,8 +1126,8 @@ impl Value {
     /// The value half of [`Value::property_names`], and it applies the same
     /// rule: a null-valued property does not exist on an entity, so it is
     /// dropped. `None` for a value that is not an entity — which is what lets
-    /// `properties()` tell "not an entity" (null) from "an entity with none"
-    /// (`{}`).
+    /// `properties()` tell a map, which is its own properties, from an entity
+    /// with none (`{}`).
     #[must_use]
     pub fn entity_properties(&self) -> Option<HashMap<String, Value>> {
         let props: &HashMap<String, Value> = match self {
@@ -1162,14 +1158,8 @@ impl Value {
         match self {
             Value::Node(node) => Some(node.labels.clone()),
             Value::Map(map) => {
-                // A vertex, or a projection carrying `_labels` without an id —
-                // the readers this replaced accepted both, and one of them was
-                // the only path that answered for the id-less shape.
-                match entity_ref_from_map(map) {
-                    Some(EntityRef::Edge(_)) => return None,
-                    Some(EntityRef::Vertex(_)) => {}
-                    None if map.contains_key("_labels") => {}
-                    None => return None,
+                if !matches!(entity_ref_from_map(map), Some(EntityRef::Vertex(_))) {
+                    return None;
                 }
                 Some(match map.get("_labels") {
                     Some(Value::List(items)) => items
@@ -1298,6 +1288,8 @@ impl Value {
 
     /// The relationship type of the edge this value denotes, in any spelling.
     ///
+    /// `None` for a value that is no edge, whatever keys it has.
+    ///
     /// Prefers a name over an id: a value carrying both is answered with the
     /// name, so a caller without a schema still gets one. See [`EdgeTypeRef`]
     /// for why the id is not resolved here.
@@ -1306,13 +1298,15 @@ impl Value {
         match self {
             Value::Edge(e) => Some(EdgeTypeRef::Name(e.edge_type.clone())),
             Value::Map(m) => {
-                let named =
-                    ["_type_name", "edge_type", "_type"]
-                        .iter()
-                        .find_map(|k| match m.get(*k) {
-                            Some(Value::String(s)) => Some(EdgeTypeRef::Name(s.clone())),
-                            _ => None,
-                        });
+                if !matches!(entity_ref_from_map(m), Some(EntityRef::Edge(_))) {
+                    return None;
+                }
+                let named = ["_type_name", "_type"]
+                    .iter()
+                    .find_map(|k| match m.get(*k) {
+                        Some(Value::String(s)) => Some(EdgeTypeRef::Name(s.clone())),
+                        _ => None,
+                    });
                 if named.is_some() {
                     return named;
                 }
@@ -1350,11 +1344,12 @@ impl Value {
                     return None;
                 }
                 let endpoint = |keys: &[&str]| -> Option<Vid> {
-                    get_with_fallback(m, keys).and_then(Value::coerce_vid)
+                    let id = get_with_fallback(m, keys)?;
+                    id.entity_vid().or_else(|| id.as_id_bits().map(Vid::from))
                 };
                 Some((
-                    endpoint(&["_src_vid", "_src", "src"]),
-                    endpoint(&["_dst_vid", "_dst", "dst"]),
+                    endpoint(&["_src_vid", "_src"]),
+                    endpoint(&["_dst_vid", "_dst"]),
                 ))
             }
             _ => None,
@@ -2335,9 +2330,10 @@ fn extract_properties(value: &Value) -> HashMap<String, Value> {
 
 /// The nested map holding an entity's user properties in its map encoding.
 ///
-/// A schemaless entity keeps them under `_all_props`, and a serialised one
-/// (a path element, for one) under `properties`; a flattened projection has no
-/// container and spells them as top-level keys, for which this is `None`.
+/// A schemaless entity keeps them under `_all_props`, beside its `_vid` or
+/// `_eid`, and a serialised one (a path element, for one) under `properties`; a
+/// flattened projection has no container and spells them as top-level keys,
+/// for which this is `None`.
 /// `properties` counts only on a map in the serialised shape
 /// ([`is_serialised_entity_map`]), so a plain map with a `properties` entry,
 /// and a flattened entity with a user property of that name, keep it as an
@@ -2346,8 +2342,9 @@ fn extract_properties(value: &Value) -> HashMap<String, Value> {
 /// properties are.
 #[must_use]
 pub fn entity_property_container(map: &HashMap<String, Value>) -> Option<&HashMap<String, Value>> {
+    let has_id = map.contains_key("_vid") || map.contains_key("_eid");
     match map.get("_all_props") {
-        Some(Value::Map(all)) => Some(all),
+        Some(Value::Map(all)) if has_id => Some(all),
         _ => match map.get("properties") {
             Some(Value::Map(props)) if is_serialised_entity_map(map) => Some(props),
             _ => None,
@@ -2355,16 +2352,11 @@ pub fn entity_property_container(map: &HashMap<String, Value>) -> Option<&HashMa
     }
 }
 
-/// Identity spellings a serialised entity map may carry that are not
-/// reserved property names (see [`entity_ref_from_map`]).
-const ENTITY_ID_SPELLINGS: &[&str] = &["_id", "vid", "eid", "src", "dst", "edge_type"];
-
 /// Whether `map` is an entity in the serialised shape: identity and type
 /// fields plus one `properties` map holding every user property.
 ///
-/// The serialised encodings (`Value::Node` / `Value::Edge` through JSON, a
-/// normalised path element, the canonical edge struct) carry nothing beside
-/// their system fields and `properties`. A flattened entity spells its user
+/// The serialised encodings (a path element, the canonical edge struct) carry
+/// nothing beside their system fields and `properties`. A flattened entity spells its user
 /// properties as top-level keys, so one with any key beyond those is not
 /// serialised, and a `properties` key on it is a user property — a map-valued
 /// one read as the container hid every other property. The one shape this
@@ -2374,75 +2366,64 @@ const ENTITY_ID_SPELLINGS: &[&str] = &["_id", "vid", "eid", "src", "dst", "edge_
 pub fn is_serialised_entity_map(map: &HashMap<String, Value>) -> bool {
     matches!(map.get("properties"), Some(Value::Map(_)))
         && entity_ref_from_map(map).is_some()
-        && map.keys().all(|k| {
-            k == "properties"
-                || is_reserved_property_name(k)
-                || ENTITY_ID_SPELLINGS.contains(&k.as_str())
-        })
+        && map
+            .keys()
+            .all(|k| k == "properties" || is_reserved_property_name(k))
+}
+
+/// The fields of which the engine gives an edge map at least one beside `_eid`.
+const EDGE_FIELDS: [&str; 6] = [
+    "_type",
+    "_type_name",
+    "_src",
+    "_dst",
+    "_src_vid",
+    "_dst_vid",
+];
+
+/// The identity field of `map` if it has the fields of an edge map.
+fn edge_id_field(map: &HashMap<String, Value>) -> Option<&Value> {
+    let id = map.get("_eid")?;
+    EDGE_FIELDS
+        .iter()
+        .any(|field| map.contains_key(*field))
+        .then_some(id)
+}
+
+/// The identity field of `map` if it has the fields of a vertex map.
+fn vertex_id_field(map: &HashMap<String, Value>) -> Option<&Value> {
+    let id = map.get("_vid")?;
+    matches!(map.get("_labels"), Some(Value::List(_) | Value::Null)).then_some(id)
 }
 
 /// [`Value::entity_ref`] for a caller that already holds the map.
 ///
 /// Same rules, exposed separately so a hot path (a sort-key encoder, a row
 /// decoder) need not clone the map into a [`Value`] just to ask.
+///
+/// A map is an entity only when it spells what the engine itself writes: `_vid`
+/// with `_labels`, or `_eid` with a type or an endpoint, the id an integer
+/// (negative for a virtual entity). Any other spelling is a user's. Documents
+/// have an `_id` and a `_type`, tables of a graph an `eid`, a `src` and a
+/// `dst`; read as entities, two such maps of one id were equal whatever else
+/// they held.
 #[must_use]
 pub fn entity_ref_from_map(map: &HashMap<String, Value>) -> Option<EntityRef> {
-    fn id_from(v: &Value) -> Option<u64> {
-        match v {
-            // Id bits: an ephemeral entity (`uni.create.vNode`) has the sign
-            // bit set, so its id is a negative integer. Requiring `>= 0` read
-            // a virtual node's `{_vid, _labels}` struct as a plain map.
-            Value::Int(_) => v.as_id_bits(),
-            Value::String(s) => s
-                .strip_prefix("Vid(")
-                .or_else(|| s.strip_prefix("Eid("))
-                .and_then(|t| t.strip_suffix(')'))
-                .unwrap_or(s)
-                .parse::<u64>()
-                .ok(),
-            other => other.as_u64(),
-        }
-    }
-
-    // An entity is recognised by a structural tell, never by an id key alone:
-    // a user map may well have an `_id`, `_eid` or `vid` key. Every edge
-    // encoding the engine produces carries a type (`_type`, `_type_name`,
-    // `edge_type`) or both endpoints; every vertex encoding carries `_labels`.
-    let has_endpoint = ["_src", "_dst", "src", "dst", "_src_vid", "_dst_vid"]
-        .iter()
-        .any(|k| map.contains_key(*k));
-    let looks_like_edge = map.contains_key("_type")
-        // An explicit edge id with at least one endpoint: a row decoder may
-        // carry only one of them (`edge_endpoints` treats each as optional).
-        || ((map.contains_key("_eid") || map.contains_key("eid")) && has_endpoint)
-        || ((map.contains_key("_src") || map.contains_key("src"))
-            && (map.contains_key("_dst") || map.contains_key("dst")))
-        // Locy's row decoder spells the endpoints `_src_vid` / `_dst_vid`. An
-        // edge map in that vocabulary carrying only `_id` would otherwise read
-        // as the *vertex* of that number and be converted into a `Node`.
-        || (map.contains_key("_src_vid") && map.contains_key("_dst_vid"))
-        || map.contains_key("_type_name")
-        || map.contains_key("edge_type");
-
-    if looks_like_edge {
-        get_with_fallback(map, &["_eid", "_id", "eid"])
-            .and_then(id_from)
-            .map(|id| EntityRef::Edge(Eid::from(id)))
-    } else if map.contains_key("_labels") {
-        // Every vertex encoding the engine produces carries `_labels`: the
-        // planner's entity struct (`_vid`, `_labels`, properties) and the serde
-        // form (`_id`, `_labels`, `properties`). Without that tell, a user's map
-        // that merely has an `_id`, `_vid` or `vid` key — `{_id: 0, x: 1}`, or
-        // `properties(n)` of a node with an `_id` property — was read as vertex
-        // 0 with its other keys ignored: `{_id: 0, x: 1} = {_id: 0, x: 2}` was
-        // true, `collect(DISTINCT ...)` merged such maps, and `UNWIND` turned
-        // them into nodes.
-        get_with_fallback(map, &["_vid", "_id", "vid"])
-            .and_then(id_from)
-            .map(|id| EntityRef::Vertex(Vid::from(id)))
+    if let Some(id) = edge_id_field(map) {
+        id.as_id_bits().map(|id| EntityRef::Edge(Eid::from(id)))
     } else {
-        None
+        let id = vertex_id_field(map)?.as_id_bits()?;
+        Some(EntityRef::Vertex(Vid::from(id)))
     }
+}
+
+/// Whether `map` is what an `OPTIONAL MATCH` makes of an entity it did not
+/// find: the fields of a vertex or an edge, with a null id.
+#[must_use]
+pub fn is_absent_entity_map(map: &HashMap<String, Value>) -> bool {
+    edge_id_field(map)
+        .or_else(|| vertex_id_field(map))
+        .is_some_and(Value::is_null)
 }
 
 impl TryFrom<&Value> for Node {
@@ -2927,15 +2908,15 @@ mod tests {
         #[test]
         fn serialised_entities_nest_their_properties() {
             let node = map(&[
-                ("_id", Value::String("0".into())),
+                ("_vid", Value::Int(0)),
                 ("_labels", labels()),
                 ("properties", inner()),
             ]);
             let edge = map(&[
-                ("_id", Value::String("3".into())),
+                ("_eid", Value::Int(3)),
                 ("_type", Value::String("R".into())),
-                ("_src", Value::String("0".into())),
-                ("_dst", Value::String("1".into())),
+                ("_src", Value::Int(0)),
+                ("_dst", Value::Int(1)),
                 ("properties", inner()),
             ]);
             for m in [&node, &edge] {
@@ -3084,10 +3065,9 @@ mod tests {
             Value::Map(m)
         }
 
-        fn edge_map_with_shared_id(id: Value) -> Value {
-            // The `_id` spelling both encodings accept, plus edge structure.
+        fn edge_map(id: Value) -> Value {
             let mut m = HashMap::new();
-            m.insert("_id".to_string(), id);
+            m.insert("_eid".to_string(), id);
             m.insert("_type".to_string(), Value::String("KNOWS".into()));
             m.insert("_src".to_string(), Value::Int(0));
             m.insert("_dst".to_string(), Value::Int(1));
@@ -3122,21 +3102,15 @@ mod tests {
                 properties: HashMap::new(),
             });
             assert_eq!(native.entity_ref(), Some(EntityRef::Edge(Eid::from(7))));
-            assert_eq!(
-                edge_map_with_shared_id(Value::Int(7)).entity_ref(),
-                native.entity_ref()
-            );
+            assert_eq!(edge_map(Value::Int(7)).entity_ref(), native.entity_ref());
         }
 
         /// An edge is not the vertex of the same number.
         ///
-        /// `_id` is a spelling both encodings use, so without the structural
-        /// tell an edge map resolved to `Vertex(7)` — two different entities
-        /// reporting one identity, which is a wrong answer in whichever
-        /// direction the comparison then went.
+        /// The kind is part of the identity.
         #[test]
         fn an_edge_is_not_the_vertex_of_the_same_number() {
-            let edge = edge_map_with_shared_id(Value::Int(7));
+            let edge = edge_map(Value::Int(7));
             let vertex = node_map(Value::Int(7));
             assert_eq!(edge.entity_ref(), Some(EntityRef::Edge(Eid::from(7))));
             assert_eq!(vertex.entity_ref(), Some(EntityRef::Vertex(Vid::from(7))));
@@ -3146,39 +3120,34 @@ mod tests {
             assert_eq!(vertex.entity_eid(), None);
         }
 
-        /// The serde spelling `"Vid(7)"` resolves, and so does its edge twin.
+        /// An id in text identifies nothing: the engine writes integers, and
+        /// openCypher 9 compares two maps by all of their keys and values.
         #[test]
-        fn the_debug_rendered_id_spellings_resolve() {
-            assert_eq!(
-                node_map(Value::String("Vid(7)".into())).entity_vid(),
-                Some(Vid::from(7))
-            );
-            assert_eq!(
-                edge_map_with_shared_id(Value::String("Eid(7)".into())).entity_eid(),
-                Some(Eid::from(7))
-            );
-            // A plain numeric string is still accepted.
-            assert_eq!(
-                node_map(Value::String("7".into())).entity_vid(),
-                Some(Vid::from(7))
-            );
+        fn a_text_is_no_id() {
+            for id in ["7", "Vid(7)", "Eid(7)"] {
+                let id = Value::String(id.into());
+                assert_eq!(node_map(id.clone()).entity_ref(), None);
+                assert_eq!(edge_map(id).entity_ref(), None);
+            }
         }
 
         /// An edge map in Locy's endpoint vocabulary is an edge, not a vertex.
         ///
-        /// That decoder spells the endpoints `_src_vid` / `_dst_vid`. Without
-        /// this tell, such a map carrying only `_id` resolved to the vertex of
-        /// the same number, and the row decoder would convert an edge into a
-        /// `Node`.
+        /// That decoder spells the endpoints `_src_vid` / `_dst_vid`. Beside an
+        /// `_id`, a user's key, they make no edge.
         #[test]
         fn the_locy_endpoint_spelling_reads_as_an_edge() {
-            let mut m = HashMap::new();
-            m.insert("_id".to_string(), Value::Int(7));
-            m.insert("_src_vid".to_string(), Value::Int(0));
-            m.insert("_dst_vid".to_string(), Value::Int(1));
-            let v = Value::Map(m);
-            assert_eq!(v.entity_ref(), Some(EntityRef::Edge(Eid::from(7))));
-            assert_eq!(v.entity_vid(), None);
+            let with_id = |key: &str| {
+                Value::Map(HashMap::from([
+                    (key.to_string(), Value::Int(7)),
+                    ("_src_vid".to_string(), Value::Int(0)),
+                    ("_dst_vid".to_string(), Value::Int(1)),
+                ]))
+            };
+            let edge = with_id("_eid");
+            assert_eq!(edge.entity_ref(), Some(EntityRef::Edge(Eid::from(7))));
+            assert_eq!(edge.entity_vid(), None);
+            assert_eq!(with_id("_id").entity_ref(), None);
         }
 
         /// One entity, two encodings, one set of bytes after canonicalisation.
@@ -3395,7 +3364,7 @@ mod tests {
             );
 
             // An edge has no labels.
-            let mut e = edge_map_with_shared_id(Value::Int(1));
+            let mut e = edge_map(Value::Int(1));
             assert!(!e.set_entity_labels(vec!["X".into()]));
         }
 
@@ -3560,7 +3529,7 @@ mod tests {
             assert_ne!(hydrated, node_map(Value::Int(8)));
             // An entity is not a bare number, and not an edge of that number.
             assert_ne!(hydrated, Value::Int(7));
-            assert_ne!(hydrated, edge_map_with_shared_id(Value::Int(7)));
+            assert_ne!(hydrated, edge_map(Value::Int(7)));
         }
 
         /// `Hash` agrees with `Eq`, including across the two encodings.
@@ -3597,7 +3566,7 @@ mod tests {
                 properties: HashMap::new(),
             }));
             set.insert(node_map(Value::Int(7)));
-            set.insert(edge_map_with_shared_id(Value::Int(7)));
+            set.insert(edge_map(Value::Int(7)));
             set.insert(node_map(Value::Int(8)));
             assert_eq!(
                 set.len(),
@@ -3628,7 +3597,7 @@ mod tests {
             // A different vertex must.
             assert!(seen.insert(node_map(Value::Int(8)).entity_ref()));
             // An edge of the same number is a distinct entity.
-            assert!(seen.insert(edge_map_with_shared_id(Value::Int(7)).entity_ref()));
+            assert!(seen.insert(edge_map(Value::Int(7)).entity_ref()));
         }
     }
 
@@ -4082,5 +4051,181 @@ mod canonical_string_tests {
             properties: HashMap::new(),
         });
         assert_ne!(bare.canonical_string(), other.canonical_string());
+    }
+}
+
+#[cfg(test)]
+mod user_map_tests {
+    use super::*;
+
+    fn map(entries: &[(&str, Value)]) -> HashMap<String, Value> {
+        entries
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect()
+    }
+
+    fn text(s: &str) -> Value {
+        Value::String(s.into())
+    }
+
+    /// A map that does not spell the engine's own identity in full is a map.
+    #[test]
+    fn a_map_with_a_users_spellings_is_no_entity() {
+        let labels = || Value::List(vec![text("A")]);
+        let properties = || Value::Map(map(&[("x", Value::Int(1))]));
+        let mut wrong = Vec::new();
+        for entries in [
+            vec![("_id", Value::Int(7)), ("_type", text("user"))],
+            vec![("_id", text("7")), ("_type", text("user"))],
+            vec![("_id", Value::Int(7)), ("_labels", labels())],
+            vec![("vid", Value::Int(7)), ("_labels", labels())],
+            vec![("_vid", text("7")), ("_labels", labels())],
+            vec![("_vid", text("Vid(7)")), ("_labels", labels())],
+            vec![("_vid", Value::Int(7)), ("_labels", text("A"))],
+            vec![("eid", Value::Int(1)), ("edge_type", text("ROAD"))],
+            vec![
+                ("eid", Value::Int(1)),
+                ("src", Value::Int(2)),
+                ("dst", Value::Int(3)),
+            ],
+            vec![
+                ("_id", Value::Int(1)),
+                ("src", Value::Int(2)),
+                ("dst", Value::Int(3)),
+            ],
+            vec![
+                ("_id", text("7")),
+                ("_labels", labels()),
+                ("properties", properties()),
+            ],
+            vec![
+                ("_id", Value::Int(1)),
+                ("_type", text("R")),
+                ("_src", Value::Int(2)),
+                ("_dst", Value::Int(3)),
+                ("properties", properties()),
+            ],
+            // No identity at all, only a key an entity also has.
+            vec![("edge_type", text("x")), ("a", Value::Int(1))],
+            vec![("_type", text("x")), ("a", Value::Int(1))],
+            vec![("src", Value::Int(1)), ("dst", Value::Int(2))],
+        ] {
+            let entries = map(&entries);
+            let value = Value::Map(entries.clone());
+            let mut keys: Vec<String> = entries.keys().cloned().collect();
+            keys.sort();
+            if entity_ref_from_map(&entries).is_some() {
+                wrong.push(format!("an entity: {entries:?}"));
+            }
+            if is_serialised_entity_map(&entries) {
+                wrong.push(format!("a serialised entity: {entries:?}"));
+            }
+            if value.edge_type_ref().is_some() || value.edge_endpoints().is_some() {
+                wrong.push(format!("has a type or endpoints: {entries:?}"));
+            }
+            if value.property_names() != Some(keys) {
+                wrong.push(format!("keys {:?}: {entries:?}", value.property_names()));
+            }
+            if !matches!(value.canonical_entity(), Value::Map(kept) if kept.len() == entries.len())
+            {
+                wrong.push(format!("changed by canonical_entity: {entries:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+    }
+
+    /// Every map the engine makes of a node or a relationship is recognized.
+    #[test]
+    fn a_map_the_engine_makes_is_the_entity() {
+        let vertex = Some(EntityRef::Vertex(Vid::from(7)));
+        let edge = Some(EntityRef::Edge(Eid::from(7)));
+        for (entries, want) in [
+            (
+                vec![("_vid", Value::Int(7)), ("_labels", Value::List(vec![]))],
+                vertex,
+            ),
+            (
+                vec![
+                    ("_vid", Value::Int(7)),
+                    ("_labels", Value::List(vec![text("A")])),
+                    ("name", text("n")),
+                ],
+                vertex,
+            ),
+            (
+                vec![
+                    ("_eid", Value::Int(7)),
+                    ("_type", text("R")),
+                    ("_src", Value::Int(1)),
+                    ("_dst", Value::Int(2)),
+                ],
+                edge,
+            ),
+            (
+                vec![
+                    ("_eid", Value::Int(7)),
+                    ("_type_name", text("R")),
+                    ("_src", Value::Int(1)),
+                    ("_dst", Value::Int(2)),
+                ],
+                edge,
+            ),
+            (
+                vec![
+                    ("_eid", Value::Int(7)),
+                    ("_src_vid", Value::Int(1)),
+                    ("_dst_vid", Value::Int(2)),
+                ],
+                edge,
+            ),
+            // A row whose labels were not read, and what Locy looks up.
+            (
+                vec![("_vid", Value::Int(7)), ("_labels", Value::Null)],
+                vertex,
+            ),
+            (
+                vec![
+                    ("_eid", Value::Int(7)),
+                    ("_type", text("R")),
+                    ("_src", Value::Int(1)),
+                    ("_dst", Value::Int(2)),
+                    ("_all_props", Value::Map(map(&[("w", Value::Int(1))]))),
+                ],
+                edge,
+            ),
+            // A row that carries one end only.
+            (vec![("_eid", Value::Int(7)), ("_src", Value::Int(1))], edge),
+            (
+                vec![("_eid", Value::Int(7)), ("_type", Value::Int(3))],
+                edge,
+            ),
+        ] {
+            assert_eq!(entity_ref_from_map(&map(&entries)), want, "{entries:?}");
+        }
+        // What a parameter keeps of an element.
+        let node = Value::Node(Node {
+            vid: Vid::from(7),
+            labels: vec!["A".into()],
+            properties: HashMap::new(),
+        });
+        let relationship = Value::Edge(Edge {
+            eid: Eid::from(7),
+            edge_type: "R".into(),
+            src: Vid::from(1),
+            dst: Vid::from(2),
+            properties: HashMap::new(),
+        });
+        assert_eq!(node.detached().entity_ref(), vertex);
+        assert_eq!(relationship.detached().entity_ref(), edge);
+        // An id with the sign bit set belongs to a virtual node.
+        let ephemeral = map(&[
+            ("_vid", Value::Int(i64::MIN)),
+            ("_labels", Value::List(vec![])),
+        ]);
+        assert_eq!(
+            entity_ref_from_map(&ephemeral),
+            Some(EntityRef::Vertex(Vid::from(1_u64 << 63)))
+        );
     }
 }

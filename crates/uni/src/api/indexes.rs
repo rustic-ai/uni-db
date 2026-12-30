@@ -76,12 +76,7 @@ impl Indexes<'_> {
         // Like a background build, it must not straddle a snapshot
         // restore, which waits for it and then rewinds.
         let _permit = self.inner.storage.index_build_permit().await;
-        let idx_mgr = uni_store::storage::IndexManager::new(
-            self.inner.storage.base_path(),
-            self.inner.schema.clone(),
-        )
-        .with_backend(self.inner.storage.head_backend_arc())
-        .with_read_cut(std::sync::Arc::clone(self.inner.storage.read_cut()));
+        let idx_mgr = self.inner.storage.rebuild_index_manager();
         let failed = idx_mgr
             .rebuild_indexes_for_label_kinds(
                 label,

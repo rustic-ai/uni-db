@@ -207,3 +207,41 @@ async fn default_hop_bound_truncation_is_reported_for_schemaless_edges() -> Resu
     }
     Ok(())
 }
+
+/// A Locy rule has the same bound, and its result tells of it.
+#[tokio::test]
+async fn default_hop_bound_truncation_is_reported_for_a_rule() -> Result<()> {
+    let db = chain(150).await?;
+    for (bound, want, told) in [("*", 100, true), ("*1..140", 140, false)] {
+        let program =
+            format!("CREATE RULE far AS MATCH (a:N {{uid: 'n0'}})-[:R{bound}]->(b:N) YIELD KEY b");
+        let result = db.session().locy(&program).await?;
+        assert_eq!(result.derived_rules().await?["far"].len(), want, "{bound}");
+        let notices = result.notices();
+        assert_eq!(
+            notices.iter().any(|n| n.contains("upper bound")),
+            told,
+            "{bound}: {notices:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Three steps repeat 33 times by default, 99 hops: a cut like that at 100.
+#[tokio::test]
+async fn default_bound_of_a_quantified_path_is_reported() -> Result<()> {
+    let db = chain(150).await?;
+    for (quantifier, want, told) in [("+", 99i64, true), ("{1,40}", 120, false)] {
+        let query = format!(
+            "MATCH p = (a:N {{uid: 'n0'}})\
+             ((w)-[:R]->(x)-[:R]->(y)-[:R]->(z)){quantifier}(b:N) \
+             RETURN max(length(p)) AS deepest"
+        );
+        let result = db.session().query(&query).await?;
+        let deepest: i64 = result.rows()[0].get("deepest")?;
+        assert_eq!(deepest, want, "{quantifier}");
+        let warnings = result.warnings();
+        assert_eq!(!warnings.is_empty(), told, "{quantifier}: {warnings:?}");
+    }
+    Ok(())
+}

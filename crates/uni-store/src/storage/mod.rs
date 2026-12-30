@@ -32,7 +32,10 @@ pub mod muvera_index;
 pub mod property_builder;
 pub mod property_change;
 pub mod read_cut;
+#[cfg(feature = "lance-backend")]
+mod repairs;
 pub mod resilient_store;
+mod row_standing;
 pub mod schema_evolution;
 pub mod shadow_csr;
 #[cfg(feature = "lance-backend")]

@@ -21,14 +21,14 @@ Lance integration, LSM design, and the L0/L1/L2 layer architecture.
 <div class="feature-card">
 
 ### [Query Planning](query-planning.md)
-Planner internals, optimization passes, and physical plan generation.
+Planner internals, predicate placement, and physical plan generation.
 
 </div>
 
 <div class="feature-card">
 
 ### [Query Rewriting](query-rewriting.md)
-Function-to-predicate transformations, rewrite rules, and predicate pushdown optimization.
+Function-to-predicate transformations and rewrite rules.
 
 </div>
 
@@ -56,7 +56,7 @@ Uni's internals are organized into four major subsystems:
 
 1. **Parser** — Cypher syntax to AST (a pest PEG grammar: `crates/uni-cypher/src/grammar/cypher.pest`)
 2. **Rewriter** — Function-to-predicate transformations (compile-time)
-3. **Planner** — Logical plan with optimization passes
+3. **Planner** — Logical plan, then a DataFusion physical plan
 4. **Executor** — Vectorized physical operators
 
 ### Runtime
@@ -81,11 +81,19 @@ Uni's internals are organized into four major subsystems:
 
 | Decision | Rationale |
 |----------|-----------|
-| Vectorized execution | 100-500x faster than row-at-a-time |
+| Vectorized execution | One operator call per batch, loops over typed columns |
 | Lance for storage | Native vector indexes + versioning |
 | SimpleGraph for in-memory | Fast graph algorithms in Rust |
 | Commit-time serialization | Private L0 buffers per transaction, lock only at commit |
-| Query rewriting | Compile-time optimization for predicate pushdown |
+| Query rewriting | Functions become ordinary comparisons |
+
+## More in the Black Book
+
+[The Uni Black Book](https://github.com/rustic-ai/uni-db/blob/main/docs/UNI_BLACK_BOOK.md) is the full internals reference. It covers what has no page here:
+
+- [Transactions, sessions and concurrency](https://github.com/rustic-ai/uni-db/blob/main/docs/UNI_BLACK_BOOK.md#part-xi-transactions-sessions--concurrency): commit, conflict detection, row locks
+- [Forks](https://github.com/rustic-ai/uni-db/blob/main/docs/UNI_BLACK_BOOK.md#part-xvi-forks): branches, diff and promote
+- [Plugin framework](https://github.com/rustic-ai/uni-db/blob/main/docs/UNI_BLACK_BOOK.md#part-xvii-plugin-framework): registry, loaders, capabilities
 
 ## Next Steps
 

@@ -1385,7 +1385,8 @@ fn budget_bounds_readonly_reduce_and_l1diff_loops() {
 
     // And l1_diff is metered too (the per-iteration convergence test).
     let mut s2 = AlgoSession::new(12, WorkBudget::new(50), Arena::new(1 << 20, 4_096));
-    let g2 = s2.bind_graph(Arc::new(build_projection(&nodes, &edges, false, false)));
+    // `Direction::In` reads the reverse adjacency.
+    let g2 = s2.bind_graph(Arc::new(build_projection(&nodes, &edges, false, true)));
     let a = s2.degrees(g2, Direction::Out).unwrap();
     let b = s2.degrees(g2, Direction::In).unwrap();
     let mut hit2 = false;
@@ -1396,6 +1397,28 @@ fn budget_bounds_readonly_reduce_and_l1diff_loops() {
         }
     }
     assert!(hit2, "an unbounded l1_diff loop must exhaust the budget");
+}
+
+/// The in-edges of a projection built without its reverse side are unknown, not
+/// none; those of a graph without an edge are none.
+#[test]
+fn in_edges_are_refused_only_where_they_were_not_built() {
+    let edge = [(0, 1, 1.0)];
+    for edges in [&edge[..], &[]] {
+        for dir in [Direction::In, Direction::Both] {
+            let (mut s, g) = session_with(build_projection(&[0, 1], edges, false, false));
+            let err = s
+                .degrees(g, dir)
+                .expect_err("built without the reverse side");
+            assert!(err.message.contains("includeReverse"), "{err}");
+
+            let (mut s, g) = session_with(build_projection(&[0, 1], edges, false, true));
+            let degrees = s.degrees(g, dir).expect("built with the reverse side");
+            let sum: f64 = read_tensor(&s, degrees).iter().sum();
+            let ends = if dir == Direction::Both { 2 } else { 1 };
+            assert_eq!(sum, (ends * edges.len()) as f64, "{dir:?}");
+        }
+    }
 }
 
 #[test]

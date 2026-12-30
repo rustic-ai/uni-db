@@ -43,6 +43,7 @@ Uni stores data in Lance tables on local disk or in an object store: Amazon S3 a
     ```
 
 === "Python"
+    <!-- doc-run: skip reason="needs an object store" -->
     ```python
     import uni_db
 
@@ -135,6 +136,7 @@ Nothing a store writes leaves its prefix, so several stores can share a bucket. 
     ```
 
 === "Python"
+    <!-- doc-run: skip reason="needs an object store" -->
     ```python
     db = (
         uni_db.UniBuilder.open("./local-wal")
@@ -145,6 +147,24 @@ Nothing a store writes leaves its prefix, so several stores can share a bucket. 
 
 The WAL and ID allocator live in the local directory, and everything else lives in the object store, forks included (a fork's WAL is remote). Configure the remote side as for a remote-only store. In Python, `hybrid`'s first argument must be the path the builder was opened at.
 
+To try hybrid mode without a cloud account, give a directory as the remote side:
+
+```python
+from pathlib import Path
+
+import uni_db
+
+remote = (Path.cwd() / "remote").as_uri()  # file:///.../remote
+db = uni_db.UniBuilder.open("./local-wal").hybrid("./local-wal", remote).build()
+with db.session().tx() as tx:
+    tx.execute("CREATE (:Note {text: 'kept in the remote'})")
+    tx.commit()
+db.shutdown()  # flushes, so the remote holds the commit
+
+copy = uni_db.UniBuilder.open(remote).read_only().build()
+print(copy.session().query("MATCH (n:Note) RETURN n.text AS text"))
+```
+
 A hybrid store has **one host at a time**: the one holding its lease. Hybrid mode trades the object store's latency on each commit for a window in which recent commits exist only on that host.
 
 - **Commits** are durable once written to the local WAL. They reach the object store at the next flush: by default within 5 seconds, or after 10,000 mutations (`auto_flush_interval`, `auto_flush_threshold`). Until then they exist only on that host.
@@ -153,7 +173,7 @@ A hybrid store has **one host at a time**: the one holding its lease. Hybrid mod
 - **Losing the local directory** loses the unflushed commits and nothing else. The store reopens from the object store with a fresh directory, and ID allocation resumes above every ID in use.
 - **A host that comes back after another took over** holds a WAL that no longer describes the store. That happens when it crashed (its lease then lapsed) or was dropped without `shutdown()`, with unflushed commits, and another host opened the store meanwhile. Its commits were made against a state the store has moved on from, so they are not replayed: the open fails with `StaleWal`, which names the WAL and how many segments hold commits. Open with `set_aside_stale_wal()` to move those segments to `wal_set_aside/` in the local directory, never deleted, and open the store as the object store has it. A read-only open ignores such a WAL.
 
-The store knows whose WAL it follows: each local directory's WAL carries an id (`wal_id.json`), and each writable open records its WAL's id in the object store (`catalog/wal_claim.json`) before its first commit, whether or not the store has ever been flushed. A store opened before this release has no record; its first open replays the local WAL as before and records it. The record also names the local directory by its inode, so a file-level copy of the directory (an `rsync` or `cp` to a standby) is treated as another writer's WAL even though it carries the same id: move a hybrid directory to another host only after a clean `shutdown()`. A block-level copy (a cloned VM disk or a volume snapshot) keeps the inode and is not detected, and neither is a copy of a directory that is a volume's root onto another volume (roots share an inode number; keep the hybrid directory in a subdirectory of the mount, and the open warns if it is not). Never run two hosts from copies of one hybrid directory.
+The store knows whose WAL it follows: each local directory's WAL carries an id (`wal_id.json`), and each writable open records its WAL's id in the object store (`catalog/wal_claim.json`) before its first commit, whether or not the store has ever been flushed. A store last opened before 6.0 has no record; its first open replays the local WAL as before and records it. The record also names the local directory by its inode, so a file-level copy of the directory (an `rsync` or `cp` to a standby) is treated as another writer's WAL even though it carries the same id: move a hybrid directory to another host only after a clean `shutdown()`. A block-level copy (a cloned VM disk or a volume snapshot) keeps the inode and is not detected, and neither is a copy of a directory that is a volume's root onto another volume (roots share an inode number; keep the hybrid directory in a subdirectory of the mount, and the open warns if it is not). Never run two hosts from copies of one hybrid directory.
 
 ## Concurrency
 
@@ -201,3 +221,5 @@ Compaction, index builds and schema widening are visible to the handle that made
 ## When To Use
 
 Use hybrid or object-store mode when local disk is limited, or when you need cloud-backed durability and easy backups.
+
+See also [Operations](../guides/operations.md) for backups, disk space and moving a store.

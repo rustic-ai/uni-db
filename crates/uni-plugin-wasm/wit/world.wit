@@ -11,9 +11,9 @@
 //   - Arrow IPC bytes as the columnar wire format. The IPC payload
 //     itself is opaque to WIT — we ship `list<u8>` across the boundary.
 //
-// M6b scope (the M6 closure): scalar, aggregate, procedure.
-// The remaining surfaces (storage/index/algo/hook/connector/...)
-// follow in later milestones as their host-side traits stabilize.
+// The worlds are `scalar-plugin`, `aggregate-plugin`, `procedure-plugin` and
+// `algorithm-plugin`. The other surfaces (storage, index, hook, connector, ...)
+// have none.
 
 package uni:plugin@0.1.0;
 
@@ -33,12 +33,10 @@ interface types {
 /// Always-available host imports.
 ///
 /// `host-log` is the only universally-allowed host call. Other host
-/// functions (filesystem, network, KMS, …) live in capability-gated
-/// interfaces under `uni:plugin/host-fs`, `uni:plugin/host-net`, etc.
-/// Those interfaces are NOT declared here — the proposal calls for
-/// them to be added to the Linker by the host only when the matching
-/// capability has been granted, so a plugin that imports an absent
-/// interface fails at link time.
+/// functions live in interfaces of their own, which the host adds to the
+/// Linker only when the matching capability has been granted, so a plugin
+/// that imports one without the grant fails at link time. Those declared
+/// below are `host-net`, `host-graph` and `host-arena`.
 interface host-log {
     log: func(level: string, message: string);
 }

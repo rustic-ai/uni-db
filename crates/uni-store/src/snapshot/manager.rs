@@ -3,8 +3,8 @@
 
 use crate::storage::property_change::PropertyChangeIntent;
 use crate::store_utils::{
-    DEFAULT_TIMEOUT, get_with_timeout, is_not_found, list_with_timeout, put_opts_with_timeout,
-    put_with_timeout,
+    DEFAULT_TIMEOUT, explained, get_with_timeout, is_not_found, list_with_timeout, parse_stored,
+    put_opts_with_timeout, put_with_timeout,
 };
 use anyhow::Result;
 use bytes::Bytes;
@@ -18,6 +18,7 @@ use tracing::instrument;
 use uni_common::core::fork::ForkId;
 use uni_common::core::schema::{IndexDefinition, Schema};
 use uni_common::core::snapshot::SnapshotManifest;
+use uni_common::core::stored::DamagedFile;
 
 /// The physical state an explicit snapshot rewinds the store to.
 ///
@@ -103,6 +104,8 @@ pub struct SnapshotManager {
     /// moves to it. Each entry also names the published manifest it was
     /// stamped on.
     stamped: parking_lot::Mutex<HashMap<String, Stamp>>,
+    /// The directory of a store on a local filesystem.
+    local_root: std::sync::OnceLock<std::path::PathBuf>,
 }
 
 /// The published manifest a cut was stamped on, and the cut.
@@ -133,6 +136,7 @@ impl SnapshotManager {
             read_cut: std::sync::OnceLock::new(),
             unconfirmed: parking_lot::Mutex::new(HashMap::new()),
             stamped: parking_lot::Mutex::new(HashMap::new()),
+            local_root: std::sync::OnceLock::new(),
         }
     }
 
@@ -318,6 +322,7 @@ impl SnapshotManager {
             read_cut: std::sync::OnceLock::new(),
             unconfirmed: parking_lot::Mutex::new(HashMap::new()),
             stamped: parking_lot::Mutex::new(HashMap::new()),
+            local_root: std::sync::OnceLock::new(),
         }
     }
 
@@ -396,11 +401,10 @@ impl SnapshotManager {
                 stamped.tables = tables.clone();
             }
             stamped.writer_features = uni_common::core::schema::current_writer_features();
-            if !uni_common::core::schema::content_uids_leave_out_nulls(&manifest.writer_features) {
-                stamped.writer_features.retain(|f| {
-                    f != uni_common::core::schema::WRITER_FEATURE_CONTENT_UIDS_WITHOUT_NULLS
-                });
-            }
+            uni_common::core::schema::StoreMark::retain_those_in(
+                &mut stamped.writer_features,
+                &manifest.writer_features,
+            );
             if let Some((v, e)) = marks {
                 stamped.next_vid = Some(stamped.next_vid.unwrap_or(0).max(v));
                 stamped.next_eid = Some(stamped.next_eid.unwrap_or(0).max(e));
@@ -467,10 +471,7 @@ impl SnapshotManager {
 
     async fn load_snapshot_at(&self, path: &ObjectStorePath) -> Result<SnapshotManifest> {
         let result = get_with_timeout(&self.store, path, DEFAULT_TIMEOUT).await?;
-        let bytes = result.bytes().await?;
-        let content = String::from_utf8(bytes.to_vec())?;
-        let manifest: SnapshotManifest = serde_json::from_str(&content)?;
-        Ok(manifest)
+        parse_stored(path, &result.bytes().await?)
     }
 
     pub async fn list_snapshots(&self) -> Result<Vec<String>> {
@@ -491,6 +492,33 @@ impl SnapshotManager {
             }
         }
         Ok(ids)
+    }
+
+    /// The manifests of [`Self::list_snapshots`] that can be parsed.
+    ///
+    /// A damaged one is left out with a warning in the log: one bad file must
+    /// not hide the others.
+    ///
+    /// # Errors
+    ///
+    /// The listing failed, or the read of a manifest: that one may be sound,
+    /// and must not be missing without a word.
+    pub async fn sound_snapshots(&self) -> Result<Vec<SnapshotManifest>> {
+        let mut manifests = Vec::new();
+        for id in self.list_snapshots().await? {
+            match self.load_snapshot_if_present(&id).await {
+                Ok(Some(manifest)) => manifests.push(manifest),
+                // Deleted since the listing.
+                Ok(None) => {}
+                Err(e) if e.is::<DamagedFile>() => tracing::warn!(
+                    snapshot_id = %id,
+                    error = %e,
+                    "a snapshot is not listed: its manifest is damaged"
+                ),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(manifests)
     }
 
     /// Check if any snapshot manifests exist (for detecting database with lost manifest pointer).
@@ -515,12 +543,14 @@ impl SnapshotManager {
                     }
                 }
                 let bytes = result.bytes().await.map_err(anyhow::Error::from)?;
-                let snapshot_id = String::from_utf8(bytes.to_vec())?;
-                let snapshot_id = snapshot_id.trim();
+                let snapshot_id = snapshot_id_in(&latest_path, &bytes)?;
                 if snapshot_id.is_empty() {
                     return Ok(None);
                 }
-                Ok(Some(self.load_snapshot(snapshot_id).await?))
+                match self.load_snapshot(snapshot_id).await {
+                    Ok(manifest) => Ok(Some(manifest)),
+                    Err(e) => Err(self.latest_unusable(&latest_path, snapshot_id, e).await),
+                }
             }
             Err(e) if is_not_found(&e) => {
                 let mut held = self.latest_version.lock();
@@ -531,6 +561,99 @@ impl SnapshotManager {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// The error for a `latest` whose manifest cannot be loaded.
+    ///
+    /// Nothing falls back to an older manifest: the log may already have been
+    /// cut behind the one `latest` names, so what is missing would be missing
+    /// without a sign. The error names the manifests that can be read, for the
+    /// owner to decide.
+    async fn latest_unusable(
+        &self,
+        latest_path: &ObjectStorePath,
+        snapshot_id: &str,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        const SHOWN: usize = 5;
+        let mut readable = Vec::new();
+        match self.list_snapshots().await {
+            Ok(ids) => {
+                for id in ids {
+                    if let Ok(manifest) = self.load_snapshot(&id).await {
+                        readable.push(manifest);
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "could not list the manifests"),
+        }
+        readable.sort_by_key(|m| std::cmp::Reverse((m.version_high_water_mark, m.created_at)));
+        let named: Vec<String> = readable
+            .iter()
+            .take(SHOWN)
+            .map(|m| format!("{} (of {})", m.snapshot_id, m.created_at.to_rfc3339()))
+            .collect();
+        let others = if named.is_empty() {
+            "No manifest can be read".to_owned()
+        } else {
+            format!(
+                "The newest manifests that can be read: {}",
+                named.join(", ")
+            )
+        };
+        explained(
+            &format!(
+                "`{latest_path}` names the manifest `{}`, which cannot be loaded. {others}. \
+                 Restore the store's files from a backup; the reason",
+                self.manifest_path(snapshot_id)
+            ),
+            error,
+        )
+    }
+
+    /// The newest manifest of this manager's own, by its version mark.
+    ///
+    /// What an open resumes from when `latest` is missing or empty: the
+    /// manifest of a flush is written once its tables are.
+    ///
+    /// # Errors
+    ///
+    /// The manifests could not be listed, or one of them not read.
+    pub async fn newest_snapshot(&self) -> Result<Option<SnapshotManifest>> {
+        let mut newest: Option<SnapshotManifest> = None;
+        let key = |m: &SnapshotManifest| (m.version_high_water_mark, m.created_at);
+        // Snapshot ids are random, so the last one listed is not the newest.
+        for id in self.list_snapshots().await? {
+            let manifest = self.load_snapshot(&id).await?;
+            if newest.as_ref().is_none_or(|n| key(&manifest) > key(n)) {
+                newest = Some(manifest);
+            }
+        }
+        Ok(newest)
+    }
+
+    /// Records the store's local directory, whose files a publish syncs. Never
+    /// called for a remote store, which makes a `put` durable itself.
+    pub fn set_local_root(&self, root: std::path::PathBuf) {
+        let _ = self.local_root.set(root);
+    }
+
+    /// Makes the manifest of `snapshot_id` durable, before `latest` names it.
+    ///
+    /// The order in which a file system writes two files back is its own: after
+    /// a power loss `latest` could name a manifest that was still empty.
+    async fn sync_manifest(&self, snapshot_id: &str) -> Result<()> {
+        let Some(root) = self.local_root.get() else {
+            return Ok(());
+        };
+        let path = local_prefix(root, self.fork_id.as_ref())
+            .join("manifests")
+            .join(format!("{snapshot_id}.json"));
+        let shown = path.display().to_string();
+        tokio::task::spawn_blocking(move || crate::runtime::wal::sync_file_and_parent(&path))
+            .await
+            .map_err(|e| anyhow::anyhow!("sync of `{shown}`: the task failed: {e}"))?
+            .map_err(|e| anyhow::Error::new(e).context(format!("could not sync `{shown}`")))
     }
 
     #[instrument(skip(self), level = "info")]
@@ -553,6 +676,19 @@ impl SnapshotManager {
     /// # Errors
     /// A read or write failed, or the fence is tripped.
     pub async fn publish_successor(&self) -> Result<Option<String>> {
+        self.publish_marked(&[]).await
+    }
+
+    /// [`Self::publish_successor`] of a finished repair: the successor has
+    /// `marks` as well. Everything the repair wrote is durable, and is loose or
+    /// published already.
+    ///
+    /// # Errors
+    /// As for [`Self::publish_successor`].
+    pub async fn publish_marked(
+        &self,
+        marks: &[uni_common::core::schema::StoreMark],
+    ) -> Result<Option<String>> {
         self.check_fence()?;
         let _publishing = self.publish.lock().await;
         let Some(mut manifest) = self.load_latest_snapshot().await? else {
@@ -562,6 +698,9 @@ impl SnapshotManager {
         manifest.snapshot_id = uuid::Uuid::new_v4().to_string();
         manifest.name = None;
         manifest.created_at = chrono::Utc::now();
+        for mark in marks {
+            mark.add_to(&mut manifest.writer_features);
+        }
         self.save_snapshot(&manifest).await?;
         self.set_latest_locked(&manifest.snapshot_id).await?;
         Ok(Some(manifest.snapshot_id))
@@ -569,6 +708,7 @@ impl SnapshotManager {
 
     async fn set_latest_locked(&self, snapshot_id: &str) -> Result<()> {
         self.restamp_if_stale(snapshot_id).await?;
+        self.sync_manifest(snapshot_id).await?;
         let path = self.latest_ptr_path();
         // A manager that never read the pointer learns where it stands first.
         let expected = {
@@ -604,11 +744,7 @@ impl SnapshotManager {
     pub async fn load_named_snapshots(&self) -> Result<HashMap<String, String>> {
         let path = self.named_snapshots_path();
         match get_with_timeout(&self.store, &path, DEFAULT_TIMEOUT).await {
-            Ok(result) => {
-                let bytes = result.bytes().await?;
-                let content = String::from_utf8(bytes.to_vec())?;
-                Ok(serde_json::from_str(&content)?)
-            }
+            Ok(result) => parse_stored(&path, &result.bytes().await?),
             // Only a genuine NotFound (no named-snapshots file yet) yields an
             // empty map. A transient/IO error must propagate: `save_named_snapshot`
             // does a read-modify-write over this map, so collapsing it to `{}`
@@ -629,7 +765,7 @@ impl SnapshotManager {
                     version: result.meta.version.clone(),
                 });
                 let bytes = result.bytes().await?;
-                Ok((serde_json::from_slice(&bytes)?, version))
+                Ok((parse_stored(&path, &bytes)?, version))
             }
             Err(e) if is_not_found(&e) => Ok((HashMap::new(), Expected::Absent)),
             Err(e) => Err(e),
@@ -771,8 +907,8 @@ impl SnapshotManager {
         match get_with_timeout(&self.store, &self.latest_ptr_path(), DEFAULT_TIMEOUT).await {
             Ok(result) => {
                 let bytes = result.bytes().await.map_err(anyhow::Error::from)?;
-                let id = String::from_utf8(bytes.to_vec())?.trim().to_string();
-                Ok((!id.is_empty()).then_some(id))
+                let id = snapshot_id_in(&self.latest_ptr_path(), &bytes)?;
+                Ok((!id.is_empty()).then(|| id.to_string()))
             }
             Err(e) if is_not_found(&e) => Ok(None),
             Err(e) => Err(e),
@@ -901,7 +1037,7 @@ impl SnapshotManager {
         match get_with_timeout(&self.store, path, DEFAULT_TIMEOUT).await {
             Ok(result) => {
                 let bytes = result.bytes().await?;
-                Ok(Some(serde_json::from_slice(&bytes)?))
+                Ok(Some(parse_stored(path, &bytes)?))
             }
             Err(e) if is_not_found(&e) => Ok(None),
             Err(e) => Err(e),
@@ -931,6 +1067,22 @@ impl SnapshotManager {
     }
 }
 
+/// The id in `bytes`, the content of the pointer `path`; empty if it holds
+/// none.
+fn snapshot_id_in<'a>(path: &ObjectStorePath, bytes: &'a [u8]) -> Result<&'a str> {
+    std::str::from_utf8(bytes)
+        .map(str::trim)
+        .map_err(|e| anyhow::anyhow!("the store's file `{path}` holds no snapshot id: {e}"))
+}
+
+/// [`SnapshotManager::catalog_prefix`] as a directory below `root`.
+fn local_prefix(root: &std::path::Path, fork_id: Option<&ForkId>) -> std::path::PathBuf {
+    match fork_id {
+        Some(id) => root.join("catalog").join("forks").join(id.to_string()),
+        None => root.join("catalog"),
+    }
+}
+
 /// Make a just-published snapshot durable on local-filesystem stores by
 /// fsync'ing the manifest body and the `catalog/latest` pointer (and their
 /// parent directories) BEFORE the WAL — the only other durable copy of this
@@ -957,10 +1109,7 @@ pub fn fsync_snapshot_pointer(
     // Mirror `SnapshotManager::catalog_prefix`: forks live under
     // `catalog/forks/{fork_id}/` so the barrier fsyncs the fork's own
     // manifest + pointer, not the (nonexistent) global paths (review C1).
-    let prefix = match fork_id {
-        Some(id) => root.join("catalog").join("forks").join(id.to_string()),
-        None => root.join("catalog"),
-    };
+    let prefix = local_prefix(root, fork_id);
     let manifest = prefix.join("manifests").join(format!("{snapshot_id}.json"));
     let latest = prefix.join("latest");
     crate::runtime::wal::sync_file_and_parent(&manifest)?;

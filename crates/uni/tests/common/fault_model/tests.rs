@@ -6,7 +6,7 @@
 // Rust guideline compliant
 
 use super::driver::{RunReport, minimize, print_coverage, run_ops, run_seed};
-use super::ops::{FpAction, Mode, Op, Side, WalDir, generate};
+use super::ops::{FpAction, Mode, Op, RELABELS, Side, WalDir, generate};
 
 fn env_u64(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|v| {
@@ -191,6 +191,7 @@ fn pr_trace_create_label_ghost() {
 /// `FAULT_MODEL_SEED` (default: from the clock, printed), `FAULT_MODEL_RUNS`
 /// (default 20) and `FAULT_MODEL_STEPS` (default 200). Every run's report is
 /// printed with its seed, so a failure replays with `replay_fault_model`.
+/// Every second run has [`RELABELS`], and so draws relabels too.
 #[test]
 #[ignore = "nightly: long randomized fault-model runs (nightly.yml fault-model lane)"]
 fn soak_nightly() {
@@ -204,7 +205,12 @@ fn soak_nightly() {
     let steps = env_u64("FAULT_MODEL_STEPS").unwrap_or(200) as usize;
     println!("fault model soak: base seed {base:#x}, {runs} runs x {steps} steps");
     let reports: Vec<RunReport> = (0..runs)
-        .map(|i| run_seed(base.wrapping_add(i), steps))
+        .map(|i| {
+            // The first run keeps the bit as given, so one printed seed
+            // replays with `FAULT_MODEL_RUNS=1`.
+            let relabels = if i % 2 == 1 { RELABELS } else { 0 };
+            run_seed(base.wrapping_add(i) ^ relabels, steps)
+        })
         .collect();
     let mut failed = Vec::new();
     for r in &reports {
@@ -462,4 +468,125 @@ fn pr_trace_open_with_wal_path_a_regular_file_is_refused() {
             "{mode:?} open (WAL path a regular file: {corrupt}) succeeded without the acknowledged row"
         );
     }
+}
+
+/// `Relabel` of the row with `k` from `A` to `B`.
+fn a_to_b(side: Side, k: i64, v: Option<i64>) -> Op {
+    Op::Relabel {
+        side,
+        label: "A".into(),
+        k,
+        to: "B".into(),
+        v,
+    }
+}
+
+/// Two rows of `A`, flushed, with `A` and `B` declared.
+fn two_rows_of_a() -> Vec<Op> {
+    let declare = |label: &str| Op::CreateLabel {
+        label: label.into(),
+        valid: true,
+    };
+    vec![
+        Op::Reopen(Mode::ReadWrite),
+        declare("A"),
+        declare("B"),
+        ia(1),
+        ia(2),
+        Op::Flush {
+            side: Side::Primary,
+        },
+    ]
+}
+
+/// A move and a property write in one flush window: the flush left the row live
+/// under the old label, there and after a compaction and a reopen.
+#[test]
+fn pr_trace_relabel_with_a_property_write() {
+    let mut ops = two_rows_of_a();
+    ops.extend([
+        a_to_b(Side::Primary, 1, Some(9)),
+        Op::Query,
+        Op::Flush {
+            side: Side::Primary,
+        },
+        Op::Query,
+        Op::Compact { label: "A".into() },
+        Op::Query,
+        Op::Crash,
+        Op::Reopen(Mode::ReadWrite),
+        Op::Shutdown,
+        Op::Reopen(Mode::ReadOnly),
+        Op::Shutdown,
+    ]);
+    trace(ops);
+}
+
+/// The same, flushed after the log was replayed.
+#[test]
+fn pr_trace_relabel_with_a_property_write_replayed() {
+    let mut ops = two_rows_of_a();
+    ops.extend([
+        a_to_b(Side::Primary, 1, Some(9)),
+        Op::Crash,
+        Op::Reopen(Mode::ReadWrite),
+        Op::Flush {
+            side: Side::Primary,
+        },
+        Op::Query,
+        Op::Shutdown,
+    ]);
+    trace(ops);
+}
+
+/// The same on a fork, over a row it inherited.
+#[test]
+fn pr_trace_relabel_with_a_property_write_on_a_fork() {
+    let mut ops = two_rows_of_a();
+    ops.extend([
+        Op::ForkCreate { fork: 0 },
+        a_to_b(Side::Fork(0), 1, Some(9)),
+        Op::Query,
+        Op::Flush {
+            side: Side::Fork(0),
+        },
+        Op::Query,
+        Op::Shutdown,
+        Op::Reopen(Mode::ReadWrite),
+        Op::Shutdown,
+    ]);
+    trace(ops);
+}
+
+/// The control: a move alone, there and back, in windows of their own.
+#[test]
+fn pr_trace_relabel_alone() {
+    let flush = || Op::Flush {
+        side: Side::Primary,
+    };
+    let mut ops = two_rows_of_a();
+    ops.extend([
+        a_to_b(Side::Primary, 1, None),
+        flush(),
+        Op::Query,
+        Op::Relabel {
+            side: Side::Primary,
+            label: "B".into(),
+            k: 1,
+            to: "A".into(),
+            v: None,
+        },
+        flush(),
+        Op::Query,
+        Op::Shutdown,
+        Op::Reopen(Mode::ReadWrite),
+        Op::Shutdown,
+    ]);
+    trace(ops);
+}
+
+/// A run with relabels among writes, DDL, forks, failpoints and crashes.
+#[test]
+fn pr_seed_relabels() {
+    pr_seed(RELABELS | 4000, 45);
 }

@@ -4,7 +4,7 @@
 [![Documentation](https://docs.rs/uni-db/badge.svg)](https://docs.rs/uni-db)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 
-**Uni** is an embedded, multimodal database that combines **Property Graph** (OpenCypher), **Vector Search**, and **Columnar Storage** (Lance) into a single engine. It is designed for high-performance, local-first applications with object storage durability (S3/GCS).
+**Uni** is an embedded, multimodal database that combines **Property Graph** (OpenCypher), **Vector Search**, and **Columnar Storage** (Lance) into a single engine. It is designed for high-performance, local-first applications with object storage durability (S3/GCS/Azure).
 
 Part of [The Rustic Initiative](https://www.rustic.ai) by [Dragonscale Industries Inc.](https://www.dragonscale.ai)
 
@@ -14,17 +14,17 @@ Part of [The Rustic Initiative](https://www.rustic.ai) by [Dragonscale Industrie
 - **Multimodal**: Graph + Vector + Columnar in one engine.
 - **OpenCypher**: Execute complex graph pattern matching queries.
 - **Vector Search**: Native support for vector embeddings and KNN search.
-- **Hybrid Storage**: Fast local WAL/ID allocation with bulk data + catalog metadata in S3/GCS.
+- **Hybrid Storage**: Fast local WAL/ID allocation with bulk data + catalog metadata in S3/GCS/Azure.
 - **Graph Algorithms**: Built-in PageRank, WCC, ShortestPath, and more.
 
 ## Installation
 
 Add `uni-db` to your `Cargo.toml`. The crate is published as `uni-db`; the
-library is imported as `uni_db`.
+library is imported as `uni_db`. Rust 1.97 or newer is required.
 
 ```toml
 [dependencies]
-uni-db = "3"
+uni-db = "7"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -33,7 +33,7 @@ tokio = { version = "1", features = ["full"] }
 ### 1. Open Database
 
 ```rust
-use uni_db::Uni;
+use uni_db::{DataType, IndexType, Uni, VectorAlgo, VectorIndexCfg, VectorMetric};
 
 #[tokio::main]
 async fn main() -> Result<(), uni_db::UniError> {
@@ -42,22 +42,30 @@ async fn main() -> Result<(), uni_db::UniError> {
         .build()
         .await?;
     
-    // Define Schema
+    // Define the schema. `.property()` declares a required value and
+    // `.property_nullable()` an optional one.
     db.schema()
         .label("Person")
-            .property("name", uni_db::DataType::String)
-            .property("age", uni_db::DataType::Int64)
-            .vector("embedding", 384) // Vector index
+            .property("name", DataType::String)
+            .property("age", DataType::Int64)
+            .property_nullable("embedding", DataType::Vector { dimensions: 384 })
+            .index("embedding", IndexType::Vector(VectorIndexCfg {
+                algorithm: VectorAlgo::Flat,
+                metric: VectorMetric::Cosine,
+                embedding: None,
+            }))
         .apply()
         .await?;
 
+    // The steps below go here.
     Ok(())
 }
 ```
 
-### 2. Insert Data
+`.vector("embedding", 384)` is short for a **required** vector property: every
+write to the label must then supply one.
 
-You can insert data using Cypher queries or the builder API.
+### 2. Insert Data
 
 Writes go through a transaction on a session; `Session::query` is read-only.
 
@@ -65,6 +73,16 @@ Writes go through a transaction on a session; `Session::query` is read-only.
 let session = db.session();
 let tx = session.tx().await?;
 tx.execute("CREATE (p:Person {name: 'Alice', age: 30})").await?;
+
+// Values from outside go in as parameters. `embedding` is a stand-in for the
+// output of your embedding model.
+let embedding: Vec<f32> = vec![0.1; 384];
+tx.execute_with("CREATE (p:Person {name: $name, age: $age, embedding: $embedding})")
+    .param("name", "Bob")
+    .param("age", 41)
+    .param("embedding", embedding)
+    .run()
+    .await?;
 tx.commit().await?;
 ```
 
@@ -90,14 +108,16 @@ property, query, k)`. `k` is required, and the yielded `score` increases with
 similarity.
 
 ```rust
-let results = db
-    .session()
-    .query(
+let query_vec: Vec<f32> = vec![0.1; 384];
+let session = db.session();
+let results = session
+    .query_with(
         "CALL uni.vector.query('Person', 'embedding', $q, 5) \
          YIELD node, score \
          RETURN node.name AS name, score ORDER BY score DESC",
     )
-    .bind("q", query_vec)
+    .param("q", query_vec)
+    .fetch_all()
     .await?;
 ```
 
@@ -110,28 +130,26 @@ Uni supports local filesystem and object storage (S3, GCS, Azure).
 Keep WAL and ID allocation on fast local disk (SSD), while storing bulk data and catalog metadata in S3.
 
 ```rust
-use uni_db::CloudStorageConfig;
-
 let db = Uni::open("./local_meta")
-    .remote_storage("s3://my-bucket/graph-data", CloudStorageConfig::default())
+    .hybrid("s3://my-bucket/graph-data")
     .build()
     .await?;
 ```
 
-!!! note
-    `hybrid(...)` and `cloud_config(...)` exist only on the **Python**
-    builder. The Rust builder's equivalent is `remote_storage`.
+Credentials, region and endpoint come from the environment (`AWS_*`,
+`GOOGLE_*`, `AZURE_*`); `.cloud_storage(CloudStorageConfig::S3 { .. })` or
+`.storage_option(key, value)` sets them in code.
 
 ## Performance
 
 For allocation-heavy workloads (many small mutations, concurrent Cypher
 `CREATE`/`MERGE`, etc.), the default glibc allocator becomes the dominant
 bottleneck — its per-arena locks and the kernel's per-CPU page allocator
-serialize under concurrent churn. Opt in to mimalloc for ~3× throughput:
+serialize under concurrent churn. Opt in to mimalloc:
 
 ```toml
 [dependencies]
-uni-db = { version = "...", features = ["mimalloc"] }
+uni-db = { version = "7", features = ["mimalloc"] }
 ```
 
 ```rust
@@ -140,18 +158,23 @@ uni-db = { version = "...", features = ["mimalloc"] }
 static GLOBAL: uni_db::MiMalloc = uni_db::MiMalloc;
 ```
 
-Measured at sess=24 on `concurrent_mutations` benchmark: 1012 ms → 394 ms.
+In the `concurrent_mutations` benchmark (`cargo bench --bench
+concurrent_mutations`) this was 2.5 to 3.1 times faster, for 24 sessions down to
+one; see the
+[measured table](https://rustic-ai.github.io/uni-db/guides/performance-tuning/#use-mimalloc-as-global-allocator).
 The `uni` CLI binary already does this by default.
 
 ## Documentation
 
 - [Full Documentation](https://rustic-ai.github.io/uni-db)
 - [Rust API Reference](https://docs.rs/uni-db)
+- [Upgrading](https://rustic-ai.github.io/uni-db/guides/upgrading/)
+- [Release Notes](https://github.com/rustic-ai/uni-db/tree/main/docs/release_notes)
 - [GitHub Repository](https://github.com/rustic-ai/uni-db)
 
 ## License
 
-Apache 2.0 - see [LICENSE](../../LICENSE) for details.
+Apache 2.0 - see [LICENSE](https://github.com/rustic-ai/uni-db/blob/main/LICENSE) for details.
 
 ---
 

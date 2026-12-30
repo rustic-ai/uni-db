@@ -30,7 +30,7 @@ After strata converge, `dispatch_native_command()` processes each command in pro
 | `ASSUME` | Savepoint → mutate → re-evaluate → dispatch body | Yes (re-evaluates strata) |
 | `EXPLAIN RULE` | Build derivation tree | No (traces fact provenance) |
 
-Command WHERE filters use `eval_expr()`, a lightweight row-level evaluator. This evaluator supports basic operations (arithmetic, comparison, boolean logic) and pure-computation functions (`similar_to()` for vector similarity only — defaults to cosine). It does not have access to `GraphExecutionContext`, so auto-embedding, FTS, metric resolution, and multi-source fusion are not available in command WHERE clauses.
+Command WHERE filters use `eval_bound_condition()`, a row-level evaluator. It has Cypher's operators and every built-in function that needs no storage (`similar_to()` for vector similarity only, with cosine as the default). It does not have access to `GraphExecutionContext`, so auto-embedding, FTS, metric resolution, and multi-source fusion are not available in command WHERE clauses.
 
 ## Semantics Hooks
 

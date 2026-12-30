@@ -7,7 +7,7 @@
 //! the df_graph module's execution plan implementations.
 
 use arrow_array::{ArrayRef, RecordBatch};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::arrow::array::Array;
 use datafusion::common::Result as DFResult;
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
@@ -18,7 +18,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use uni_common::Value;
-use uni_common::arrow_value::encode_column;
+use uni_common::arrow_value::{encode_column, list_element};
 use uni_common::core::id::{Eid, Vid};
 use uni_common::core::schema::Schema as UniSchema;
 use uni_cypher::ast::{BinaryOp, CypherLiteral, Expr};
@@ -590,8 +590,8 @@ pub fn outer_column_refs(
     let mut opaque = false;
     for expr in hidden {
         let _ = expr.apply(|e| {
-            // `EXISTS`, a pattern predicate and a subquery comprehension read
-            // the batch by name and have no children to say what.
+            // An expression without children that is neither a column nor a
+            // constant does not say what it reads.
             opaque |= e.children().is_empty() && !e.is::<Column>() && !e.is::<Literal>();
             if let Some(col) = e.downcast_ref::<Column>()
                 && col.index() < outer.fields().len()
@@ -616,6 +616,41 @@ pub fn outer_column_refs(
                 as Arc<dyn datafusion::physical_plan::PhysicalExpr>
         })
         .collect()
+}
+
+/// The columns of `schema` that `is_read` names, as `Column`s against it.
+///
+/// For the `children()` of an expression that looks columns up by name while it
+/// is evaluated: a subquery, a pattern predicate. DataFusion takes them to be
+/// all it needs, and `CASE` drops the others from the batch of a branch. A
+/// subquery without the column of its outer `a` took `a` for a variable of its
+/// own, so `CASE … ELSE COUNT { (a)-[:R]->() } END` counted every relationship.
+pub(crate) fn columns_read_by_name(
+    schema: &arrow_schema::Schema,
+    is_read: impl Fn(&str) -> bool,
+) -> Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+    use datafusion::physical_expr::expressions::Column;
+
+    schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| is_read(field.name()))
+        .map(|(index, field)| {
+            Arc::new(Column::new(field.name(), index))
+                as Arc<dyn datafusion::physical_plan::PhysicalExpr>
+        })
+        .collect()
+}
+
+/// The error of an expression given other than `expected` children.
+pub(crate) fn check_child_count(expression: &str, expected: usize, got: usize) -> DFResult<()> {
+    if expected == got {
+        return Ok(());
+    }
+    Err(datafusion::error::DataFusionError::Internal(format!(
+        "{expression} has {expected} children, got {got}"
+    )))
 }
 
 /// Renames the columns that belong to a variable `name` of the outer row.
@@ -916,8 +951,12 @@ pub fn build_path_struct_field(path_var: &str) -> Field {
 /// Extend an input schema with a path struct field.
 ///
 /// Clones the fields from `input_schema` and appends a path struct field
-/// using [`build_path_struct_field`].
+/// using [`build_path_struct_field`]. The schema stays as it is where an earlier
+/// step of the pattern has bound the path: the operator goes on from it.
 pub fn extend_schema_with_path(input_schema: SchemaRef, path_variable: &str) -> SchemaRef {
+    if input_schema.column_with_name(path_variable).is_some() {
+        return input_schema;
+    }
     let mut fields: Vec<Arc<Field>> = input_schema.fields().to_vec();
     fields.push(Arc::new(build_path_struct_field(path_variable)));
     Arc::new(Schema::new(fields))
@@ -945,6 +984,144 @@ pub fn build_path_struct_array(
         vec![nodes_array, rels_array],
         Some(arrow::buffer::NullBuffer::from(path_validity)),
     )?)
+}
+
+/// Column `index` of `array`, as a `T`.
+///
+/// # Errors
+///
+/// Returns an error if the column has another type.
+fn path_part<T: Array + 'static>(array: &arrow_array::StructArray, index: usize) -> DFResult<&T> {
+    array
+        .columns()
+        .get(index)
+        .and_then(|column| column.as_any().downcast_ref())
+        .ok_or_else(|| {
+            datafusion::error::DataFusionError::Execution(format!(
+                "column {index} of a path has type {}",
+                array.data_type()
+            ))
+        })
+}
+
+/// The elements of list `index` (nodes or relationships) of the path at `row`.
+fn path_elements(
+    path: &arrow_array::StructArray,
+    index: usize,
+    row: usize,
+) -> DFResult<arrow_array::StructArray> {
+    let elements = path_part::<arrow_array::ListArray>(path, index)?.value(row);
+    elements.as_any().downcast_ref().cloned().ok_or_else(|| {
+        datafusion::error::DataFusionError::Execution(format!(
+            "a path holds elements of type {}",
+            elements.data_type()
+        ))
+    })
+}
+
+/// `column` as the paths a step goes on from.
+///
+/// # Errors
+///
+/// Returns an error if the column does not hold paths.
+pub(super) fn as_paths(column: &dyn Array) -> DFResult<&arrow_array::StructArray> {
+    column.as_any().downcast_ref().ok_or_else(|| {
+        datafusion::error::DataFusionError::Execution(format!(
+            "a step cannot go on from a path of type {}",
+            column.data_type()
+        ))
+    })
+}
+
+/// Copies the path at `row` into the builders, for a step that goes on from
+/// `junction`, the node it ends at.
+///
+/// The elements are copied as the operator that bound them wrote them, with
+/// their labels and properties. Building them again from their ids would need
+/// a storage read of its own: the ids are not among those the step looks up.
+/// The caller closes both lists after adding its own elements.
+///
+/// # Errors
+///
+/// Returns an error if the path does not end at `junction`, which means its
+/// parts were not planned in the order of the pattern.
+pub(super) fn append_bound_path(
+    path: &arrow_array::StructArray,
+    row: usize,
+    junction: Vid,
+    nodes_builder: &mut arrow_array::builder::ListBuilder<arrow_array::builder::StructBuilder>,
+    rels_builder: &mut arrow_array::builder::ListBuilder<arrow_array::builder::StructBuilder>,
+) -> DFResult<()> {
+    use arrow_array::builder::{LargeBinaryBuilder, ListBuilder, StringBuilder, UInt64Builder};
+    use arrow_array::{LargeBinaryArray, ListArray, StringArray, UInt64Array};
+
+    let nodes = path_elements(path, 0, row)?;
+    let vids = path_part::<UInt64Array>(&nodes, 0)?;
+    let labels = path_part::<ListArray>(&nodes, 1)?;
+    let properties = path_part::<LargeBinaryArray>(&nodes, 2)?;
+    if vids.values().last() != Some(&junction.as_u64()) {
+        return Err(datafusion::error::DataFusionError::Execution(format!(
+            "a path that ends at node {:?} cannot go on from node {}",
+            vids.values().last(),
+            junction.as_u64()
+        )));
+    }
+    for i in 0..nodes.len() {
+        let node = nodes_builder.values();
+        node.field_builder::<UInt64Builder>(0)
+            .unwrap()
+            .append_value(vids.value(i));
+        let labels_builder = node.field_builder::<ListBuilder<StringBuilder>>(1).unwrap();
+        if labels.is_valid(i) {
+            let names = labels.value(i);
+            let names = names
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| {
+                    datafusion::error::DataFusionError::Execution(format!(
+                        "the labels of a path's node are {}",
+                        names.data_type()
+                    ))
+                })?;
+            for name in names {
+                labels_builder.values().append_option(name);
+            }
+            labels_builder.append(true);
+        } else {
+            labels_builder.append(false);
+        }
+        node.field_builder::<LargeBinaryBuilder>(2)
+            .unwrap()
+            .append_option(properties.is_valid(i).then(|| properties.value(i)));
+        node.append(true);
+    }
+
+    let edges = path_elements(path, 1, row)?;
+    let eids = path_part::<UInt64Array>(&edges, 0)?;
+    let types = path_part::<StringArray>(&edges, 1)?;
+    let sources = path_part::<UInt64Array>(&edges, 2)?;
+    let targets = path_part::<UInt64Array>(&edges, 3)?;
+    let properties = path_part::<LargeBinaryArray>(&edges, 4)?;
+    for i in 0..edges.len() {
+        let edge = rels_builder.values();
+        edge.field_builder::<UInt64Builder>(0)
+            .unwrap()
+            .append_value(eids.value(i));
+        edge.field_builder::<StringBuilder>(1)
+            .unwrap()
+            .append_value(types.value(i));
+        edge.field_builder::<UInt64Builder>(2)
+            .unwrap()
+            .append_value(sources.value(i));
+        edge.field_builder::<UInt64Builder>(3)
+            .unwrap()
+            .append_value(targets.value(i));
+        edge.field_builder::<LargeBinaryBuilder>(4)
+            .unwrap()
+            .append_option(properties.is_valid(i).then(|| properties.value(i)));
+        edge.append(true);
+    }
+    Ok(())
 }
 
 /// Create a `ListBuilder<StructBuilder>` for building edge list arrays.
@@ -1011,6 +1188,9 @@ pub struct EntityPropertyCache {
     /// reporting a flushed node as unlabelled while the properties beside it
     /// were correct.
     labels: HashMap<uni_common::core::id::Vid, Vec<String>>,
+    /// The relationships among them that plugins serve. The store knows neither
+    /// their types nor their ends.
+    virtual_edges: HashMap<uni_common::core::id::Eid, super::catalog_scan::VirtualEdge>,
 }
 
 impl EntityPropertyCache {
@@ -1024,6 +1204,9 @@ impl EntityPropertyCache {
         vids: &[uni_common::core::id::Vid],
         eids: &[uni_common::core::id::Eid],
     ) -> DFResult<Self> {
+        use super::catalog_scan::{
+            is_virtual_edge, read_virtual_edges, read_virtual_vertices, virtual_label_of,
+        };
         use std::collections::HashSet;
 
         let pm = graph_ctx.property_manager();
@@ -1037,12 +1220,13 @@ impl EntityPropertyCache {
         let mut cache = Self::default();
 
         if !vids.is_empty() {
-            let distinct: Vec<_> = vids
+            let (served, distinct): (HashSet<_>, HashSet<_>) = vids
                 .iter()
                 .copied()
                 .collect::<HashSet<_>>()
                 .into_iter()
-                .collect();
+                .partition(|vid| virtual_label_of(graph_ctx, *vid).is_some());
+            let distinct: Vec<_> = distinct.into_iter().collect();
             cache.vertices = pm
                 .get_batch_vertex_props(&distinct, &["_all_props"], Some(query_ctx))
                 .await
@@ -1057,15 +1241,28 @@ impl EntityPropertyCache {
                         .map(|labels| (*vid, labels))
                 })
                 .collect();
+            if !served.is_empty() {
+                let every = ["_all_props".to_string()];
+                let read = read_virtual_vertices(graph_ctx, &served, &every).await?;
+                cache.vertices.extend(read);
+                cache.labels.extend(served.iter().filter_map(|vid| {
+                    let entry = virtual_label_of(graph_ctx, *vid)?;
+                    Some((*vid, vec![entry.name.to_string()]))
+                }));
+            }
         }
 
         if !eids.is_empty() {
-            let distinct: Vec<_> = eids
+            let (served, distinct): (HashSet<_>, HashSet<_>) = eids
                 .iter()
                 .copied()
                 .collect::<HashSet<_>>()
                 .into_iter()
-                .collect();
+                .partition(|eid| is_virtual_edge(*eid));
+            let distinct: Vec<_> = distinct.into_iter().collect();
+            if !served.is_empty() {
+                cache.virtual_edges = read_virtual_edges(graph_ctx, &served).await?;
+            }
             // The edge accessor keys its result by the eid reinterpreted as a Vid.
             // No hint available here, and this is the one caller where that is
             // true: the eids come from already-materialised paths, which carry
@@ -1095,7 +1292,17 @@ impl EntityPropertyCache {
     }
 
     fn edge(&self, eid: uni_common::core::id::Eid) -> Option<&uni_common::Properties> {
-        self.edges.get(&eid)
+        self.edges
+            .get(&eid)
+            .or_else(|| Some(&self.virtual_edges.get(&eid)?.properties))
+    }
+
+    /// The relationship `eid`, if a plugin serves it.
+    pub(super) fn virtual_edge(
+        &self,
+        eid: uni_common::core::id::Eid,
+    ) -> Option<&super::catalog_scan::VirtualEdge> {
+        self.virtual_edges.get(&eid)
     }
 }
 
@@ -1543,50 +1750,112 @@ pub fn compact_large_list(
     LargeListArray::new(field, rebased, values, list.nulls().cloned())
 }
 
-/// The lists of a CypherValue column, each element a CypherValue cell.
+/// The type a loop variable has over a list of type `list`.
 ///
-/// A null list is a null cell. A value that is no list is an empty one.
+/// It is the type [`loop_lists`] gives the elements. What is no list has none;
+/// its loop is compiled over CypherValue cells, and refused when a row holds it.
+#[must_use]
+pub fn loop_element_type(list: &DataType) -> DataType {
+    loop_element(list).map_or(DataType::LargeBinary, |item| item.data_type().clone())
+}
+
+/// The field of the elements of a list or a vector of type `list`.
+fn loop_element(list: &DataType) -> Option<FieldRef> {
+    match list {
+        // The numbers of a vector are floats like any other.
+        DataType::FixedSizeList(item, _) if *item.data_type() == DataType::Float32 => {
+            let item = item.as_ref().clone().with_data_type(DataType::Float64);
+            Some(Arc::new(item))
+        }
+        other => list_element(other).cloned(),
+    }
+}
+
+/// The lists that `[x IN array ..]`, a quantifier or `reduce` goes through.
+///
+/// [`row_eval::node::elements`] decides what is a list: a null is a null list, a
+/// vector the list of its numbers. The elements of an untyped column are
+/// CypherValue cells. A null list has no elements in the values, and the offsets
+/// start at 0.
 ///
 /// # Errors
 ///
-/// A column that is no `LargeBinary`, or a list that does not decode.
-pub fn cv_array_to_large_list(
-    array: &dyn datafusion::arrow::array::Array,
-) -> datafusion::error::Result<Arc<dyn datafusion::arrow::array::Array>> {
-    use datafusion::arrow::array::{LargeBinaryArray, LargeListArray};
+/// For a row that holds neither a list nor a null, which `of` was given, or a
+/// value that does not decode.
+pub fn loop_lists(
+    array: &ArrayRef,
+    of: &str,
+) -> DFResult<datafusion::arrow::array::LargeListArray> {
+    use datafusion::arrow::array::{AsArray, LargeListArray};
     use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 
-    let blobs = array
-        .as_any()
-        .downcast_ref::<LargeBinaryArray>()
-        .ok_or_else(|| {
-            datafusion::error::DataFusionError::Execution(
-                "cv_array_to_large_list: expected LargeBinaryArray".to_string(),
-            )
-        })?;
-    let lists = blobs
-        .iter()
-        .map(
-            |blob| match blob.map(uni_common::cypher_value_codec::decode) {
-                Some(Ok(uni_common::Value::List(elements))) => Ok(elements),
-                Some(Ok(_)) | None => Ok(Vec::new()),
-                Some(Err(e)) => Err(crate::typed_error::df_error_with(
-                    format!("a list value failed to decode: {e}"),
-                    e,
-                )),
-            },
-        )
-        .collect::<datafusion::error::Result<Vec<_>>>()?;
+    if let Some(item) = loop_element(array.data_type()) {
+        let lists = datafusion::arrow::compute::cast(array, &DataType::LargeList(item))?;
+        return without_elements_of_nulls(&compact_large_list(lists.as_list::<i64>()));
+    }
 
-    let elements: Vec<Option<&uni_common::Value>> = lists.iter().flatten().map(Some).collect();
-    let field = Arc::new(Field::new("item", DataType::LargeBinary, true));
-    let values = encode_column(&elements, &field, CRDT).map_err(crate::typed_error::df_error)?;
-    Ok(Arc::new(LargeListArray::new(
-        field,
-        OffsetBuffer::from_lengths(lists.iter().map(Vec::len)),
+    let field = Field::new("list", array.data_type().clone(), true);
+    let lists = (0..array.len())
+        .map(|row| match field_cell_value(&field, array.as_ref(), row)? {
+            // `elements` would lend them, to be copied.
+            Value::List(items) => Ok(Some(items)),
+            other => row_eval::node::elements(&other, of)
+                .map(|items| items.map(Cow::into_owned))
+                .map_err(crate::typed_error::df_error),
+        })
+        .collect::<DFResult<Vec<Option<Vec<Value>>>>>()?;
+
+    let elements: Vec<Option<&Value>> = lists.iter().flatten().flatten().map(Some).collect();
+    let item = Arc::new(Field::new("item", DataType::LargeBinary, true));
+    let values = encode_column(&elements, &item, CRDT).map_err(crate::typed_error::df_error)?;
+    Ok(LargeListArray::new(
+        item,
+        OffsetBuffer::from_lengths(lists.iter().map(|list| list.as_ref().map_or(0, Vec::len))),
         values,
-        Some(NullBuffer::from_iter(blobs.iter().map(|b| b.is_some()))),
-    )))
+        Some(NullBuffer::from_iter(lists.iter().map(Option::is_some))),
+    ))
+}
+
+/// `list` without the elements that Arrow lets a null slot have.
+///
+/// A null vector always has them. A loop would run its body over them.
+fn without_elements_of_nulls(
+    list: &datafusion::arrow::array::LargeListArray,
+) -> DFResult<datafusion::arrow::array::LargeListArray> {
+    use datafusion::arrow::array::{Int64Array, LargeListArray};
+    use datafusion::arrow::buffer::OffsetBuffer;
+
+    let rows = 0..list.len();
+    if !rows
+        .clone()
+        .any(|row| list.is_null(row) && list.value_length(row) > 0)
+    {
+        return Ok(list.clone());
+    }
+    let offsets = list.offsets();
+    let kept = Int64Array::from_iter_values(
+        rows.clone()
+            .filter(|row| list.is_valid(*row))
+            .flat_map(|row| offsets[row]..offsets[row + 1]),
+    );
+    let values = datafusion::arrow::compute::take(list.values().as_ref(), &kept, None)?;
+    let lengths = rows.map(|row| {
+        if list.is_valid(row) {
+            list.value_length(row) as usize
+        } else {
+            0
+        }
+    });
+    let item = match list.data_type() {
+        DataType::LargeList(item) => Arc::clone(item),
+        _ => unreachable!("a LargeListArray has a LargeList type"),
+    };
+    Ok(LargeListArray::new(
+        item,
+        OffsetBuffer::from_lengths(lengths),
+        values,
+        list.nulls().cloned(),
+    ))
 }
 
 /// Collect all record batches from all partitions of an execution plan.
@@ -1996,6 +2265,17 @@ pub(crate) fn is_flat_column(schema: &arrow_schema::Schema, name: &str) -> bool 
         has(base) || has(&format!("{base}._vid")) || has(&format!("{base}._eid"))
     })
     .is_some()
+}
+
+/// The field of an entity struct that holds the properties without a field of
+/// their own, or `None` if `fields` has none or they are no entity's.
+///
+/// Beside `_all_props`, a field `properties` is a property of a user's.
+pub(crate) fn property_container(fields: &arrow_schema::Fields) -> Option<usize> {
+    ["_all_props", "properties"].iter().find_map(|name| {
+        let (index, field) = fields.find(name)?;
+        (*field.data_type() == DataType::LargeBinary).then_some(index)
+    })
 }
 
 /// Extract a single row from a RecordBatch as a HashMap of column name → Value.

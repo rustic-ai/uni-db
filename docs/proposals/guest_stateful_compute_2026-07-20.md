@@ -1,6 +1,8 @@
 # Guest-authorable stateful graph compute — a holistic redesign (2026-07-20)
 
-**Status:** Design proposal — evidence-complete, implementation-ready. · **Date:** 2026-07-20 · **Trigger:** GitHub issue #152 (Mode B-seq scratch-graph primitives unreachable from Rhai), which investigation showed to be unreachable from *every* loader. · **Baseline:** local `main` `92c3df763` (v3.0.2, post-#151). · **Supersedes:** `plugin_compute_abi_2026-07-13.md` §7b (Mode B-seq runtime shape), §14 Q1 (the perf gate), and the `require_compiled_body` policy. · **Lineage:** third instance of the guest/native surface-drift class first named in `python_plugin_abi_gaps_2026-07-16.md` (#150) and `graphcompute_projection_parity_2026-07-19.md` (#151).
+> **State on 2026-12-29:** Shipped in 3.2.0.
+
+**Date:** 2026-07-20 · **Trigger:** GitHub issue #152 (Mode B-seq scratch-graph primitives unreachable from Rhai), which investigation showed to be unreachable from *every* loader. · **Baseline:** local `main` `92c3df763` (v3.0.2, post-#151). · **Supersedes:** `plugin_compute_abi_2026-07-13.md` §7b (Mode B-seq runtime shape), §14 Q1 (the perf gate), and the `require_compiled_body` policy. · **Lineage:** third instance of the guest/native surface-drift class first named in `python_plugin_abi_gaps_2026-07-16.md` (#150) and `graphcompute_projection_parity_2026-07-19.md` (#151).
 
 ---
 

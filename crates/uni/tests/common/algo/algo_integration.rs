@@ -880,7 +880,9 @@ async fn test_closeness_procedure() -> anyhow::Result<()> {
     }
 
     assert!((scores[&v0.as_u64()] - 0.666).abs() < 0.01);
-    assert!((scores[&v1.as_u64()] - 2.0).abs() < 0.01);
+    // v1 reaches one node, over one edge: 1 / 1. (RFC 7.0.2, class C13: one over
+    // the mean distance to the nodes reached. With `n - 1` for them it was 2.)
+    assert!((scores[&v1.as_u64()] - 1.0).abs() < 0.01);
     assert_eq!(scores[&v2.as_u64()], 0.0);
 
     Ok(())

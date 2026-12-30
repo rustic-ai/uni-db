@@ -1,6 +1,8 @@
 # Locy IS-reference binding: catch and close the #300 class
 
-Status: implemented (Phase F, F1–F7, and T1), 2026-10-16; uncommitted. The oracle and
+> **State on 2026-12-29:** Shipped in 5.0.0.
+
+Status: implemented (Phase F, F1–F7, and T1), 2026-10-16. The oracle and
 generator items T2–T8 are tracked separately and are not covered by §8. Decisions 1–3 of §7
 were taken as recommended. Measured outcomes are in §8; §1–§7 are the proposal as written.
 

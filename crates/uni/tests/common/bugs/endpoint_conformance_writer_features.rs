@@ -136,10 +136,10 @@ fn older_binary_flush(root: &Path) -> Result<()> {
 /// Strip `endpoint_enforcement` alone from the latest manifest's writer
 /// features, keeping the others.
 ///
-/// A manifest with no features at all also lacks `bulk_uid_index`, and a
-/// writable open then registers missing UIDs and publishes a marked successor
-/// (`StorageManager::register_missing_uids`), so the unmarked manifest would
-/// not stay latest. This isolates the endpoint check: the store reads as
+/// A manifest with no features at all also lacks every `StoreMark`, and a
+/// writable open then mends the store and publishes successors with the marks
+/// (`uni-store/src/storage/repairs.rs`), so the unmarked manifest would not
+/// stay latest. This isolates the endpoint check: the store reads as
 /// last flushed by a binary that did not enforce endpoints, and no open
 /// publishes over it.
 fn make_latest_manifest_unmarked_for_endpoints(root: &Path) -> Result<()> {

@@ -341,6 +341,12 @@ class _AsyncFailingDbSession:
                 return _Writer()
 
         class _Tx:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
             def bulk_writer(self):
                 return _Builder()
 

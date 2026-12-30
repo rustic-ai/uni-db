@@ -24,7 +24,8 @@
 //! * BEST BY: also the FOLD outputs and the rule's YIELD columns;
 //! * a YIELD item over a FOLD output, the post-FOLD WHERE and REQUIRE: only
 //!   what the folded batch holds, the KEY columns under their YIELD names and
-//!   the FOLD outputs under their names and YIELD aliases.
+//!   the FOLD outputs under their names and YIELD aliases. A body variable that
+//!   is a KEY itself is that KEY, also where the YIELD renames it.
 //!
 //! Variables bound inside a comprehension, quantifier, `reduce` or subquery
 //! are local to it and not checked; `$params` are not variables.
@@ -43,30 +44,16 @@ use std::collections::{HashMap, HashSet};
 
 use uni_cypher::ast::Expr;
 use uni_cypher::locy_ast::{
-    DeriveClause, LocyExpr, RuleCondition, RuleDefinition, RuleOutput, resolve_yield_column_names,
+    DeriveClause, LocyExpr, LocyYieldItem, RuleCondition, RuleDefinition, RuleOutput,
+    resolve_yield_column_names,
 };
+use uni_cypher::visit::{reads_of, unbound_name};
 
 use super::errors::LocyCompileError;
 use super::modules::{self, ModuleContext};
 use super::warded::extract_pattern_variables;
 use crate::binding_plan::{ClauseBindingPlan, Exposure, VarSource};
 use crate::types::CompiledRule;
-
-/// The variables an expression reads from its enclosing scope.
-///
-/// Variables bound inside a comprehension, quantifier, `reduce`, pattern
-/// comprehension or subquery are local to it and are not returned.
-pub(crate) fn free_variables(expr: &Expr) -> Vec<String> {
-    fn walk(expr: &Expr, out: &mut Vec<String>) {
-        if let Expr::Variable(v) = expr {
-            out.push(v.clone());
-        }
-        expr.for_each_child_in_scope(&mut |child| walk(child, out));
-    }
-    let mut out = Vec::new();
-    walk(expr, &mut out);
-    out
-}
 
 /// Checks every rule's expressions; see the module documentation.
 ///
@@ -201,6 +188,7 @@ fn check_clause(
         })
         .map(|(name, _)| name)
         .chain(folds.iter().cloned())
+        .chain(key_variables(yield_items).map(|(variable, _)| variable.to_string()))
         .collect();
     let union = |sets: &[&HashSet<String>]| -> HashSet<String> {
         sets.iter().flat_map(|s| s.iter().cloned()).collect()
@@ -302,27 +290,28 @@ fn check_clause(
 
     for slot in &slots {
         for expr in &slot.exprs {
-            for variable in free_variables(expr) {
-                if slot.visible.contains(&variable) {
-                    continue;
-                }
-                if variable == "prev" && !pattern_vars.contains("prev") {
-                    return Err(LocyCompileError::PrevOutsideAlong {
-                        rule: rule.to_string(),
-                        slot: slot.name.to_string(),
-                    });
-                }
-                if closed {
-                    let mut available: Vec<String> = slot.visible.iter().cloned().collect();
-                    available.sort();
-                    return Err(LocyCompileError::UnboundVariable {
-                        rule: rule.to_string(),
-                        slot: slot.name.to_string(),
-                        variable,
-                        available,
-                    });
-                }
+            // An open scope may hold any name but `prev`.
+            let refused = |name: &str| {
+                !slot.visible.contains(name)
+                    && (closed || (name == "prev" && !pattern_vars.contains("prev")))
+            };
+            let Some(variable) = unbound_name(expr, |name| !refused(name)) else {
+                continue;
+            };
+            if variable == "prev" && !pattern_vars.contains("prev") {
+                return Err(LocyCompileError::PrevOutsideAlong {
+                    rule: rule.to_string(),
+                    slot: slot.name.to_string(),
+                });
             }
+            let mut available: Vec<String> = slot.visible.iter().cloned().collect();
+            available.sort();
+            return Err(LocyCompileError::UnboundVariable {
+                rule: rule.to_string(),
+                slot: slot.name.to_string(),
+                variable,
+                available,
+            });
         }
     }
     Ok(())
@@ -342,8 +331,18 @@ fn collect_cypher_parts<'a>(expr: &'a LocyExpr, out: &mut Vec<&'a Expr>) {
     }
 }
 
+/// The body variables that are a KEY themselves, each with the KEY's column.
+pub(crate) fn key_variables(items: &[LocyYieldItem]) -> impl Iterator<Item = (&str, String)> {
+    resolve_yield_column_names(items)
+        .into_iter()
+        .zip(items)
+        .filter(|(_, item)| item.is_key)
+        .filter_map(|(column, item)| match &item.expr {
+            Expr::Variable(variable) => Some((variable.as_str(), column)),
+            _ => None,
+        })
+}
+
 fn mentions_any(expr: &Expr, names: &HashSet<&str>) -> bool {
-    free_variables(expr)
-        .iter()
-        .any(|v| names.contains(v.as_str()))
+    !reads_of(expr, names.iter().copied()).is_empty()
 }

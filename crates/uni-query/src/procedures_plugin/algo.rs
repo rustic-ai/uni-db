@@ -45,6 +45,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::scalar::ScalarValue;
 use futures::StreamExt;
 use uni_algo::algo::AlgorithmRegistry;
+use uni_algo::algo::notices::Notices;
 use uni_algo::algo::procedures::{AlgoContext, AlgoProcedure, AlgoResultRow, ValueType};
 use uni_algo::{ProjectionInput, parse_embedded_graph_ref, parse_graph_ref_in};
 use uni_common::Value;
@@ -62,6 +63,7 @@ use crate::query::df_graph::procedure_call::{
     algo_yield_field, build_typed_column, value_type_to_arrow,
 };
 use crate::query::executor::procedure_host::QueryProcedureHost;
+use crate::types::QueryWarning;
 
 // Rust guideline compliant
 
@@ -181,13 +183,14 @@ impl ProcedurePlugin for AlgorithmProcedureAdapter {
         let out_schema = Arc::new(Schema::new(plugin_yields.clone()));
 
         let stream = futures::stream::once(async move {
+            let notices = Notices::default();
             let mut algo_stream = match plan {
                 V2Plan::Direct(args) => {
                     if proc.wants_native_terminals() {
                         // Cypher-path family: algorithm builds its own
                         // projection from the edge-type schema or
                         // per-call terminals. No projection arg.
-                        proc.execute_with_native_terminals(algo_ctx, args)
+                        proc.execute_with_notices(algo_ctx, args, None, &notices)
                     } else {
                         // Standard `(nodeLabels, edgeTypes, …)` shape:
                         // host materialises the projection here and
@@ -205,7 +208,7 @@ impl ProcedurePlugin for AlgorithmProcedureAdapter {
                                     e,
                                 )
                             })?;
-                        proc.execute_with_projection(algo_ctx, args, projection)
+                        proc.execute_with_notices(algo_ctx, args, Some(projection), &notices)
                     }
                 }
                 V2Plan::Cypher {
@@ -248,7 +251,7 @@ impl ProcedurePlugin for AlgorithmProcedureAdapter {
                             e,
                         )
                     })?;
-                    proc.execute_with_projection(algo_ctx, args, projection)
+                    proc.execute_with_notices(algo_ctx, args, Some(projection), &notices)
                 }
                 V2Plan::Named { projection, args } => {
                     // ProjectionStore returned an Arc<GraphProjection>;
@@ -256,7 +259,7 @@ impl ProcedurePlugin for AlgorithmProcedureAdapter {
                     // algorithm when no other reader holds it, else
                     // clone the inner contents.
                     let owned = Arc::try_unwrap(projection).unwrap_or_else(|arc| (*arc).clone());
-                    proc.execute_with_projection(algo_ctx, args, owned)
+                    proc.execute_with_notices(algo_ctx, args, Some(owned), &notices)
                 }
             };
             let mut rows: Vec<AlgoResultRow> = Vec::new();
@@ -266,6 +269,10 @@ impl ProcedurePlugin for AlgorithmProcedureAdapter {
                 }
                 let row = row_res.map_err(exec_err)?;
                 rows.push(row);
+            }
+            // Read once the algorithm is done, which is when it knows.
+            for notice in notices.take() {
+                host.push_warning(QueryWarning::Other(format!("{algo_name}: {notice}")));
             }
             build_algo_record_batch(&rows, &algo_yields, &plugin_yields)
         });
@@ -418,11 +425,7 @@ impl V2Plan {
                     &source,
                 )
                 .map_err(refused)?;
-                // An empty edge set has no in-edges either way; otherwise an
-                // edge set without a reverse CSR was projected without one.
-                let built_without_reverse =
-                    entry.projection.edge_count() > 0 && !entry.projection.has_reverse();
-                if built_without_reverse && proc.reverse_adjacency(&args[2..]) {
+                if !entry.projection.has_reverse() && proc.reverse_adjacency(&args[2..]) {
                     return Err(refused(OptionError::new(
                         algo_name,
                         Some("includeReverse"),

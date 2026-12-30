@@ -1,5 +1,7 @@
 # bbtree follow-up: measured collection and L0 experiments
 
+> **State on 2026-12-29:** Research, closed. bbtree was not adopted; the crate is used by benchmarks only.
+
 Date: 2026-10-26. Status: evaluation complete; experimental code only.
 
 Subsequent [controlled L0 backend comparison](bbtree_l0_comparison_2026_10_26.md) measures standard and bbtree variants with matching key encodings, including sustained churn.

@@ -1,5 +1,7 @@
 # Proposal: what the resolution program still pays for
 
+> **State on 2026-12-29:** Shipped in 5.2.0.
+
 Status: **implemented**, with five changes from the design below; see §10.
 Date: 2026-11-14
 

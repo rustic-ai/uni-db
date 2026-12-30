@@ -1,5 +1,7 @@
 # Perf-class audit — measurements (2026-10-17)
 
+> **State on 2026-12-29:** Measurements; the changes they led to shipped in 5.0.0.
+
 Measures the candidates predicted from code reading in the 2026-10-17 audit
 (anchoring / filters / recursion). Tree: local `main` at `0a12624a8` plus the
 uncommitted #301 recursive-fixpoint anchoring change.

@@ -21,8 +21,7 @@
 //!
 //! The fixture `InMemoryCatalogTable` is a self-contained provider
 //! that returns hand-built `RecordBatch`es and captures the
-//! `(projection, filters, limit)` triple last passed to `scan` for
-//! pushdown assertions.
+//! `(projection, filters, limit)` triple last passed to `scan`.
 
 // Rust guideline compliant
 
@@ -42,7 +41,7 @@ use uni_plugin::{Capability, CapabilitySet, FnError, PluginId, PluginRegistrar};
 // ── Fixtures ─────────────────────────────────────────────────────────
 
 /// Captures `(projection, filters, limit)` from the most recent
-/// `scan` call so tests can assert filter / limit pushdown.
+/// `scan` call, so tests can see what the engine asked for.
 #[derive(Debug, Default)]
 struct ScanCapture {
     projection: Option<Vec<usize>>,
@@ -137,10 +136,8 @@ impl CatalogTable for InMemoryCatalogTable {
             g.limit = limit;
             g.calls += 1;
         }
-        // For simplicity the fixture returns its full batch — pushdown
-        // is "advisory" (the planner re-applies the same predicates as
-        // a top-level FilterExec). Tests assert via the `capture` that
-        // the planner *did* forward them.
+        // For simplicity the fixture returns its full batch, whatever it
+        // was asked for.
         let batches: Vec<_> = self.batches.iter().cloned().map(Ok).collect();
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema.clone(),
@@ -265,24 +262,23 @@ async fn vertex_multi_property_projection() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn filter_is_forwarded_to_catalog_scan() -> anyhow::Result<()> {
+async fn filter_is_kept_from_the_catalog_scan() -> anyhow::Result<()> {
     let (db, catalog) = fresh_db_with_catalog().await;
     let res = db
         .session()
         .query("MATCH (n:External) WHERE n.bar = 20 RETURN n.foo AS f")
         .await?;
-    // The planner re-applies the filter as a top-level FilterExec, so
-    // exactly one row should come back regardless of whether the
-    // catalog table honored the pushdown.
+    // The engine evaluates the filter on the rows it numbered, so
+    // exactly one row comes back.
     assert_eq!(res.len(), 1);
     let f: String = res.rows()[0].get("f")?;
     assert_eq!(f, "beta");
-    // But the planner must have *offered* the predicate to the catalog.
+    // The position of a row in the scan is part of its node's id, so the
+    // table is not told of the predicate: it could leave rows out.
     let cap = catalog.vertex.capture();
-    assert!(
-        !cap.filters.is_empty(),
-        "filter should have been forwarded to CatalogTable::scan"
-    );
+    assert!(cap.calls > 0, "vertex.scan was invoked");
+    assert!(cap.filters.is_empty(), "got {:?}", cap.filters);
+    assert_eq!(cap.limit, None);
     Ok(())
 }
 

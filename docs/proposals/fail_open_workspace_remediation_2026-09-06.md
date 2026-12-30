@@ -1,5 +1,7 @@
 # Fail-open remediation: the workspace remainder — plan — 2026-09-06
 
+> **State on 2026-12-29:** Shipped in 4.0.0.
+
 ## Status — COMPLETE, merged to local `main` 2026-09-06
 
 Every item in Phases 1-5 is fixed and every decision D1-D4 is taken (see

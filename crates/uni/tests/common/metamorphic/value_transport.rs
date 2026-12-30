@@ -279,6 +279,105 @@ async fn read_routes_keep_the_value() -> Result<()> {
     Ok(())
 }
 
+/// Names an engine, a storage format or a document gives to the parts of a
+/// graph element.
+const ELEMENT_NAMES: &[&str] = &[
+    "_id",
+    "id",
+    "_vid",
+    "vid",
+    "_eid",
+    "eid",
+    "_type",
+    "type",
+    "edge_type",
+    "_type_name",
+    "_labels",
+    "labels",
+    "_src",
+    "src",
+    "_dst",
+    "dst",
+    "properties",
+    "_all_props",
+    "nodes",
+    "edges",
+    "relationships",
+];
+
+/// Renaming the keys of a map changes no answer but for the names.
+///
+/// Every pair of [`ELEMENT_NAMES`] names two keys of a map that has a third.
+/// Two such maps differ in the third one, and openCypher 9 compares maps by all
+/// of their entries.
+#[tokio::test]
+async fn the_keys_of_a_map_do_not_say_what_it_is() -> Result<()> {
+    let db = Uni::in_memory().build().await?;
+    let s = db.session();
+    let mut changed = Changed::default();
+    let names = ELEMENT_NAMES.iter().enumerate();
+    for (one, two) in
+        names.flat_map(|(i, one)| ELEMENT_NAMES[i + 1..].iter().map(move |t| (one, t)))
+    {
+        // A relationship as the engine lays it out: its own names, in full.
+        let engines = ["_type", "_type_name", "_src", "_dst"];
+        if [one, two].contains(&&"_eid") && engines.iter().any(|n| [one, two].contains(&n)) {
+            continue;
+        }
+        let of = |x: i64| {
+            map([
+                (*one, Value::Int(1)),
+                (*two, Value::Int(2)),
+                ("x", Value::Int(x)),
+            ])
+        };
+        let (v, w) = (of(1), of(2));
+        let mut keys = [*one, *two, "x"];
+        keys.sort_unstable();
+        let answers = [
+            ("RETURN $v = $w AS r", Value::Bool(false)),
+            ("RETURN $w IN [$v] AS r", Value::Bool(false)),
+            (
+                "UNWIND [$v, $w, $v] AS m WITH DISTINCT m RETURN count(*) AS r",
+                Value::Int(2),
+            ),
+            (
+                "UNWIND [$v, $w, $v] AS m RETURN count(DISTINCT m) AS r",
+                Value::Int(2),
+            ),
+            (
+                "UNWIND keys($v) AS k WITH k ORDER BY k RETURN collect(k) AS r",
+                Value::List(keys.iter().map(|k| text(k)).collect()),
+            ),
+            ("RETURN properties($v) AS r", v.clone()),
+        ];
+        // `read_routes_keep_the_value` takes maps through all of them.
+        let same_back = READ_ROUTES
+            .iter()
+            .step_by(4)
+            .map(|route| (*route, v.clone()));
+        for (query, want) in answers.into_iter().chain(same_back) {
+            let mut q = s.query_with(query).param("w", w.clone());
+            for (name, p) in route_params(&v, "") {
+                q = q.param(name, p);
+            }
+            let route = format!("{query} with {one}, {two}");
+            match q.fetch_all().await {
+                Ok(rows) => {
+                    changed.check(
+                        &route,
+                        &want,
+                        rows.rows().first().and_then(|r| r.value("r")),
+                    );
+                }
+                Err(e) => changed.0.push(format!("{route} failed: {e}")),
+            }
+        }
+    }
+    changed.finish();
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Through storage
 // ---------------------------------------------------------------------------

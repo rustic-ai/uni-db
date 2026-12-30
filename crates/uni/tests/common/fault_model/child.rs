@@ -238,6 +238,19 @@ impl Epoch {
                      ON MATCH SET n.v = {v}"
                 ),
             ),
+            Op::Relabel {
+                side,
+                label,
+                k,
+                to,
+                v,
+            } => {
+                let write = v.map_or(String::new(), |v| format!(", n.v = {v}"));
+                (
+                    *side,
+                    format!("MATCH (n:{label} {{k: {k}}}) REMOVE n:{label} SET n:{to}{write}"),
+                )
+            }
             other => unreachable!("not a data write: {other:?}"),
         };
         let s = match side {
@@ -305,9 +318,11 @@ impl Epoch {
 
     async fn exec(&mut self, op: &Op) -> Result<(), String> {
         match op {
-            Op::Create { .. } | Op::Set { .. } | Op::Delete { .. } | Op::Merge { .. } => {
-                self.write(op).await
-            }
+            Op::Create { .. }
+            | Op::Set { .. }
+            | Op::Delete { .. }
+            | Op::Merge { .. }
+            | Op::Relabel { .. } => self.write(op).await,
             Op::CreateLabel { label, valid } => {
                 let props = "k: {type: 'INT64'}, v: {type: 'INT64'}, uid: {type: 'INT64'}";
                 // An index with no property: refused by the procedure, after

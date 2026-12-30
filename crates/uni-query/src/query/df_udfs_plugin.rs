@@ -177,10 +177,18 @@ pub fn resolve_plugin_in_scope<T>(
     resolve_plugin(current_session_plugin_registry(), instance, lookup)
 }
 
+/// Every split of `name` with its local part in lower case, which is how
+/// `uni.plugin.declare*` puts a declaration into the registry.
+fn declared_splits(name: &str) -> impl Iterator<Item = uni_plugin::QName> + '_ {
+    uni_plugin::QName::candidate_splits(name)
+        .map(|q| uni_plugin::QName::new(q.namespace(), q.local().to_ascii_lowercase()))
+}
+
 /// The aggregate a call to `name` (as a query writes it) names in `registry`.
 ///
 /// Every namespace split of the name as written, then of its lowercase form
-/// (Cypher function names are case-insensitive).
+/// (Cypher function names are case-insensitive), then as a declaration of that
+/// spelling is stored.
 fn aggregate_in(
     registry: &uni_plugin::PluginRegistry,
     name: &str,
@@ -191,6 +199,7 @@ fn aggregate_in(
     let lower = name.to_lowercase();
     uni_plugin::QName::candidate_splits(name)
         .chain(uni_plugin::QName::candidate_splits(&lower))
+        .chain(declared_splits(name))
         .find_map(|q| registry.aggregate(&q).map(|e| (q, e)))
 }
 
@@ -255,7 +264,10 @@ const BUILTIN_PROCEDURE_NAMESPACES: [&str; 4] = ["uni", "builtin", "apoc-core", 
 /// Every (namespace, local) split of the name first
 /// ([`uni_plugin::QName::candidate_splits`], so dotted plugin ids resolve),
 /// then the name without its `uni.` prefix under each built-in plugin
-/// namespace (so `uni.bitwise.and` reaches `apoc-core` + `bitwise.and`).
+/// namespace (so `uni.bitwise.and` reaches `apoc-core` + `bitwise.and`), then
+/// as a declaration of that spelling is stored: `declareProcedure('acme.Rate')`
+/// is called as `acme.Rate`. The names under `uni.` are matched as written
+/// only; none of them is declared.
 /// Dispatch, the planner's checks and the read-only and authorization gates
 /// all use this, under [`resolve_plugin`]'s registry order.
 #[must_use]
@@ -270,6 +282,12 @@ pub fn user_procedure_in(
             BUILTIN_PROCEDURE_NAMESPACES
                 .iter()
                 .find_map(|ns| registry.procedure(&uni_plugin::QName::new(*ns, stripped)))
+        })
+        .or_else(|| {
+            if stripped.len() < user_name.len() {
+                return None;
+            }
+            declared_splits(user_name).find_map(|q| registry.procedure(&q))
         })
 }
 

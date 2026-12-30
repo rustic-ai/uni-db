@@ -1,6 +1,8 @@
 # GraphCompute × uniscape stepped-dynamics — requirements analysis and design response
 
-> **Status:** design proposal + Phase 0 landed (repro harness only; no behaviour changed).
+> **State on 2026-12-29:** Shipped in 3.2.0. Open: one output row for each node that a program creates (§50).
+
+> Design proposal. This first part was written when only the reproductions had landed.
 > Part I is the analysis and design; Part II (§12–§14) is the validation and implementation plan;
 > **Part III (§15–§18) is the measured Phase 0 result, and it corrects Part I — see §16.**
 > **Baseline:** `254b4c26c` (12-gap closure), uni-db 3.0.2.

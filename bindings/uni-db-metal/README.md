@@ -4,10 +4,12 @@ Python bindings for Uni Graph Database with **all 11 providers** (candle and ONN
 
 This is the recommended wheel for Apple Silicon Macs.
 
+Requires Python 3.12 or newer.
+
 ```
 pip install uni-db-metal
 ```
 
-For the full wheel matrix (slim, CPU, NVIDIA CUDA variants), see the [migration guide](https://github.com/rustic-ai/uni-db/blob/main/docs/migrations/0.9.0-wheel-matrix-collapse.md). For full documentation, see https://rustic-ai.github.io/uni-db.
+For the full wheel matrix (slim, CPU, NVIDIA CUDA variants), see [Wheel variants](https://rustic-ai.github.io/uni-db/getting-started/installation/#wheel-variants). For full documentation, see https://rustic-ai.github.io/uni-db.
 
 The Python API is identical across all `uni-db` wheel variants — pick the wheel that matches the providers and accelerator your deployment needs.

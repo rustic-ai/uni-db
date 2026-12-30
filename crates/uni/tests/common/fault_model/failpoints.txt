@@ -74,7 +74,9 @@ index_manager::scalar-build error
 index_manager::scalar-built bare
 index_rebuild::execute error
 index_rebuild::save-state bare
+lance::create-fts-index error
 lance::create-vector-index error
+lance::drop-index error
 locy::after-command bare
 locy::lazy-derive error
 main_edge::exists-by-eid error
@@ -93,7 +95,13 @@ schema_builder::declared-before-save bare
 schema_builder::label-declared-before-backfill bare
 snapshot::list-manifests error
 snapshot::swap-ack-lost error
+storage::refill-before-indexes bare
+storage::refill-before-publish bare
+storage::repair-after-left-labels bare
+storage::repair-after-postings bare
+storage::repair-after-staging bare
 storage::vertex-ext-ids error
 storage::widen-declared-properties bare
 wal::put-landed-then-fail error
+wal::torn-tail-copied error
 writer::edge-crdt-read error

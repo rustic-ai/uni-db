@@ -15,13 +15,15 @@ use std::collections::{BTreeSet, HashMap};
 use uni_common::Properties;
 use uni_cypher::ast::Query;
 use uni_cypher::locy_ast::{DeriveClause, DeriveCommand, DerivePattern, RuleOutput};
+use uni_locy::binding_plan::VarSource;
 use uni_locy::incremental::{MutationFootprint, query_footprint};
 use uni_locy::result::DerivedEdge;
-use uni_locy::{CompiledProgram, FactRow, LocyError, LocyStats};
+use uni_locy::types::{CompiledClause, CompiledRule};
+use uni_locy::{ClauseBindingPlan, ColumnKind, CompiledProgram, FactRow, LocyError, LocyStats};
 
-use super::locy_ast_builder::build_derive_create;
-use super::locy_delta::RowStore;
-use super::locy_eval::{eval_condition, eval_expr};
+use super::locy_ast_builder::{PatternValues, derive_statements, pattern_values};
+use super::locy_delta::{RowStore, resolve_clause_with_is_refs};
+use super::locy_eval::{Bindings, eval_bound, eval_bound_condition};
 use super::locy_traits::LocyExecutionContext;
 use crate::query::executor::result_normalizer::ResultNormalizer;
 
@@ -39,9 +41,9 @@ pub struct CollectedDeriveOutput {
 
 /// Execute a top-level DERIVE command (auto-apply mode).
 ///
-/// Looks up the rule's facts via `ctx.lookup_derived_enriched()` against
-/// `derived_store` (the issuing command's store), applies optional WHERE
-/// filtering, and for each matching fact executes the DERIVE mutation via
+/// Evaluates each DERIVE clause of the rule, its IS references against
+/// `derived_store` (the issuing command's store), applies the command's WHERE
+/// to the clause's rows, and writes each through that clause's head via
 /// `ctx.execute_mutation()`.
 pub async fn derive_command(
     dc: &DeriveCommand,
@@ -63,7 +65,9 @@ pub async fn derive_command(
 ///
 /// # Errors
 ///
-/// A rule lookup, `WHERE` evaluation or mutation failure.
+/// A rule lookup, `WHERE` evaluation or mutation failure, or a rule whose
+/// DERIVE clauses state what a DERIVE cannot honor (FOLD, REQUIRE, BEST BY,
+/// differing PRIORITY, an endpoint that is no node); nothing is written then.
 pub async fn derive_command_footprint(
     dc: &DeriveCommand,
     program: &CompiledProgram,
@@ -90,6 +94,10 @@ pub async fn derive_command_footprint(
 const DERIVE_FACTS_PARAM: &str = "__derive_facts";
 const DERIVE_FACT_VAR: &str = "__derive_fact";
 
+/// The start of the keys that hold a fact's relationship properties, beside
+/// its ids, which the variables of the head name.
+const DERIVE_PROPERTY_KEY: &str = "__derive_property_";
+
 /// The most facts one batched statement carries: beyond the `UNWIND` list
 /// size the planner turns into an id filter on the scans, a statement would
 /// scan its labels whole.
@@ -103,15 +111,16 @@ struct DeriveStatement {
     facts: usize,
 }
 
-/// Writes DERIVE facts that differ only in the nodes they connect with one
-/// statement, not one each.
+/// Writes DERIVE facts that differ only in the nodes they connect and in the
+/// values of the relationship's properties with one statement, not one each.
 ///
 /// A fact between existing nodes is written by
 /// `MATCH (a), (b) WHERE id(a) = X AND id(b) = Y CREATE (a)-[:T]->(b)`
 /// (`build_create_from_derive_pattern`). A thousand facts were a thousand
 /// such statements, each planned and run on its own. Statements equal up to
-/// the ids are grouped and run as
+/// the ids and values are grouped and run as
 /// `UNWIND $__derive_facts AS f MATCH (a), (b) WHERE id(a) = f.a AND id(b) = f.b CREATE …`,
+/// each property read from `f` too,
 /// in the order their first fact appeared. A statement of any other shape
 /// (a `NEW` node, `DERIVE MERGE`), and a group of one, runs as it was built.
 fn batch_derive_statements(queries: Vec<Query>) -> Vec<DeriveStatement> {
@@ -127,7 +136,7 @@ fn batch_derive_statements(queries: Vec<Query>) -> Vec<DeriveStatement> {
     }
     let mut groups: Vec<Group> = Vec::new();
     for query in queries {
-        let Some((template, row)) = lift_fact_ids(&query) else {
+        let Some((template, row)) = lift_fact(&query) else {
             groups.push(Group::Single(query));
             continue;
         };
@@ -179,14 +188,16 @@ fn batch_derive_statements(queries: Vec<Query>) -> Vec<DeriveStatement> {
     statements
 }
 
-/// `query` with the node ids it names lifted into a row of the unwound
-/// parameter: the statement every fact of its shape shares, and this fact's
-/// row. `None` unless `query` is `MATCH … WHERE id(v) = <int> [AND …] CREATE …`
+/// `query` with the node ids and property values it states lifted into a row
+/// of the unwound parameter: the statement every fact of its shape shares, and
+/// this fact's row. `None` unless `query` is
+/// `MATCH … WHERE id(v) = <int> [AND …] CREATE ()-[:T {k: <literal>, …}]->()`
 /// with nothing else in its `WHERE`.
-fn lift_fact_ids(query: &Query) -> Option<(Query, uni_common::Value)> {
+fn lift_fact(query: &Query) -> Option<(Query, uni_common::Value)> {
     use uni_common::Value;
     use uni_cypher::ast::{
-        BinaryOp, Clause, CypherLiteral, Expr, MatchClause, Statement, UnwindClause,
+        BinaryOp, Clause, CypherLiteral, Expr, MatchClause, NodePattern, PatternElement,
+        RelationshipPattern, Statement, UnwindClause,
     };
 
     fn lift(expr: &Expr, row: &mut HashMap<String, Value>) -> Option<Expr> {
@@ -230,14 +241,55 @@ fn lift_fact_ids(query: &Query) -> Option<(Query, uni_common::Value)> {
         }
     }
 
+    /// Replaces each value of a literal property map by a read of the row.
+    fn lift_properties(map: &mut Expr, row: &mut HashMap<String, Value>) -> Option<()> {
+        // The builder writes evaluated values, so the map reads nothing.
+        let (empty, params) = (FactRow::new(), uni_common::Params::new());
+        let constants = Bindings::with_params(&empty, &params);
+        let Expr::Map(entries) = map else {
+            return None;
+        };
+        for (i, (_, value)) in entries.iter_mut().enumerate() {
+            // By position: a property's name may be one the planner reads as
+            // an engine column.
+            let key = format!("{DERIVE_PROPERTY_KEY}{i}");
+            let lifted = eval_bound(value, &constants).ok()?.into_owned();
+            if row.insert(key.clone(), lifted).is_some() {
+                return None;
+            }
+            *value = Expr::Property(Box::new(Expr::Variable(DERIVE_FACT_VAR.to_string())), key);
+        }
+        Some(())
+    }
+
     let Query::Single(statement) = query else {
         return None;
     };
-    let [Clause::Match(m), create @ Clause::Create(_)] = statement.clauses.as_slice() else {
+    let [Clause::Match(m), Clause::Create(create)] = statement.clauses.as_slice() else {
         return None;
     };
     let mut row = HashMap::new();
     let where_clause = lift(m.where_clause.as_ref()?, &mut row)?;
+    let mut create = create.clone();
+    for element in create
+        .pattern
+        .paths
+        .iter_mut()
+        .flat_map(|p| &mut p.elements)
+    {
+        match element {
+            PatternElement::Relationship(RelationshipPattern {
+                properties: Some(map),
+                ..
+            }) => lift_properties(map, &mut row)?,
+            // A NEW node: its Skolem id is its own.
+            PatternElement::Node(NodePattern {
+                properties: Some(_),
+                ..
+            }) => return None,
+            _ => {}
+        }
+    }
     let template = Query::Single(Statement {
         clauses: vec![
             Clause::Unwind(UnwindClause {
@@ -248,7 +300,7 @@ fn lift_fact_ids(query: &Query) -> Option<(Query, uni_common::Value)> {
                 where_clause: Some(where_clause),
                 ..m.clone()
             }),
-            create.clone(),
+            Clause::Create(create),
         ],
     });
     Some((template, Value::Map(row)))
@@ -282,21 +334,9 @@ async fn collect_derive_facts_inner(
             message: format!("rule '{}' not found for DERIVE command", rule_name),
         })?;
 
-    let facts = ctx
-        .lookup_derived_enriched(&rule_name, derived_store)
-        .await?;
+    refuse_unhonored_parts(&rule_name, rule)?;
 
-    // Apply optional WHERE filter
-    let filtered: Vec<_> = if let Some(where_expr) = &dc.where_expr {
-        facts
-            .into_iter()
-            .map(|row| Ok(eval_condition(where_expr, &row, "DERIVE WHERE")?.then_some(row)))
-            .filter_map(Result::transpose)
-            .collect::<Result<_, LocyError>>()?
-    } else {
-        facts
-    };
-
+    let params = ctx.params();
     let mut all_queries = Vec::new();
     let mut all_vertices: HashMap<String, Vec<Properties>> = HashMap::new();
     let mut all_edges = Vec::new();
@@ -304,14 +344,34 @@ async fn collect_derive_facts_inner(
     let mut bound_vids = BTreeSet::new();
 
     for clause in &rule.clauses {
+        // A YIELD clause of the rule derives facts, not graph structure.
         if let RuleOutput::Derive(derive_clause) = &clause.output {
-            let head = derive_head_variables(derive_clause);
-            for row in &filtered {
-                for row in expand_group_bindings(derive_clause, row) {
-                    let queries = build_derive_create(derive_clause, &row)?;
+            let head = bound_endpoints(derive_clause);
+            // The clause's own rows, evaluated in the state the command runs
+            // in: the fixpoint does not evaluate DERIVE clauses, and `ctx`
+            // reads an ASSUME body's hypothetical graph.
+            let rows = resolve_clause_with_is_refs(
+                clause,
+                ctx,
+                derived_store,
+                &program.rule_catalog,
+                None,
+            )
+            .await?;
+            for row in &rows {
+                if let Some(where_expr) = &dc.where_expr {
+                    let bindings = Bindings::with_params(row, params);
+                    if !eval_bound_condition(where_expr, &bindings, "DERIVE WHERE")? {
+                        continue;
+                    }
+                }
+                for row in expand_group_bindings(&head, row) {
+                    let values =
+                        pattern_values(derive_clause, &Bindings::with_params(&row, params))?;
+                    let queries = derive_statements(derive_clause, &row, &values)?;
                     affected += queries.len();
                     if !queries.is_empty() {
-                        bound_vids.extend(head.iter().filter_map(|var| match row.get(var) {
+                        bound_vids.extend(head.iter().filter_map(|var| match row.get(*var) {
                             Some(uni_common::Value::Node(n)) => Some(n.vid.as_u64()),
                             _ => None,
                         }));
@@ -321,9 +381,10 @@ async fn collect_derive_facts_inner(
                     extract_vertex_edge_data(
                         derive_clause,
                         &row,
+                        &values,
                         &mut all_vertices,
                         &mut all_edges,
-                    )?;
+                    );
 
                     all_queries.extend(queries);
                 }
@@ -340,6 +401,119 @@ async fn collect_derive_facts_inner(
     })
 }
 
+/// How to derive from groups or a ranking.
+const FOLD_ADVICE: &str = "State it in a rule with YIELD KEY and derive from that rule with IS: \
+     `CREATE RULE big AS MATCH .. FOLD .. REQUIRE .. YIELD KEY a, ..`, then \
+     `MATCH (a) WHERE a IS big DERIVE ..`";
+
+/// Refuses a rule whose DERIVE clauses state what a DERIVE cannot honor.
+///
+/// FOLD groups rows by the KEY, and REQUIRE, a post-FOLD WHERE, BEST BY and
+/// PRIORITY then drop some; a DERIVE head declares no KEY. An endpoint that
+/// nothing binds to a node is no endpoint. Ignoring them wrote what the
+/// conditions discard, and a blank node for the endpoint.
+///
+/// Checked when a command names the rule and before it reads a row, not by the
+/// compiler: a registered rule is compiled again at every open, and one that
+/// no longer compiles would keep the store from opening.
+///
+/// # Errors
+///
+/// [`LocyError::EvaluationError`] naming the clause part or the endpoint.
+fn refuse_unhonored_parts(rule_name: &str, rule: &CompiledRule) -> Result<(), LocyError> {
+    let refuse = |message: String| {
+        Err(LocyError::EvaluationError {
+            message: format!("DERIVE {rule_name}: {message}"),
+        })
+    };
+    let derives = |clause: &&CompiledClause| matches!(clause.output, RuleOutput::Derive(_));
+    if !rule.clauses.iter().any(|clause| derives(&clause)) {
+        return Ok(());
+    }
+    // One priority for every clause drops nothing.
+    if rule
+        .clauses
+        .windows(2)
+        .any(|pair| pair[0].priority != pair[1].priority)
+    {
+        return refuse(
+            "the clauses have different PRIORITY values, which choose among the facts of a KEY, \
+             and a DERIVE head declares no KEY. State the PRIORITY in a rule with YIELD KEY and \
+             derive from that rule with IS"
+                .to_string(),
+        );
+    }
+    for clause in rule.clauses.iter().filter(derives) {
+        let CompiledClause {
+            match_pattern: _,
+            where_conditions: _,
+            along,
+            fold,
+            require,
+            having,
+            best_by,
+            output,
+            priority: _,
+            model_invocations: _,
+            hidden_yield_cols: _,
+            binding,
+        } = clause;
+        let grouped = [
+            ("FOLD", !fold.is_empty()),
+            ("REQUIRE", !require.is_empty()),
+            ("WHERE after FOLD", !having.is_empty()),
+            ("BEST BY", best_by.is_some()),
+        ];
+        let stated: Vec<&str> = grouped
+            .into_iter()
+            .filter_map(|(part, stated)| stated.then_some(part))
+            .collect();
+        if !stated.is_empty() {
+            return refuse(format!(
+                "{} cannot be applied, since a DERIVE head declares no KEY to group by. {FOLD_ADVICE}",
+                stated.join(", "),
+            ));
+        }
+        let (RuleOutput::Derive(head), Some(plan)) = (output, binding.plan()) else {
+            continue;
+        };
+        for endpoint in bound_endpoints(head) {
+            let computed =
+                along.iter().any(|a| a.name == endpoint) || plan.exposure.contains_key(endpoint);
+            if computed {
+                continue;
+            }
+            match plan.scope.get(endpoint) {
+                None => {
+                    return refuse(format!(
+                        "'{endpoint}' in the head is not bound to a node: nothing in the rule's \
+                         body binds it. Write (NEW {endpoint}:Label) to create a node; a NEW node \
+                         is known only in the pattern that creates it"
+                    ));
+                }
+                Some(source) if holds_relationship(plan, source) => {
+                    return refuse(format!(
+                        "'{endpoint}' in the head is not bound to a node but to a relationship"
+                    ));
+                }
+                // A list of a quantified group is derived from per item, and
+                // the kind of a computed value is known only from the value.
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the binder of a variable makes it a relationship in every row.
+fn holds_relationship(plan: &ClauseBindingPlan, source: &VarSource) -> bool {
+    match source {
+        VarSource::Match(kind) => *kind == ColumnKind::Edge,
+        VarSource::RefPosition { r, pos } => plan.refs[*r].positions[*pos].kind == ColumnKind::Edge,
+        VarSource::Generator { .. } | VarSource::YieldAlias(_) => false,
+    }
+}
+
 /// Expand a bindings row over any group variables the DERIVE head references.
 ///
 /// A variable bound inside a quantified path pattern is a GQL group variable —
@@ -352,7 +526,9 @@ async fn collect_derive_facts_inner(
 ///
 /// Rows that reference no group variable are returned unchanged, so the common
 /// case allocates nothing beyond the clone.
-fn expand_group_bindings(derive_clause: &DeriveClause, row: &FactRow) -> Vec<FactRow> {
+///
+/// `endpoints` are the head's [`bound_endpoints`].
+fn expand_group_bindings(endpoints: &[&str], row: &FactRow) -> Vec<FactRow> {
     use uni_common::Value;
 
     // Group variables all have one element per iteration, so they are the same
@@ -372,10 +548,10 @@ fn expand_group_bindings(derive_clause: &DeriveClause, row: &FactRow) -> Vec<Fac
             .collect()
     };
 
-    let grouped: Vec<(String, Vec<Value>)> = derive_head_variables(derive_clause)
-        .into_iter()
-        .filter_map(|var| match row.get(var.as_str()) {
-            Some(Value::List(items)) => as_nodes(items).map(|nodes| (var, nodes)),
+    let grouped: Vec<(&str, Vec<Value>)> = endpoints
+        .iter()
+        .filter_map(|var| match row.get(*var) {
+            Some(Value::List(items)) => as_nodes(items).map(|nodes| (*var, nodes)),
             _ => None,
         })
         .collect();
@@ -393,37 +569,42 @@ fn expand_group_bindings(derive_clause: &DeriveClause, row: &FactRow) -> Vec<Fac
         .map(|i| {
             let mut expanded = row.clone();
             for (name, items) in &grouped {
-                expanded.insert(name.clone(), items[i].clone());
+                expanded.insert((*name).to_string(), items[i].clone());
             }
             expanded
         })
         .collect()
 }
 
-/// The node variables a DERIVE head references, so `expand_group_bindings` only
-/// expands what the head actually uses.
-fn derive_head_variables(derive_clause: &DeriveClause) -> Vec<String> {
+/// The endpoints of a DERIVE head that name a node of the body, in order.
+///
+/// A `NEW` endpoint is none: it names the node it creates.
+fn bound_endpoints(derive_clause: &DeriveClause) -> Vec<&str> {
     match derive_clause {
         DeriveClause::Patterns(patterns) => patterns
             .iter()
-            .flat_map(|p| [p.source.variable.clone(), p.target.variable.clone()])
-            .filter(|v| !v.is_empty())
+            .flat_map(|p| [&p.source, &p.target])
+            .filter(|spec| !spec.is_new)
+            .map(|spec| spec.variable.as_str())
             .collect(),
-        DeriveClause::Merge(a, b) => vec![a.clone(), b.clone()],
+        DeriveClause::Merge(a, b) => vec![a.as_str(), b.as_str()],
     }
 }
 
 /// Extract vertex and edge inspection data from a DeriveClause + bindings row.
+///
+/// `values` are the head's [`pattern_values`] for `row`.
 fn extract_vertex_edge_data(
     derive_clause: &DeriveClause,
     row: &FactRow,
+    values: &[PatternValues],
     vertices: &mut HashMap<String, Vec<Properties>>,
     edges: &mut Vec<DerivedEdge>,
-) -> Result<(), LocyError> {
+) {
     match derive_clause {
         DeriveClause::Patterns(patterns) => {
-            for pattern in patterns {
-                extract_from_pattern(pattern, row, vertices, edges)?;
+            for (pattern, values) in patterns.iter().zip(values) {
+                extract_from_pattern(pattern, row, values, vertices, edges);
             }
         }
         DeriveClause::Merge(a, b) => {
@@ -440,16 +621,16 @@ fn extract_vertex_edge_data(
             });
         }
     }
-    Ok(())
 }
 
 /// Extract vertex/edge data from a single DerivePattern.
 fn extract_from_pattern(
     pattern: &DerivePattern,
     row: &FactRow,
+    values: &PatternValues,
     vertices: &mut HashMap<String, Vec<Properties>>,
     edges: &mut Vec<DerivedEdge>,
-) -> Result<(), LocyError> {
+) {
     let source = &pattern.source;
     let target = &pattern.target;
     let edge = &pattern.edge;
@@ -467,15 +648,13 @@ fn extract_from_pattern(
 
     // A NEW node has no binding in the row: its properties are the ones it
     // is created with.
-    let source_props = if source.is_new {
-        super::locy_ast_builder::new_node_properties(source, row)?
-    } else {
-        node_properties_from_binding(&source.variable, row)
+    let source_props = match &values.source {
+        Some(created) => created.clone(),
+        None => node_properties_from_binding(&source.variable, row),
     };
-    let target_props = if target.is_new {
-        super::locy_ast_builder::new_node_properties(target, row)?
-    } else {
-        node_properties_from_binding(&target.variable, row)
+    let target_props = match &values.target {
+        Some(created) => created.clone(),
+        None => node_properties_from_binding(&target.variable, row),
     };
 
     if source.is_new {
@@ -491,20 +670,14 @@ fn extract_from_pattern(
             .push(target_props.clone());
     }
 
-    let edge_props = match &edge.properties {
-        Some(expr) => eval_map_expr(expr, row)?,
-        None => Properties::new(),
-    };
-
     edges.push(DerivedEdge {
         edge_type: edge.edge_type.clone(),
         source_label,
         source_properties: source_props,
         target_label,
         target_properties: target_props,
-        edge_properties: edge_props,
+        edge_properties: values.edge.clone().unwrap_or_default(),
     });
-    Ok(())
 }
 
 /// Extract properties from a binding row for a node variable.
@@ -530,15 +703,114 @@ fn node_label_from_binding(var: &str, row: &FactRow) -> String {
 ///
 /// An evaluation error, or a value that is not a map, is an error; both used to
 /// report the derived edge with no properties at all.
-pub(crate) fn eval_map_expr(
+pub(super) fn eval_map_expr(
     expr: &uni_cypher::ast::Expr,
-    row: &FactRow,
+    bindings: &Bindings<'_>,
 ) -> Result<Properties, LocyError> {
     use uni_common::Value;
-    match eval_expr(expr, row)? {
+    match eval_bound(expr, bindings)?.into_owned() {
         Value::Map(m) => Ok(m),
         other => Err(LocyError::TypeError {
             message: format!("DERIVE properties must be a map, got {other:?}"),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use uni_common::{Node, Value, Vid};
+    use uni_cypher::locy_ast::{DeriveEdgeSpec, DeriveNodeSpec};
+
+    use super::*;
+
+    /// The head `(a)-[:X {w: <w>, u: 'k'}]->(<target>)`.
+    fn head(w: &str, target: DeriveNodeSpec) -> DeriveClause {
+        DeriveClause::Patterns(vec![DerivePattern {
+            source: endpoint("a", false),
+            edge: DeriveEdgeSpec {
+                edge_type: "X".to_string(),
+                properties: Some(
+                    uni_cypher::parse_expression(&format!("{{w: {w}, u: 'k'}}")).expect("parse"),
+                ),
+            },
+            target,
+            direction: uni_cypher::ast::Direction::Outgoing,
+        }])
+    }
+
+    fn endpoint(variable: &str, is_new: bool) -> DeriveNodeSpec {
+        DeriveNodeSpec {
+            is_new,
+            variable: variable.to_string(),
+            labels: Vec::new(),
+            properties: None,
+        }
+    }
+
+    fn node(vid: u64) -> Value {
+        Value::Node(Node {
+            vid: Vid::from(vid),
+            labels: vec!["N".to_string()],
+            properties: Properties::new(),
+        })
+    }
+
+    /// The statements that write one fact per value, from node `i` to `i + 100`.
+    fn statements(head: &DeriveClause, values: &[Value]) -> Vec<DeriveStatement> {
+        let params = uni_common::Params::new();
+        let queries = values
+            .iter()
+            .zip(0u64..)
+            .flat_map(|(value, i)| {
+                let row = FactRow::from([
+                    ("a".to_string(), node(i)),
+                    ("b".to_string(), node(i + 100)),
+                    ("v".to_string(), value.clone()),
+                ]);
+                let values = pattern_values(head, &Bindings::with_params(&row, &params))
+                    .expect("the maps evaluate");
+                derive_statements(head, &row, &values).expect("the endpoints are nodes")
+            })
+            .collect();
+        batch_derive_statements(queries)
+    }
+
+    /// Facts whose relationship differs in its values share one statement, and
+    /// each keeps its value, of whatever type.
+    #[test]
+    fn facts_of_different_values_share_a_statement() {
+        let values = [
+            Value::Int(1),
+            Value::Float(1.0),
+            Value::Null,
+            Value::from("x"),
+            Value::List(vec![Value::Int(1), Value::from("y")]),
+        ];
+        let statements = statements(&head("v", endpoint("b", false)), &values);
+        assert_eq!(statements.len(), 1);
+        assert_eq!(statements[0].facts, values.len());
+        let Some(Value::List(rows)) = statements[0].params.get(DERIVE_FACTS_PARAM) else {
+            panic!("a batched statement unwinds its facts");
+        };
+        for ((row, value), i) in rows.iter().zip(&values).zip(0i64..) {
+            let expected = HashMap::from([
+                ("a".to_string(), Value::Int(i)),
+                ("b".to_string(), Value::Int(i + 100)),
+                // `u` and `w`: the builder writes the keys in order.
+                (format!("{DERIVE_PROPERTY_KEY}0"), Value::from("k")),
+                (format!("{DERIVE_PROPERTY_KEY}1"), value.clone()),
+            ]);
+            assert_eq!(*row, Value::Map(expected));
+        }
+    }
+
+    /// A statement that creates a node carries that node's own identity.
+    #[test]
+    fn a_new_node_has_a_statement_of_its_own() {
+        let mut target = endpoint("z", true);
+        target.labels = vec!["Z".to_string()];
+        let statements = statements(&head("v", target), &[Value::Int(1), Value::Int(1)]);
+        assert_eq!(statements.len(), 2);
+        assert!(statements.iter().all(|s| s.facts == 1));
     }
 }

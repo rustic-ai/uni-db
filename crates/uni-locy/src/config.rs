@@ -102,6 +102,9 @@ pub struct LocyConfig {
     /// When true, groups flagged with shared probabilistic dependencies use
     /// exact BDD-based probability computation instead of the independence
     /// assumption (MNOR/MPROD). Defaults to false (independence mode).
+    ///
+    /// `semiring = BddExact` alone does the same. Whoever evaluates asks
+    /// [`LocyConfig::resolve`], which reads both.
     pub exact_probability: bool,
     /// Maximum number of BDD variables (unique base facts) allowed per
     /// aggregation group. If a group exceeds this limit, it falls back to
@@ -191,6 +194,9 @@ pub struct LocyConfig {
     /// program that derives many facts only to write a few of them (a
     /// `DERIVE` over the last rule of a chain) pays for the rest only if they
     /// are returned. Commands are answered the same whatever is returned.
+    ///
+    /// A rule that [`Self::goal_directed`] leaves to the first read of the
+    /// derived facts is held to it too: one not named here is never derived.
     pub returned_rules: ReturnedRules,
 }
 

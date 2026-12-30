@@ -6,6 +6,8 @@ Condensed syntax reference for the OpenCypher dialect supported by Uni DB.
 
 ## 1. Clause Reference
 
+One call runs one statement: there is no `;`. A statement ends with `RETURN`, with a writing clause (`CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE`, `FOREACH`) or with `CALL`; one that ends in `MATCH`, `UNWIND` or `WITH` is refused. After `RETURN` come only `ORDER BY`, `SKIP`, `LIMIT`, `UNION` and the time-travel clause (section 8): any other clause after it is a syntax error, so use `WITH` to go on. A blank line in the code blocks below separates statements that are run one by one.
+
 ### MATCH
 
 ```cypher
@@ -34,8 +36,9 @@ RETURN p.name, friend.name
 ### CREATE
 
 ```cypher
-CREATE (n:Label {prop1: val1, prop2: val2})
-CREATE (a)-[:TYPE {prop: val}]->(b)
+CREATE (n:Person {name: 'Alice', age: 30})
+
+CREATE (a:Person {name: 'Bob'})-[:KNOWS {since: 2020}]->(b:Person {name: 'Carol'})
 ```
 
 Each expression creates a NEW node/edge. Use variable binding to reference the same node across patterns.
@@ -50,7 +53,7 @@ CREATE (a)-[:KNOWS {since: 2023}]->(b)
 Upsert -- create if not exists, update if exists.
 
 ```cypher
-MERGE (n:Label {key_prop: value})
+MERGE (n:Person {name: 'Alice'})
 ON CREATE SET n.created = datetime()
 ON MATCH SET n.last_seen = datetime()
 RETURN n
@@ -83,24 +86,36 @@ The CTE name takes no column list (`WITH RECURSIVE name AS (anchor UNION recursi
 ### RETURN
 
 ```cypher
-RETURN n.name, n.age                    // Columns
-RETURN n.name AS person_name            // Aliases
-RETURN DISTINCT n.city                  // Deduplicate
-RETURN n ORDER BY n.age DESC            // Ordering
-RETURN n SKIP 20 LIMIT 10              // Pagination
-RETURN count(*) AS total                // Aggregation
+MATCH (n:Person) RETURN n.name, n.age            // Columns
+
+MATCH (n:Person) RETURN n.name AS person_name    // Aliases
+
+MATCH (n:Person) RETURN DISTINCT n.city          // Deduplicate
+
+MATCH (n:Person) RETURN n ORDER BY n.age DESC    // Ordering
+
+MATCH (n:Person) RETURN n SKIP 20 LIMIT 10       // Pagination
+
+MATCH (n:Person) RETURN count(*) AS total        // Aggregation
 ```
 
 ### WHERE
 
 ```cypher
 MATCH (n:Person) WHERE n.age > 25 AND n.active = true RETURN n
+
 MATCH (n:Person) WHERE n.name STARTS WITH 'A' RETURN n           // also: CONTAINS, ENDS WITH
+
 MATCH (n:Person) WHERE n.name =~ '.*lice.*' RETURN n             // Regex (Rust regex engine)
+
 MATCH (n:Person) WHERE n.name IN ['Alice', 'Bob'] RETURN n
+
 MATCH (n:Person) WHERE n.email IS NOT NULL RETURN n
+
 MATCH (n:Person) WHERE exists(n.email) RETURN n                  // same test; exists() takes one property only
+
 MATCH (n) WHERE n IS :Admin|Owner RETURN n                        // label test (one label or a disjunction)
+
 MATCH (n:Person) WHERE EXISTS { MATCH (n)-[:KNOWS]->() } RETURN n
 ```
 
@@ -119,18 +134,24 @@ MATCH (n:Person {name: name}) RETURN n
 
 ```cypher
 MATCH (n:Person {name: 'Alice'}) DELETE n              // Must have no edges
+
 MATCH (n:Person {name: 'Alice'}) DETACH DELETE n       // Removes all edges first
 ```
 
 ### SET / REMOVE
 
 ```cypher
-SET n.age = 31, n.updated = datetime()   // Set properties
-SET n = {name: 'Alice', age: 30}          // Replace ALL properties
-SET n += {city: 'NY', verified: true}     // Merge properties (upsert keys)
-SET n:Employee                             // Add label
-REMOVE n.temporary_field                   // Remove property (sets to null)
-REMOVE n:Employee                          // Remove label
+MATCH (n:Person {name: 'Alice'}) SET n.age = 31, n.updated = datetime()   // Set properties
+
+MATCH (n:Person {name: 'Alice'}) SET n = {name: 'Alice', age: 30}          // Replace ALL properties
+
+MATCH (n:Person {name: 'Alice'}) SET n += {city: 'NY', verified: true}     // Merge properties (upsert keys)
+
+MATCH (n:Person {name: 'Alice'}) SET n:Employee                             // Add label
+
+MATCH (n:Person {name: 'Alice'}) REMOVE n.temporary_field                   // Remove property (sets to null)
+
+MATCH (n:Person {name: 'Alice'}) REMOVE n:Employee                          // Remove label
 ```
 
 ### CALL ... YIELD
@@ -184,20 +205,29 @@ SET c.n = c.n + 1
 
 ```cypher
 MATCH (n) RETURN *                    // Any node, bound to variable n
+
 MATCH (n:Person) RETURN *             // Node with label
+
 MATCH (n:Person:Employee) RETURN *    // Multiple labels
+
 MATCH (n {name: 'Alice'}) RETURN *    // Property filter
-MATCH () RETURN *                     // Anonymous node
+
+MATCH () RETURN count(*)              // Anonymous node (RETURN * needs a variable)
 ```
 
 ### Edge Patterns
 
 ```cypher
 MATCH (a)-[r]->(b) RETURN r                 // Outgoing
+
 MATCH (a)<-[r]-(b) RETURN r                 // Incoming
+
 MATCH (a)-[r]-(b) RETURN r                  // Undirected
+
 MATCH (a)-[r:KNOWS]->(b) RETURN r           // Typed
+
 MATCH (a)-[r:KNOWS|FRIEND_OF]->(b) RETURN r // Multiple types (OR)
+
 MATCH (a)-[r:KNOWS {since: 2020}]->(b) RETURN r // With properties
 ```
 
@@ -245,6 +275,8 @@ WHERE b.age > 30
 RETURN b.name
 ```
 
+A pattern whose inside names variables (`x`, `y` above) needs a declared relationship type (`CREATE EDGE TYPE KNOWS FROM Person TO Person`); over an undeclared one, leave the inner nodes and relationship unnamed.
+
 A `WHERE` inside the parentheses (`((x)-[:KNOWS]->(y) WHERE y.age > 30){1,3}`) is not supported yet: the parser rejects it with an error rather than ignore the predicate. Filter in the enclosing `WHERE` instead, as above; note that this tests the end node `b` only, not every hop.
 
 ### Path Patterns
@@ -259,6 +291,10 @@ MATCH p = shortestPath((a:Person)-[:KNOWS*]-(b:Person))
 WHERE a.name = 'Alice' AND b.name = 'Bob'
 RETURN p
 
+// To every node reached: an end needs no label
+MATCH p = shortestPath((a:Person {name: 'Alice'})-[*]->(b))
+RETURN b, length(p)
+
 // All shortest paths
 MATCH p = allShortestPaths((a:Person)-[:KNOWS*]-(b:Person))
 RETURN p
@@ -268,11 +304,13 @@ RETURN p
 
 ```cypher
 // Pattern comprehension
-RETURN [(a)-[:KNOWS]->(b) WHERE b.age > 25 | b.name] AS friends_over_25
+MATCH (a:Person) RETURN [(a)-[:KNOWS]->(b) WHERE b.age > 25 | b.name] AS friends_over_25
+
 // List comprehension
 RETURN [x IN range(1, 10) WHERE x % 2 = 0 | x * x] AS even_squares
+
 // Map projection
-RETURN n{.name, .age, city: n.address.city} AS person_data
+MATCH (n:Person) RETURN n{.name, .age, city: n.address.city} AS person_data
 ```
 
 ---
@@ -310,7 +348,7 @@ MATCH (n) RETURN REDUCE(total = 0, x IN n.scores | total + x) AS sum
 
 ### Parameters
 
-`$name` syntax prevents injection and enables plan caching. Session variables: `$session.tenant_id` (set via `session.params().set("tenant_id", "val")`).
+`$name` syntax prevents injection and enables plan caching. Session variables: `$session.tenant_id` (set via `session.params().set("tenant_id", "val")`; also read in the session's transactions and prepared statements, each statement with the values set when it starts).
 
 ---
 
@@ -407,15 +445,21 @@ Non-aggregated columns in RETURN become implicit GROUP BY keys.
 
 **Duration:** `duration.between(start, end)`, `duration.inMonths()`, `duration.inDays()`, `duration.inSeconds()`
 
-**Temporal property accessors:** `.year`, `.month`, `.day`, `.hour`, `.minute`, `.second`, `.timezone`
+**Temporal property accessors:** `.year`, `.month`, `.day`, `.hour`, `.minute`, `.second`, `.timezone`, on a temporal value: `n.born.year`. On a node, `n.year` is the property `year`.
+
+**Writing:** a `DATE`, `TIME` or `DATETIME` property takes a value of its type (`date('2024-01-31')`, or the Python / Rust value as a parameter); a number is a type error. A `TIMESTAMP` property also takes an integer, which it reads as nanoseconds since 1970-01-01 UTC.
 
 ### Temporal Validity
 
 ```cypher
 MATCH (e:Event) WHERE uni.temporal.validAt(e, 'valid_from', 'valid_to', datetime($time)) RETURN e  // half-open interval
+
 MATCH (e:Event) WHERE e VALID_AT datetime('2024-06-15T12:00:00Z') RETURN e                          // macro shorthand
+
 MATCH (e:Event) WHERE e VALID_AT(datetime($t), 'start_date', 'end_date') RETURN e                   // custom props
 ```
+
+The property names are literal strings, not parameters or expressions.
 
 ### BTIC Temporal Intervals
 
@@ -436,8 +480,11 @@ BTIC encodes half-open time intervals `[lo, hi)` as a single 24-byte property wi
 ```cypher
 // Store and query fuzzy historical dates
 CREATE (e:Event {name: 'WW2', period: btic('1939/1945')})
+
 MATCH (e:Event) WHERE btic_overlaps(e.period, btic('1940')) RETURN e.name
+
 MATCH (e:Event) WHERE e.period < btic('1950') RETURN e.name             // comparison operators
+
 MATCH (e:Event) RETURN btic_span_agg(e.period) AS total                 // aggregation
 ```
 
@@ -453,6 +500,7 @@ MATCH (e:Event) RETURN btic_span_agg(e.period) AS total                 // aggre
 
 ```cypher
 MATCH (d:Doc) RETURN d.title, similar_to(d.embedding, 'graph databases') AS score ORDER BY score DESC
+
 MATCH (d:Doc) RETURN d.title, similar_to([d.embedding, d.content], [$vec, 'term'], {method: 'weighted', weights: [0.7, 0.3]}) AS score
 ```
 
@@ -524,6 +572,8 @@ ALTER LABEL Person SET DESCRIPTION 'A human user'
 DROP LABEL IF EXISTS Person
 ```
 
+`ALTER` of a name that is not declared is an error.
+
 Labels, edge types and properties take an optional `DESCRIPTION '...'` (`CREATE LABEL Person (name STRING DESCRIPTION 'Full name') DESCRIPTION 'A human user'`); `ALTER ... SET PROPERTY p DESCRIPTION '...'` / `DROP DESCRIPTION` change it.
 
 A property may carry a constant `DEFAULT` (`CREATE LABEL Item (qty INT DEFAULT 1)`), stored when an insert omits the property; an explicit `NULL` stays NULL and existing rows are not backfilled. `DROP LABEL` / `DROP EDGE TYPE` are refused while data carries them; the error names the count.
@@ -539,7 +589,10 @@ DROP EDGE TYPE IF EXISTS KNOWS
 ### Indexes
 
 ```cypher
-CREATE LABEL Document (title STRING, embedding VECTOR(384))   // a vector index needs a VECTOR(N) property
+// Every index needs a declared property of a type it can hold
+CREATE LABEL Document (title STRING, embedding VECTOR(384))
+CREATE LABEL Article (content STRING)
+CREATE LABEL Data (metadata JSON, tags LIST<STRING>)
 CREATE INDEX idx_name FOR (p:Person) ON (p.name)
 CREATE VECTOR INDEX idx_embed FOR (d:Document) ON (d.embedding) OPTIONS { metric: 'cosine' }
 CREATE FULLTEXT INDEX idx_content FOR (a:Article) ON EACH [a.content]
@@ -567,6 +620,11 @@ CHECK is enforced by the bulk loader and the transactional path, which share one
 ### SHOW Commands
 
 `SHOW DATABASE`, `SHOW INDEXES`, `SHOW CONSTRAINTS`, `SHOW CONFIG`, `SHOW STATISTICS`
+
+- `SHOW CONFIG`: a row per option in effect, `name` and `value` (text such as `30s`; null when not set). Nested options are dotted (`compaction.check_interval`); of `file_sandbox.allowed_paths` only the number is shown.
+- `SHOW STATISTICS`: a row per label and edge type, with `type` (`Label` / `Edge`), `name`, `count` (rows flushes wrote, updates and deleted nodes included) and `live` (nodes or relationships seen now; scans the graph).
+
+A dropped label or edge type can be declared again on every route, as a new one: old properties, constraints, indexes and defaults do not come back. `PropertyChangeBlocked` refuses it while an old property that the new declaration lacks, or has with another type, cannot be dropped (a fork exists, or a row written since the drop has a value for it).
 
 ### Admin Commands
 
@@ -665,7 +723,7 @@ MATCH (n:Person) RETURN n.name, n.age VERSION AS OF 'snapshot-abc123'
 MATCH (n:Person) RETURN n.name, n.age TIMESTAMP AS OF '2025-01-15T12:00:00Z'
 ```
 
-The time-travel clause follows the whole query.
+The time-travel clause follows the whole query. An unknown id is `UniError::SnapshotNotFound` (`UniSnapshotNotFoundError`).
 
 ---
 
@@ -688,6 +746,15 @@ Output: one `plan` column holding the logical plan dump. For structured output (
 
 `PROFILE` is not a Cypher keyword; profile through the API. `session.query_with(q).profile()` executes the query and returns `(QueryResult, ProfileOutput)`.
 
+<!-- doc-run: setup
+from uni_db import Uni
+
+db = Uni.temporary()
+session = db.session()
+with session.tx() as tx:
+    tx.execute("CREATE (:Person {name: 'Alice'})-[:KNOWS]->(:Person {name: 'Bob'})")
+    tx.commit()
+-->
 ```python
 result, prof = session.query_with("MATCH (n:Person)-[:KNOWS]->(m:Person) RETURN n, m").profile()
 ```

@@ -5,7 +5,7 @@
 
 use crate::algo::algorithms::{Algorithm, RandomWalk, RandomWalkConfig};
 use crate::algo::procedure_template::{
-    GenericAlgoProcedure, GraphAlgoAdapter, negative_weight, opt_u64, parse_vid_arg,
+    GenericAlgoProcedure, GraphAlgoAdapter, arg_f64_where, negative_weight, opt_u64, parse_vid_arg,
 };
 use crate::algo::procedures::{AlgoResultRow, ValueType};
 use anyhow::{Result, anyhow};
@@ -58,8 +58,13 @@ impl GraphAlgoAdapter for RandomWalkAdapter {
                 .collect::<Result<Vec<Vid>>>()?
         };
 
-        let return_param = args.get(3).and_then(Value::as_f64).unwrap_or(1.0);
-        let in_out_param = args.get(4).and_then(Value::as_f64).unwrap_or(1.0);
+        // The walk divides by both.
+        let bias = |i: usize, name: &str| match args.get(i) {
+            None | Some(Value::Null) => Ok(1.0),
+            Some(_) => arg_f64_where(&args, i, Self::NAME, name, "greater than 0", |b| b > 0.0),
+        };
+        let return_param = bias(3, "returnFactor")?;
+        let in_out_param = bias(4, "inOutFactor")?;
         let seed = opt_u64(&args, 5, Self::NAME, "seed")?;
 
         Ok(RandomWalkConfig {
