@@ -2703,7 +2703,7 @@ impl<'a> LocyPlanBuilder<'a> {
         let after_fold =
             |expr: Expr| substitute_fold_aliases(expr, &fold_alias_subs, &post_fold_names);
 
-        let having = fold_clause
+        let having: Vec<Expr> = fold_clause
             .map(|c| {
                 c.having
                     .iter()

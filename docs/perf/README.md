@@ -9,7 +9,7 @@ because the machine it came from turns out to matter more than it looks.
 
 | document | measures | date | machine | gates? |
 |---|---|---|---|---|
-| [iai-baseline.json](iai-baseline.json) | reference instruction counts, 9 targets, **3** gated | 2026-09-17 | **CI** — 5 `ubuntu-xlarge` shards, 25 samples/target | **not now** — `perf-gate` in `ci.yml` compares with it, but is left out of the jobs a release needs until it is measured again |
+| [iai-baseline.json](iai-baseline.json) | reference instruction counts, 9 targets, **3** gated | 2026-12-30 | **CI** — 5 `linux-xlarge` shards on 4 nodes, 25 samples/target | **yes** — `perf-gate` in `ci.yml`, after a merge; a release needs it |
 | [iai-qualification-2026-08-12.md](iai-qualification-2026-08-12.md) | which hot paths *can* honestly be gated on instruction counts; 5 of 7 qualify | 2026-08-12 | Intel Core Ultra 9 185H, 22 cores, Linux 7.1.8 | no — a pilot, gates nothing |
 | [ann-2026-08-25.md](ann-2026-08-25.md) | ANN recall@10 vs QPS on SIFT-1M, against SIFT's own ground truth | 2026-08-25 | Intel Core Ultra 9 185H, 22 cores, Linux 7.1.8 | no |
 | [refine-policy-2026-08-26.md](refine-policy-2026-08-26.md) | which `refine_factor` IVF-PQ should default to | 2026-08-26 | see the document | no |
@@ -21,14 +21,18 @@ because the machine it came from turns out to matter more than it looks.
 
 ## Reading these safely
 
-**`iai-baseline.json` is waiting for a new measurement.** `perf-gate` and
-`perf-qualify.yml` moved from GitHub's `ubuntu-xlarge` to the self-hosted
-`linux-xlarge` pool after the baseline was taken, and 7.0.0 made two reads
-39-49% and one 65% cheaper. Until it is measured again the gate fails, and it
-is not among the jobs a release needs.
+**`iai-baseline.json` was measured again 2026-12-30**, on 7.1.0 and on the
+self-hosted `linux-xlarge` pool, where `perf-gate` runs since 2026-12-28. The
+one before came from GitHub's `ubuntu-xlarge` and from before 7.0.0, which made
+the three gated reads 39-66% cheaper. Never compare counts across the two pools:
+7.1.0 reads 9-10% more on the new one than the code just before 7.0.1 did on the
+old one, and 1% more at most when one machine measures both. The same
+three targets are gated: their cross-runner CV is 0.25-0.48%. The other two reads
+still vary too much, `parse_and_plan_cold` by 7.19% and
+`property_read_across_l0_l1` by 3.38%.
 
-**Regenerated 2026-09-17, and two targets were demoted.** The metric changed
-definition: `hot_paths_iai.rs` bounded its measured region with Callgrind's
+**On 2026-09-17 the metric changed, and two targets were demoted.** The bench had been
+blind: `hot_paths_iai.rs` bounded its measured region with Callgrind's
 `--toggle-collect` entry point, whose collection state is per-thread, so work
 Lance dispatches to tokio's blocking pool via `spawn_cpu` was never counted.
 `vertex_lookup_by_id` attributed 7,895 Ir to a query costing 7.4M, and
