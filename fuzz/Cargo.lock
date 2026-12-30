@@ -6913,7 +6913,7 @@ dependencies = [
 
 [[package]]
 name = "uni-btic"
-version = "7.1.0"
+version = "7.1.1"
 dependencies = [
  "chrono",
  "serde",
@@ -6922,7 +6922,7 @@ dependencies = [
 
 [[package]]
 name = "uni-common"
-version = "7.1.0"
+version = "7.1.1"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -6950,7 +6950,7 @@ dependencies = [
 
 [[package]]
 name = "uni-crdt"
-version = "7.1.0"
+version = "7.1.1"
 dependencies = [
  "rmp-serde",
  "rustc-hash",
@@ -6965,7 +6965,7 @@ dependencies = [
 
 [[package]]
 name = "uni-cypher"
-version = "7.1.0"
+version = "7.1.1"
 dependencies = [
  "pest",
  "pest_derive",
@@ -6990,7 +6990,7 @@ dependencies = [
 
 [[package]]
 name = "uni-plugin"
-version = "7.1.0"
+version = "7.1.1"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -7022,7 +7022,7 @@ dependencies = [
 
 [[package]]
 name = "uni-sparse-vector"
-version = "7.1.0"
+version = "7.1.1"
 dependencies = [
  "serde",
  "thiserror",
@@ -7030,7 +7030,7 @@ dependencies = [
 
 [[package]]
 name = "uni-store"
-version = "7.1.0"
+version = "7.1.1"
 dependencies = [
  "anyhow",
  "arc-swap",

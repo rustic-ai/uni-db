@@ -29,55 +29,55 @@
       "samples": 25
     },
     "baselines::baseline_session_only.session_only": {
-      "cv_pct": 0.246,
+      "cv_pct": 0.255,
       "gated": false,
-      "instructions": 108047,
+      "instructions": 99757,
       "reason": "calibration baseline; too small to gate",
       "samples": 25
     },
     "read_paths::expand_batch_one_hop_warm.warm": {
-      "cv_pct": 0.52,
+      "cv_pct": 0.857,
       "gated": true,
-      "instructions": 31073913,
+      "instructions": 17543558,
       "samples": 25
     },
     "read_paths::hnsw_top10_search.top10": {
-      "cv_pct": 0.285,
+      "cv_pct": 0.558,
       "gated": true,
-      "instructions": 27552983,
+      "instructions": 18540084,
       "samples": 25
     },
     "read_paths::parse_and_plan_cold.cold": {
-      "cv_pct": 2.555,
+      "cv_pct": 6.632,
       "gated": false,
-      "instructions": 20100015,
-      "reason": "cross-runner CV 1.60% against the pilot's 1.0% threshold (2026-09-17, 5 runners x 5 runs), leaving ~1.1% headroom under a 2% gate. Stable per-shard (medians span -0.30%..+0.86%); it is the run-to-run spread that disqualifies it.",
+      "instructions": 7369146,
+      "reason": "cross-runner CV 7.19% against the pilot's 1.0% threshold (2026-12-30, 5 runners x 5 runs)",
       "samples": 25
     },
     "read_paths::property_read_across_l0_l1.l0_over_l1": {
-      "cv_pct": 3.153,
+      "cv_pct": 3.959,
       "gated": false,
-      "instructions": 24029608,
-      "reason": "bimodal across runners (2026-09-17, 5 runners x 5 runs): shards 1-2 cluster at ~22.58M and shards 3-5 at ~24.14M, a ~6.5% split, cross-runner CV 2.25%. It did not fail this run, but a baseline pooled from one population and a PR measured on the other would exceed the 2% gate threefold.",
+      "instructions": 9803505,
+      "reason": "cross-runner CV 3.38% against the pilot's 1.0% threshold (2026-12-30, 5 runners x 5 runs)",
       "samples": 25
     },
     "read_paths::vertex_lookup_by_id.by_id": {
-      "cv_pct": 0.395,
+      "cv_pct": 0.756,
       "gated": true,
-      "instructions": 20721018,
+      "instructions": 7821603,
       "samples": 25
     },
     "write_paths::l0_to_l1_flush.l0_to_l1": {
-      "cv_pct": 0.459,
+      "cv_pct": 0.529,
       "gated": false,
-      "instructions": 60832090,
+      "instructions": 59186486,
       "reason": "IO-dominant: rejected by the qualification pilot's wall-clock-correlation leg (2026-08-12), not by variance",
       "samples": 25
     },
     "write_paths::transaction_commit_wal_on.wal_on": {
-      "cv_pct": 0.628,
+      "cv_pct": 3.644,
       "gated": false,
-      "instructions": 10611974,
+      "instructions": 1998567,
       "reason": "IO-dominant: rejected by the qualification pilot's wall-clock-correlation leg (2026-08-12), not by variance",
       "samples": 25
     }

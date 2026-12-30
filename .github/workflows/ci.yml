@@ -1266,9 +1266,6 @@ jobs:
   gate:
     if: github.repository == 'rustic-ai/uni-db'
     name: Test
-    # `perf-gate` is left out until docs/perf/iai-baseline.json is measured again
-    # on the linux-xlarge pool: the 2026-09-17 baseline comes from other machines
-    # and predates real improvements. Add it back together with the new baseline.
     needs:
       [
         tck-full,
@@ -1287,6 +1284,7 @@ jobs:
         loom-smoke,
         metamorphic-smoke,
         python-pydantic-py314,
+        perf-gate,
       ]
     runs-on: ubuntu-latest
     steps:

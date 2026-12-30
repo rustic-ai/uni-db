@@ -4,7 +4,7 @@ This document lists every CI job from `.github/workflows/pr.yml` and `.github/wo
 with the **exact command** to run it locally, plus prerequisites, ordering, and the local-only
 gotchas that bite.
 
-> **Source of truth = the workflow YAML.** This runbook mirrors the workflows as of 2026-12-26.
+> **Source of truth = the workflow YAML.** This runbook mirrors the workflows as of 2026-12-30.
 > If a command here disagrees with `.github/workflows/{pr,ci}.yml`, the YAML wins — update this doc.
 > **Bump the date above whenever you add a job or change a command.** The stamp is how drift gets
 > noticed: it sat at 2026-07-26 through four later edits while three PR-blocking jobs went
@@ -203,8 +203,7 @@ cargo nextest run --workspace --no-fail-fast \
 checks on an up-to-date branch, so they ran against the tree that was merged. To
 reproduce everything you need §2 **and** §3. Nothing here runs on a pull request,
 so a failure shows up only after the merge, and it blocks the release: the
-`Test` check that `release.yml` asks for needs every one of these jobs except
-`perf-gate`, which is left out until `docs/perf/iai-baseline.json` is measured again.
+`Test` check that `release.yml` asks for needs every one of these jobs.
 
 ### Static Guards — run these before every push
 
@@ -392,9 +391,6 @@ comment linking the issue. Do not add `-Zmiri-ignore-leaks`, and do not drop the
 crate from the lane.
 
 ### Perf Gate (instruction counts)
-
-This job fails at present and blocks nothing: its baseline was taken on other
-machines and before 7.0.0 (see `docs/perf/README.md`).
 
 ```bash
 # valgrind is what makes this metric deterministic, and is in no other job.
@@ -616,6 +612,16 @@ step behind it in the job. A red Release Guards log tells you one step failed,
 never how many would have; re-run to green rather than reading the log as a
 complete list.
 
+### macOS type check (local only) — before every release
+```bash
+rustup target add aarch64-apple-darwin   # one-time
+scripts/ci/check_macos_types.sh
+```
+
+No CI job compiles for macOS before the wheel builds of a release, and by then the
+crates are published: 7.1.0 did not compile there. The script finds errors in Rust
+code; C code and linking are left to the wheel builds.
+
 ### CUDA wheel-graph smoke
 ```bash
 cargo metadata --format-version=1 --manifest-path bindings/uni-db-cuda/Cargo.toml > /dev/null
@@ -810,14 +816,13 @@ cargo bench -p uni-db --bench commit_throughput
   like a code failure. Capture the status and stop if it is non-zero.
 - **Reranker real-ONNX tests** need network (HF). A flaky download is an infra failure, not a code
   failure — re-run before concluding.
-- **`docs/perf/iai-baseline.json` was regenerated 2026-09-17 and gates only 3
+- **`docs/perf/iai-baseline.json` was last measured 2026-12-30 and gates only 3
   targets.** The bench now bounds its measured region with Callgrind
   *instrumentation* (process-global) rather than *collection* (per-thread), so
   work Lance hands to tokio's blocking pool through `spawn_cpu` is counted. Two
   targets failed the pilot's CV < 1.0% rule under the honest metric and are
   recorded ungated with their own reasons: `parse_and_plan_cold` (cross-runner
-  CV 1.60%) and `property_read_across_l0_l1` (2.25%, bimodal across runner
-  populations, ~6.5% split).
+  CV 7.19%) and `property_read_across_l0_l1` (3.38%).
 
   To regenerate it after a metric change, dispatch **`perf-qualify.yml`** and
   rebuild from its artifacts. `--gate` takes the **fully-qualified** name
