@@ -1200,6 +1200,25 @@ mod tests {
         )
     }
 
+    /// This binary, to run the test `name` alone, for 150 seconds at most.
+    ///
+    /// Where there is no shell the test runner's own limit has to do.
+    fn alone(name: &str) -> std::process::Command {
+        let exe = std::env::current_exe().expect("current exe");
+        if cfg!(not(unix)) {
+            let mut command = std::process::Command::new(exe);
+            command.args(["--exact", name, "--nocapture"]);
+            return command;
+        }
+        let mut command = std::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg("ulimit -c 0; exec timeout 150 \"$0\" --exact \"$1\" --nocapture")
+            .arg(exe)
+            .arg(name);
+        command
+    }
+
     /// An augmenting path as long as the graph does not overflow the stack.
     ///
     /// An overflow aborts the process, so the search runs in a child process.
@@ -1208,17 +1227,13 @@ mod tests {
         const CHILD_ENV: &str = "UNI_TEST_CHILD";
         const N: u32 = 200_000;
         if std::env::var_os(CHILD_ENV).is_none() {
-            let out = std::process::Command::new("sh")
-                .arg("-c")
-                .arg("ulimit -c 0; exec timeout 150 \"$0\" --exact \"$1\" --nocapture")
-                .arg(std::env::current_exe().expect("current exe"))
-                .arg(concat!(
-                    "algorithms::graph_compute::scratch::tests::",
-                    "a_long_augmenting_path_does_not_overflow_the_stack"
-                ))
-                .env(CHILD_ENV, "1")
-                .output()
-                .expect("spawn child");
+            let out = alone(concat!(
+                "algorithms::graph_compute::scratch::tests::",
+                "a_long_augmenting_path_does_not_overflow_the_stack"
+            ))
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn child");
             let text = String::from_utf8_lossy(&out.stdout);
             assert!(text.contains("running 1 test"), "child ran nothing: {text}");
             let err = String::from_utf8_lossy(&out.stderr);

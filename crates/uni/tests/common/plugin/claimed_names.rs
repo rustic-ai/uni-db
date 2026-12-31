@@ -392,12 +392,16 @@ async fn copy_from_refuses_a_claimed_name() -> Result<()> {
     std::fs::write(&file, "t\na\nb\nc\n")?;
     for name in [LABEL, SCANNED, EDGE_TYPE] {
         provider.times_asked(name);
-        let copy = format!("COPY {name} FROM '{}'", file.display());
+        let copy = format!("COPY {name} FROM '{}'", crate::paths::slashed(&file));
         refused(&copy, db.session().run(&copy).await)?;
         // As a label, and as an edge type: an undeclared name may be either.
         assert!(provider.times_asked(name) <= 2, "{copy}: once per row");
     }
-    run(&db, &format!("COPY Free FROM '{}'", file.display())).await?;
+    run(
+        &db,
+        &format!("COPY Free FROM '{}'", crate::paths::slashed(&file)),
+    )
+    .await?;
     let rows = db.session().query("MATCH (n:Free) RETURN n.t").await?;
     assert_eq!(rows.len(), 3);
     Ok(())

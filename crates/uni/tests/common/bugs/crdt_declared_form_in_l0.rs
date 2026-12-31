@@ -24,8 +24,6 @@ use std::collections::HashMap;
 use anyhow::{Result, anyhow};
 use uni_db::{CrdtType, DataType, PromotePattern, Session, Uni, UniConfig, Value};
 
-use super::endpoint_conformance_writer_features::copy_tree;
-
 /// A valid ORSet holding `"x"`, as Cypher writes one.
 const ORSET: &str = r#"{"t":"os","d":{"dots":{"x":[["a",1]]},"vv":{"a":1}}}"#;
 
@@ -267,7 +265,7 @@ async fn crdt_declared_form_in_l0_fork_and_wal_replay() -> Result<()> {
         )
         .await?;
         failures.extend(check("primary [committed]", &reads(&session).await?, &want));
-        copy_tree(dir.path(), crashed.path())?;
+        crate::paths::copy_store(dir.path(), crashed.path())?;
         db.shutdown().await?;
     }
     let crashed_path = crashed.path().to_str().ok_or_else(|| anyhow!("path"))?;

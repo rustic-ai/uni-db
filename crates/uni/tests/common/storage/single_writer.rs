@@ -160,16 +160,16 @@ async fn a_closed_handles_lingering_session_cannot_write() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn different_prefixes_of_one_root_are_held_separately() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let a = Uni::open(format!("file://{}/root/a", dir.path().display()))
+    let a = Uni::open(crate::paths::file_uri(dir.path().join("root/a")))
         .config(quick_grace())
         .build()
         .await?;
-    let b = Uni::open(format!("file://{}/root/b", dir.path().display()))
+    let b = Uni::open(crate::paths::file_uri(dir.path().join("root/b")))
         .config(quick_grace())
         .build()
         .await?;
     assert_locked(
-        Uni::open(format!("file://{}/root/a", dir.path().display()))
+        Uni::open(crate::paths::file_uri(dir.path().join("root/a")))
             .config(quick_grace())
             .build()
             .await,
@@ -342,7 +342,8 @@ fn tree(
             let path = entry.path();
             if path.is_dir() {
                 walk(root, &path, out);
-            } else if let Ok(meta) = entry.metadata() {
+            } else if let Ok(meta) = std::fs::metadata(&path) {
+                // A listing on Windows may show the size a file had when it was made.
                 let rel = path.strip_prefix(root).unwrap().display().to_string();
                 out.insert(rel, (meta.len(), meta.modified().unwrap()));
             }
@@ -453,7 +454,7 @@ async fn a_hybrid_stores_local_directory_is_held() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let local = dir.path().join("local");
     let _h = Uni::open(local.to_str().unwrap())
-        .hybrid(&format!("file://{}/remote", dir.path().display()))
+        .hybrid(&crate::paths::file_uri(dir.path().join("remote")))
         .config(quick_grace())
         .build()
         .await?;

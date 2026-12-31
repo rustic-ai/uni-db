@@ -40,11 +40,11 @@ async fn fork_reopen(lose: bool, crash: bool) -> Result<()> {
         if crash {
             // Leak the handles, as a killed process leaves the files.
             let copy = tempfile::tempdir()?;
-            copy_tree(dir.path(), copy.path())?;
+            crate::paths::copy_store(dir.path(), copy.path())?;
             drop(fork);
             db.shutdown().await?;
             std::fs::remove_dir_all(dir.path())?;
-            copy_tree(copy.path(), dir.path())?;
+            crate::paths::copy_store(copy.path(), dir.path())?;
         } else {
             drop(fork);
             db.shutdown().await?;
@@ -107,15 +107,6 @@ fn files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     }
     out
-}
-
-fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
-    for file in files(from) {
-        let target = to.join(file.strip_prefix(from)?);
-        std::fs::create_dir_all(target.parent().expect("inside a directory"))?;
-        std::fs::copy(&file, target)?;
-    }
-    Ok(())
 }
 
 /// a fork closed with commits only in its WAL reuses no id.

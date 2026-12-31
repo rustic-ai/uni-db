@@ -82,7 +82,7 @@ fn count_files(root: &Path, needle: &str) -> usize {
             if p.is_dir() {
                 count_files(&p, needle)
             } else {
-                usize::from(p.to_string_lossy().contains(needle))
+                usize::from(crate::paths::slashed(&p).contains(needle))
             }
         })
         .sum()

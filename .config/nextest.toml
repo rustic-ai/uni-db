@@ -9,15 +9,16 @@
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 3 }
 
-# macOS only: a sync to disk costs far more there, and every test that flushes
-# many stores waits for the others' syncs. Measured beside the suite on 12 cores:
+# macOS and Windows: a sync to disk costs far more there, and every test that flushes
+# many stores waits for the others' syncs. Measured on macOS beside the suite on 12 cores:
 # `ssi_edge_history` and `a_name_of_any_length_is_stored` past 180 s (42-57 s
 # without the rest), `dotted_names` 205 s, `instrumented_get_edges_scaling` 357 s.
+# On Windows with 8 tests at a time `ssi_edge_history` took 145 s to more than 180 s.
 # Which test is the slowest changes from run to run, so the ceiling is one for
 # all. First, because the first override that sets a value wins; the test groups
 # below still apply.
 [[profile.default.overrides]]
-platform = 'cfg(target_os = "macos")'
+platform = 'cfg(any(target_os = "macos", windows))'
 slow-timeout = { period = "60s", terminate-after = 10 }
 
 # The three heavy issue #55 get_edges probes need BOTH a concurrency bound and a
@@ -114,7 +115,7 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 
 # Mirrored from the default profile; see the rationale there.
 [[profile.ci.overrides]]
-platform = 'cfg(target_os = "macos")'
+platform = 'cfg(any(target_os = "macos", windows))'
 slow-timeout = { period = "60s", terminate-after = 10 }
 
 # Mirrored from the default profile; see the rationale there.

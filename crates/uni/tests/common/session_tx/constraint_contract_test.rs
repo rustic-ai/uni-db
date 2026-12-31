@@ -288,7 +288,11 @@ async fn edge_exists_holds_on_copy_from() -> Result<()> {
         )?;
     }
     assert_constraint(
-        run(&s, &format!("COPY KNOWS FROM '{}'", csv.display())).await,
+        run(
+            &s,
+            &format!("COPY KNOWS FROM '{}'", crate::paths::slashed(&csv)),
+        )
+        .await,
         "COPY FROM",
     );
     assert_eq!(knows_count(&s).await?, 0);

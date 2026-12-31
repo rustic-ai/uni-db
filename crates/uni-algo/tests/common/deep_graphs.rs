@@ -7,7 +7,7 @@
 
 // Rust guideline compliant
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use uni_algo::algo::algorithms::{Algorithm, MaximalCliques, MaximalCliquesConfig};
 use uni_algo::algo::algorithms::{
@@ -22,16 +22,31 @@ use super::build_projection;
 const CHILD_ENV: &str = "UNI_TEST_CHILD";
 const N: u64 = 100_000;
 
+/// This binary, to run the test `name` alone, for 150 seconds at most.
+///
+/// Where there is no shell the test runner's own limit has to do.
+fn alone(name: &str) -> std::process::Command {
+    let exe = std::env::current_exe().expect("current exe");
+    if cfg!(not(unix)) {
+        let mut command = std::process::Command::new(exe);
+        command.args(["--exact", name, "--nocapture"]);
+        return command;
+    }
+    let mut command = std::process::Command::new("sh");
+    command
+        .arg("-c")
+        .arg("ulimit -c 0; exec timeout 150 \"$0\" --exact \"$1\" --nocapture")
+        .arg(exe)
+        .arg(name);
+    command
+}
+
 /// Runs `body` in a child process running only the test `name`.
 fn in_child(name: &str, body: impl FnOnce()) {
     if std::env::var_os(CHILD_ENV).is_some() {
         return body();
     }
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg("ulimit -c 0; exec timeout 150 \"$0\" --exact \"$1\" --nocapture")
-        .arg(std::env::current_exe().expect("current exe"))
-        .arg(format!("deep_graphs::{name}"))
+    let out = alone(&format!("deep_graphs::{name}"))
         .env(CHILD_ENV, "1")
         .stdin(Stdio::null())
         .output()

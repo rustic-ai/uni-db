@@ -159,7 +159,11 @@ async fn bulk_insert_and_copy_from_enforce_declared_endpoints() -> Result<()> {
         writeln!(f, "{},{}", id("a2").as_u64(), id("a").as_u64())?;
     }
     assert_violation(
-        run(&s, &format!("COPY R2 FROM '{}'", csv.display())).await,
+        run(
+            &s,
+            &format!("COPY R2 FROM '{}'", crate::paths::slashed(&csv)),
+        )
+        .await,
         "target",
         "COPY FROM",
     );

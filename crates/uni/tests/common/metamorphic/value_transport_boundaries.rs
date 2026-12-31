@@ -101,7 +101,7 @@ async fn copy_keeps_the_value() -> Result<()> {
             let file = dir
                 .path()
                 .join(format!("out-{declared}-{}.{format}", values.len()));
-            let file = file.display();
+            let file = crate::paths::slashed(&file);
             write(
                 &dbs[0],
                 &format!("COPY Src TO '{file}' WITH {{format: '{format}'}}"),

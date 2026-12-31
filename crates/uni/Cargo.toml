@@ -136,12 +136,22 @@ metrics-util = "0.20"
 # Randomized workload generation for the SSI invariant-oracle + chaos tests.
 proptest = { workspace = true }
 iai-callgrind = "0.16.1"
-# Process CPU clock (`CLOCK_PROCESS_CPUTIME_ID`) for the perf tests whose bounds
-# are on work done rather than wall time; see `tests/common/perf/cpu_clock.rs`.
-libc = "0.2"
 # Assembles the hand-written guests of the loader guest-error tests
 # (`tests/common/loaders/algorithm_guest_error_codes.rs`) from text.
 wat = "1"
+
+# Process CPU clock for the perf tests whose bounds are on work done rather than
+# wall time; see `tests/common/perf/cpu_clock.rs`.
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [[bench]]
 name = "algo_benchmarks"

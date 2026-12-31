@@ -197,8 +197,25 @@ enum SnapshotCmd {
     },
 }
 
+/// The stack of the thread that runs the command.
+///
+/// The main thread has 8 MiB on Linux and macOS, but 1 MiB on Windows, which a
+/// statement run by an unoptimized build overflows.
+const STACK_BYTES: usize = 8 << 20;
+
+fn main() -> Result<()> {
+    let command = std::thread::Builder::new()
+        .name("uni".to_owned())
+        .stack_size(STACK_BYTES)
+        .spawn(run)?;
+    match command.join() {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();

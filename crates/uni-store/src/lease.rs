@@ -34,6 +34,9 @@ pub const LEASE_PATH: &str = "catalog/writer_lease.json";
 /// Lock file name, in a local store's root directory.
 pub const LOCK_FILE: &str = "writer.lock";
 
+/// Beside it on Windows, where a locked file cannot be read: who holds the lock.
+pub const HOLDER_FILE: &str = "writer.holder";
+
 /// Lease timing.
 #[derive(Debug, Clone, Copy)]
 pub struct LeaseSettings {
@@ -233,12 +236,19 @@ pub async fn acquire_local(dir: &Path, grace: Duration) -> Result<LocalDirLock> 
                 file.rewind()?;
                 write!(file, "{}", holder_description())?;
                 file.sync_data()?;
+                // On Windows nobody else can read a locked file.
+                #[cfg(windows)]
+                std::fs::write(dir.join(HOLDER_FILE), holder_description())?;
                 return Ok(LocalDirLock { _file: file, path });
             }
             Err(std::fs::TryLockError::WouldBlock) => {
                 if std::time::Instant::now() >= deadline {
                     let mut holder = String::new();
-                    let _ = file.read_to_string(&mut holder);
+                    if cfg!(windows) {
+                        holder = std::fs::read_to_string(dir.join(HOLDER_FILE)).unwrap_or_default();
+                    } else {
+                        let _ = file.read_to_string(&mut holder);
+                    }
                     let holder = if holder.trim().is_empty() {
                         "another handle".to_string()
                     } else {

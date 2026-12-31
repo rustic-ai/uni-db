@@ -297,20 +297,6 @@ async fn a_delete_that_saw_only_some_edges_is_refused() -> Result<()> {
     Ok(())
 }
 
-fn copy_dir(from: &Path, to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let to = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &to)?;
-        } else {
-            std::fs::copy(entry.path(), to)?;
-        }
-    }
-    Ok(())
-}
-
 /// The files as a power loss leaves them, taken after each of the two commits,
 /// replay to what the running database held.
 #[tokio::test]
@@ -353,9 +339,9 @@ async fn a_refused_commit_is_not_replayed() -> Result<()> {
         let late = db.session().tx().await?;
         late.execute(second).await?;
         write(&db, &[first]).await?;
-        copy_dir(&path("db"), &path("between"))?;
+        crate::paths::copy_store(&path("db"), &path("between"))?;
         let outcome = late.commit().await.map(|_| ());
-        copy_dir(&path("db"), &path("after"))?;
+        crate::paths::copy_store(&path("db"), &path("after"))?;
         let mut found = vec![];
         for name in ["between", "after"] {
             let copy = open(name).await?;

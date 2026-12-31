@@ -15,7 +15,7 @@
 
 // Rust guideline compliant
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 /// Lexically normalize an absolute capability path for allow-list matching.
 ///
@@ -27,8 +27,9 @@ use std::path::{Component, Path, PathBuf};
 /// Returns `None` when the path is unsafe to admit:
 /// - it is **relative** (capability paths must be absolute), or
 /// - a `..` component would escape **above the filesystem root**, or
-/// - it contains a platform prefix (e.g. a Windows drive prefix), which the
-///   capability model does not model.
+/// - it starts with a Windows prefix other than a drive (`\\\\server\\share`), or
+/// - one of its names has a `:` behind a drive, which opens a stream inside
+///   another file.
 ///
 /// A `..` that stays within the root is resolved, not rejected — e.g.
 /// `/data/../etc` normalizes to `/etc`; admitting it here is safe because the
@@ -49,6 +50,7 @@ use std::path::{Component, Path, PathBuf};
 pub fn normalize_capability_path(path: &str) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     let mut has_root = false;
+    let mut on_drive = false;
     let mut depth: usize = 0; // count of Normal components above root
 
     for comp in Path::new(path).components() {
@@ -69,12 +71,18 @@ pub fn normalize_capability_path(path: &str) -> Option<PathBuf> {
                 depth -= 1;
                 out.pop();
             }
+            Component::Normal(c) if on_drive && c.to_string_lossy().contains(':') => return None,
             Component::Normal(c) => {
                 depth += 1;
                 out.push(c);
             }
-            // Windows drive/UNC prefixes are not part of the capability model.
-            Component::Prefix(_) => return None,
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {
+                    on_drive = true;
+                    out.push(comp.as_os_str());
+                }
+                _ => return None,
+            },
         }
     }
 
@@ -96,6 +104,23 @@ mod tests {
         assert_eq!(normalize_capability_path("./data/x"), None);
         assert_eq!(normalize_capability_path(""), None);
         assert_eq!(normalize_capability_path("../etc/passwd"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_is_kept_and_other_prefixes_are_refused() {
+        let norm = normalize_capability_path;
+        assert_eq!(norm(r"C:\data\.\f"), Some(PathBuf::from(r"C:\data\f")));
+        assert_eq!(norm("C:/data/../etc"), Some(PathBuf::from(r"C:\etc")));
+        for refused in [
+            "C:data",
+            r"C:\..\x",
+            r"\\server\share\f",
+            r"\\.\C:\f",
+            r"C:\data\f.txt:stream",
+        ] {
+            assert_eq!(norm(refused), None, "{refused}");
+        }
     }
 
     #[test]

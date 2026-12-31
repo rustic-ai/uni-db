@@ -265,10 +265,58 @@ const ESCAPED: &str = "x-";
 
 /// Whether a file can be called `name`, on every store and through every URL.
 ///
-/// Whitespace, control characters, `/`, `\` and `?` are what it cannot hold.
+/// Whitespace, control characters and `/ \ ? : * < > | "` are what it cannot
+/// hold. It cannot end with a dot, which Windows drops, nor be the name of a
+/// Windows device, with or without an extension.
+///
+/// # Examples
+///
+/// ```
+/// use uni_common::core::names::is_file_safe;
+///
+/// assert!(is_file_safe("Paper") && is_file_safe("Caf\u{e9}") && is_file_safe("v1.2"));
+/// assert!(!is_file_safe("is:a") && !is_file_safe("etc.") && !is_file_safe("Con"));
+/// ```
 #[must_use]
 pub fn is_file_safe(name: &str) -> bool {
+    let reserved = |c| matches!(c, ':' | '*' | '<' | '>' | '|' | '"');
+    was_file_safe(name) && !name.contains(reserved) && !name.ends_with('.') && !is_device(name)
+}
+
+/// What [`is_file_safe`] was up to 7.1.0, when it did not think of Windows.
+///
+/// Files that got their names by it are still there.
+#[must_use]
+pub fn was_file_safe(name: &str) -> bool {
     !name.contains(|c: char| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?'))
+}
+
+/// Whether Windows takes `name` for a device: `con`, `nul.txt`, `COM1`.
+fn is_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_lowercase();
+    match stem.as_str() {
+        "con" | "prn" | "aux" | "nul" | "conin$" | "conout$" => true,
+        port => ["com", "lpt"]
+            .iter()
+            .filter_map(|kind| port.strip_prefix(kind))
+            .any(|number| {
+                matches!(
+                    number,
+                    "0" | "1"
+                        | "2"
+                        | "3"
+                        | "4"
+                        | "5"
+                        | "6"
+                        | "7"
+                        | "8"
+                        | "9"
+                        | "\u{b9}"
+                        | "\u{b2}"
+                        | "\u{b3}"
+                )
+            }),
+    }
 }
 
 /// `name` in letters, digits, `_` and `-` of ASCII only, behind an `x-`.

@@ -192,6 +192,7 @@ pub async fn backup_store(storage: &StorageManager, dest: &StoreLocation) -> Res
         if is_fork_object(path)
             || path == "compaction.lock"
             || path == crate::lease::LOCK_FILE
+            || path == crate::lease::HOLDER_FILE
             || path == crate::lease::LEASE_PATH
             || path == "catalog/latest"
             || (flat && is_flat_root_metadata(path))

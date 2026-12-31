@@ -79,7 +79,7 @@ async fn test_parquet_export() -> anyhow::Result<()> {
     // Syntax: COPY Label TO 'file' WITH {format: 'parquet'}
     let query = format!(
         "COPY Person TO '{}' WITH {{format: 'parquet'}}",
-        export_path.to_str().unwrap()
+        crate::paths::slashed(&export_path)
     );
 
     let ast = uni_cypher::parse(&query)?;

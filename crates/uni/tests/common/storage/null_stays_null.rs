@@ -137,13 +137,6 @@ async fn read(
     Ok(())
 }
 
-/// A copy of an open database's directory: the image a crash would leave.
-async fn crash_image(from: &Path, to: &Path) -> Result<()> {
-    let copied = Command::new("cp").arg("-r").arg(from).arg(to).status()?;
-    anyhow::ensure!(copied.success(), "cp: {copied}");
-    Ok(())
-}
-
 fn finish(wrong: &[String]) {
     assert!(
         wrong.is_empty(),
@@ -272,7 +265,11 @@ async fn every_route_to_storage_keeps_a_null() -> Result<()> {
 
             let file = dir.path().join(format!("{label}.csv"));
             std::fs::write(&file, "k,v\ncopy-null,\nis-copy,1\n")?;
-            run(&db, &format!("COPY {label} FROM '{}'", file.display())).await?;
+            run(
+                &db,
+                &format!("COPY {label} FROM '{}'", crate::paths::slashed(&file)),
+            )
+            .await?;
             written
                 .0
                 .extend(["copy-null", "is-copy"].map(str::to_owned));
@@ -297,7 +294,7 @@ async fn every_route_to_storage_keeps_a_null() -> Result<()> {
     check(&db, "partly flushed").await?;
 
     let image = dir.path().join("image");
-    crash_image(&path, &image).await?;
+    crate::paths::copy_store(&path, &image)?;
     let replayed = Uni::open(image.to_string_lossy()).build().await?;
     check(&replayed, "replayed from the log").await?;
     replayed.flush().await?;

@@ -118,20 +118,6 @@ fn empty(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_dir(from: &Path, to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
-}
-
 #[tokio::test]
 async fn an_untouched_fork_is_sound() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -250,7 +236,7 @@ async fn a_copied_store_reads_the_original_and_says_so() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (original, copy) = (dir.path().join("original"), dir.path().join("copy"));
     build(&original).await?;
-    copy_dir(&original, &copy)?;
+    crate::paths::copy_store(&original, &copy)?;
 
     let db = open(&original).await?;
     let (fork, logged) = open_fork_logged(&db).await?;

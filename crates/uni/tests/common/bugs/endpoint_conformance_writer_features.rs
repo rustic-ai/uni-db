@@ -367,7 +367,7 @@ async fn endpoint_conformance_writer_features_preexisting_unmarked_manifest_is_a
         let db = open(dir.path()).await?;
         db.schema().edge_type("R", &["A"], &["F"]).apply().await?;
         assert_eq!(conformance(&db, "R")?, EndpointConformance::Enforced);
-        copy_tree(dir.path(), crashed.path())?;
+        crate::paths::copy_store(dir.path(), crashed.path())?;
         db.shutdown().await?;
     }
     let dir = crashed;
@@ -388,20 +388,5 @@ async fn endpoint_conformance_writer_features_preexisting_unmarked_manifest_is_a
     let db = open(dir.path()).await?;
     assert_eq!(conformance(&db, "R")?, EndpointConformance::Unverified);
     db.shutdown().await?;
-    Ok(())
-}
-
-/// Recursive copy of `src` into `dst`, skipping the database lock file.
-pub(crate) fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let to = dst.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_tree(&entry.path(), &to)?;
-        } else if !entry.file_name().to_string_lossy().ends_with(".lock") {
-            std::fs::copy(entry.path(), to)?;
-        }
-    }
     Ok(())
 }

@@ -60,7 +60,7 @@ dev = [
     "mypy>=1.0.0",
     "pytest>=7.0.0",
     "pytest-asyncio>=0.25.0",
-    "patchelf>=0.17",
+    "patchelf>=0.17; sys_platform == 'linux'",
     "pytest-xdist>=3.8.0",
     # Required by tests/test_repro_arrow_double_free.py, a Critical Arrow-FFI
     # double-free regression guard whose child process imports pyarrow. Declared
@@ -71,6 +71,8 @@ dev = [
     # Declared here so `uv sync --group dev` (what CI runs) makes it executable
     # rather than collect-error on a missing import.
     "hypothesis>=6.100",
+    # Windows has no time zone database of its own for `zoneinfo`.
+    "tzdata>=2025.2; sys_platform == 'win32'",
 ]
 
 [tool.uv]

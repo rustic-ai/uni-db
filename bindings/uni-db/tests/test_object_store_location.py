@@ -13,6 +13,7 @@ import json
 import os
 import tempfile
 import time
+from pathlib import Path
 
 import pytest
 
@@ -205,7 +206,7 @@ def _hybrid(builder_cls, root, host):
     bucket = os.path.join(root, "bucket")
     return (
         builder_cls.open(os.path.join(root, host))
-        .hybrid(os.path.join(root, host), "file://" + os.path.join(bucket, "g"))
+        .hybrid(os.path.join(root, host), Path(bucket, "g").as_uri())
         .storage_options({"uni_file_bucket_root": bucket})
         .config({"auto_flush_interval": None, "auto_flush_threshold": 10**9})
     )
@@ -237,7 +238,7 @@ def test_a_stale_hybrid_wal_is_refused_then_set_aside():
             _hybrid(uni_db.UniBuilder, root, "one").build()
         assert excinfo.value.segments == 1
         assert os.path.join(root, "one") in excinfo.value.wal
-        assert excinfo.value.store.endswith(os.path.join("bucket", "g"))
+        assert excinfo.value.store.endswith("/bucket/g")
 
         one = _hybrid(uni_db.UniBuilder, root, "one").set_aside_stale_wal().build()
         assert _count(one) == 1

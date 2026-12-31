@@ -19,7 +19,7 @@ use anyhow::Result;
 use uni_db::DataType;
 
 use super::declared_endpoint_violation_reads::ints;
-use super::endpoint_conformance_writer_features::{copy_tree, open};
+use super::endpoint_conformance_writer_features::open;
 
 /// A commit after a reopen survives a crash: its WAL segment's LSN is above
 /// the latest manifest's WAL mark, so replay does not skip it.
@@ -48,7 +48,7 @@ async fn wal_lsn_after_reopen_commit_survives_a_crash() -> Result<()> {
         tx.execute("CREATE (:A {v: 4})").await?;
         tx.commit().await?;
         // The committed state as a crash leaves it: copied while open.
-        copy_tree(dir.path(), crashed.path())?;
+        crate::paths::copy_store(dir.path(), crashed.path())?;
         db.shutdown().await?;
     }
     let db = open(crashed.path()).await?;

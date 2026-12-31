@@ -28,6 +28,8 @@ use anyhow::{Context, Result, anyhow};
 use uni_db::api::fork_diff::PromotePattern;
 use uni_db::{DataType, IndexType, ScalarType, Uni, UniConfig, Value};
 
+use crate::bugs::endpoint_conformance_writer_features::latest_manifest;
+
 /// What a store of a binary that did not register the rows of a bulk load lacks:
 /// the feature of a binary that does, and the mark of the finished pass.
 const BEFORE_REGISTRATION: [&str; 2] = ["bulk_uid_index", "stored_uids_registered"];
@@ -68,21 +70,6 @@ fn find_dir(root: &Path, name: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-/// The latest manifest's path and body.
-pub(super) fn latest_manifest(path: &Path) -> Result<(PathBuf, serde_json::Value)> {
-    let catalog = find_dir(path, "manifests")
-        .ok_or_else(|| anyhow!("no manifests"))?
-        .parent()
-        .ok_or_else(|| anyhow!("manifests has no parent"))?
-        .to_path_buf();
-    let latest = std::fs::read_to_string(catalog.join("latest"))?;
-    let manifest_path = catalog
-        .join("manifests")
-        .join(format!("{}.json", latest.trim()));
-    let body = serde_json::from_str(&std::fs::read_to_string(&manifest_path)?)?;
-    Ok((manifest_path, body))
 }
 
 /// Whether the latest manifest records that the stored vertices are registered.

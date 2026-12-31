@@ -103,8 +103,9 @@ async fn test_build_store_from_local_path() -> Result<()> {
 #[tokio::test]
 async fn test_build_store_from_file_url() -> Result<()> {
     let temp_dir = tempdir()?;
-    let path = temp_dir.path().to_str().unwrap();
-    let file_url = format!("file://{}", path);
+    let file_url = url::Url::from_file_path(temp_dir.path())
+        .expect("an absolute path")
+        .to_string();
 
     let (store, prefix) = build_store_from_url(&file_url).await?;
     assert!(prefix.as_ref().is_empty());

@@ -321,7 +321,10 @@ async fn copy_refuses_a_datetime_out_of_range() -> Result<()> {
     for (target, file) in [("Event", &nodes), ("AT", &edges)] {
         let tx = db.session().tx().await?;
         let outcome = tx
-            .execute(&format!("COPY {target} FROM '{}'", file.display()))
+            .execute(&format!(
+                "COPY {target} FROM '{}'",
+                crate::paths::slashed(&file)
+            ))
             .await
             .map(drop);
         tx.rollback();

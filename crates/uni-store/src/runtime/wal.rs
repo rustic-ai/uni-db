@@ -1983,10 +1983,17 @@ mod tests {
             wal.flush().await?;
         }
 
-        // Truncate segments with LSN <= 50
-        let start = std::time::Instant::now();
+        // A segment that is read and not understood is kept: only one whose
+        // name alone decides goes.
+        let old = list_with_timeout(&wal.store, Some(&wal.prefix), DEFAULT_TIMEOUT).await?;
+        for meta in old {
+            if parse_lsn_from_filename(&meta.location).is_some_and(|lsn| lsn <= 50) {
+                wal.store
+                    .put(&meta.location, "not a segment".into())
+                    .await?;
+            }
+        }
         wal.truncate_before(50).await?;
-        let duration = start.elapsed();
 
         // Verify only segments 51-100 remain
         let mutations = wal.replay().await?;
@@ -1994,13 +2001,6 @@ mod tests {
             mutations.len(),
             50,
             "Should have 50 mutations remaining (51-100)"
-        );
-
-        // Verify performance - should be fast (filename parsing, not downloading)
-        assert!(
-            duration.as_millis() < 1000,
-            "truncate_before took {}ms, expected < 1000ms (filename parsing should be fast)",
-            duration.as_millis()
         );
 
         Ok(())

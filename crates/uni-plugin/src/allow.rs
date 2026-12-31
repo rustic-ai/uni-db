@@ -17,6 +17,7 @@
 
 // Rust guideline compliant
 
+use std::borrow::Cow;
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -493,9 +494,15 @@ impl fmt::Display for Segments {
 /// a final `**` for one or more further segments (`/data/**`). `.` and `..`
 /// segments and doubled separators are refused: a pattern names a place, not a
 /// way to it.
+///
+/// A pattern for Windows starts with a drive: `C:/data/**` or `C:\data\**`. It
+/// is read alike everywhere, and admits nothing where there are no drives. Case
+/// matters but for the letter of the drive, so write a path as it is stored.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PathPattern {
     text: SmolStr,
+    /// The letter of the drive, in upper case.
+    drive: Option<char>,
     segments: Segments,
 }
 
@@ -506,9 +513,21 @@ impl PathPattern {
     /// else, and a path that is not UTF-8, is refused.
     #[must_use]
     pub fn admits(&self, path: &std::path::Path) -> bool {
-        use std::path::Component;
-        let mut components = path.components();
-        if components.next() != Some(Component::RootDir) {
+        use std::path::{Component, Prefix};
+        let mut components = path.components().peekable();
+        let drive = components.next_if(|c| matches!(c, Component::Prefix(_)));
+        let drive = match drive {
+            None => None,
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                    Some(char::from(letter).to_ascii_uppercase())
+                }
+                // A share of another machine, or a device.
+                _ => return false,
+            },
+            Some(_) => return false,
+        };
+        if drive != self.drive || components.next() != Some(Component::RootDir) {
             return false;
         }
         let segments = components
@@ -524,7 +543,13 @@ impl PathPattern {
 impl Pattern for PathPattern {
     fn parse(text: &str) -> Result<Self, PatternError> {
         let refuse = |reason: &str| PatternError::new(text, reason);
-        let rest = text
+        let (drive, path) = split_drive(text);
+        let path = if drive.is_some() {
+            Cow::Owned(path.replace('\\', "/"))
+        } else {
+            Cow::Borrowed(path)
+        };
+        let rest = path
             .strip_prefix('/')
             .ok_or_else(|| refuse("a path pattern must be absolute"))?;
         if text.contains('\0') {
@@ -535,11 +560,15 @@ impl Pattern for PathPattern {
             match glob.as_str() {
                 "" => return Err(refuse("a path segment is empty")),
                 "." | ".." => return Err(refuse("`.` and `..` are not allowed")),
+                name if drive.is_some() && name.contains(':') => {
+                    return Err(refuse("a name on a drive cannot contain `:`"));
+                }
                 _ => {}
             }
         }
         Ok(Self {
-            text: text.into(),
+            text: written(drive, &path).into(),
+            drive,
             segments,
         })
     }
@@ -549,10 +578,35 @@ impl Pattern for PathPattern {
     }
 
     fn meet(&self, other: &Self) -> Option<Self> {
+        if self.drive != other.drive {
+            return None;
+        }
         let segments = self.segments.meet(&other.segments, Glob::meet)?;
         Some(Self {
-            text: segments.to_string().into(),
+            text: written(self.drive, &segments.to_string()).into(),
+            drive: self.drive,
             segments,
         })
+    }
+}
+
+/// The letter of the drive that `text` starts with, in upper case, and the rest.
+///
+/// A resolved path of Windows has `\\\\?\\` before its drive.
+fn split_drive(text: &str) -> (Option<char>, &str) {
+    let mut chars = text.strip_prefix(r"\\?\").unwrap_or(text).chars();
+    match (chars.next(), chars.next()) {
+        (Some(letter), Some(':')) if letter.is_ascii_alphabetic() => {
+            (Some(letter.to_ascii_uppercase()), chars.as_str())
+        }
+        _ => (None, text),
+    }
+}
+
+/// `path` behind its drive, if it has one.
+fn written(drive: Option<char>, path: &str) -> String {
+    match drive {
+        Some(letter) => format!("{letter}:{path}"),
+        None => path.to_owned(),
     }
 }

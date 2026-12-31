@@ -340,10 +340,18 @@ async fn a_file_of_numbers_is_refused_for_a_date() -> Result<()> {
     ok(&source, "CREATE (:N {k: 1, day: 2020})").await?;
     for (label, format) in [("D", "csv"), ("D", "parquet"), ("N", "parquet")] {
         let file = files.path().join(format!("{label}.{format}"));
-        ok(&source, &format!("COPY {label} TO '{}'", file.display())).await?;
+        ok(
+            &source,
+            &format!("COPY {label} TO '{}'", crate::paths::slashed(&file)),
+        )
+        .await?;
         let db = Uni::in_memory().build().await?;
         declare_dates(&db).await?;
-        let outcome = run(&db, &format!("COPY T FROM '{}'", file.display())).await;
+        let outcome = run(
+            &db,
+            &format!("COPY T FROM '{}'", crate::paths::slashed(&file)),
+        )
+        .await;
         if label == "N" {
             assert!(matches!(outcome, Err(UniError::Type { .. })), "{outcome:?}");
         } else {

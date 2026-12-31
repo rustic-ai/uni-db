@@ -12,6 +12,16 @@ This guide covers all methods for installing Uni. If you already have a store wr
 | **Memory** | 4 GB RAM minimum, 16 GB recommended for large graphs |
 | **Disk** | SSD recommended for optimal performance |
 
+!!! note "Long paths on Windows"
+    Windows limits a path to 260 characters unless long paths are turned on. A
+    store keeps its files up to about 100 characters below its own directory, plus
+    the name of the label or relationship type, so a long name in a deep directory
+    can pass the limit; a flush then fails with `os error 3`. Keep the store's path
+    short, or set `LongPathsEnabled` to 1 under
+    `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem` and restart the program.
+    Python and the `uni` command take long paths then; a Rust program of your own
+    also needs a manifest with `longPathAware`.
+
 ---
 
 ## Rust Library

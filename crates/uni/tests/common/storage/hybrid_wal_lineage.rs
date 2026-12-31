@@ -48,7 +48,7 @@ impl Hosts {
 
     fn builder(&self, host: &str) -> uni_db::UniBuilder {
         Uni::open(self.local(host).to_str().unwrap())
-            .hybrid(&format!("file://{}", self.bucket.join("g").display()))
+            .hybrid(&crate::paths::file_uri(self.bucket.join("g")))
             .storage_option(
                 uni_db::store::location::FILE_BUCKET_ROOT_OPTION,
                 self.bucket.display().to_string(),
@@ -65,7 +65,7 @@ impl Hosts {
     }
 
     fn uri(&self) -> String {
-        format!("file://{}", self.bucket.join("g").display())
+        crate::paths::file_uri(self.bucket.join("g"))
     }
 }
 
@@ -166,7 +166,8 @@ async fn a_host_returning_after_another_wrote_is_refused() -> Result<()> {
                 assert_eq!(segments, 1, "flush_first={flush_first}");
                 assert_eq!(store, hosts.uri());
                 assert!(
-                    wal.contains(hosts.local("one").to_str().unwrap()),
+                    crate::paths::slashed(&wal)
+                        .contains(&crate::paths::slashed(hosts.local("one"))),
                     "the error names {wal}, not host one's directory"
                 );
             }
@@ -457,7 +458,7 @@ async fn a_copied_directory_supersedes_the_original() -> Result<()> {
     let hosts = Hosts::new()?;
     crash_with_unflushed(&hosts, true).await?;
     // The standby: a copy of host one's directory, opened as the store.
-    copy_dir(&hosts.local("one"), &hosts.local("standby"))?;
+    crate::paths::copy_store(&hosts.local("one"), &hosts.local("standby"))?;
     let db = hosts
         .builder("standby")
         .set_aside_stale_wal()
@@ -473,20 +474,6 @@ async fn a_copied_directory_supersedes_the_original() -> Result<()> {
     Ok(())
 }
 
-fn copy_dir(from: &Path, to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &target)?;
-        } else if entry.file_name() != "writer.lock" {
-            std::fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
-}
-
 /// A backup of a hybrid store follows the WAL it copied: a hybrid host that
 /// opens the copy with another WAL holding commits is refused.
 #[tokio::test]
@@ -498,7 +485,7 @@ async fn a_backup_of_a_hybrid_store_carries_its_claim() -> Result<()> {
     db.flush().await?;
     let dest = hosts.root.join("backup");
     db.session()
-        .run(&format!("BACKUP TO '{}'", dest.display()))
+        .run(&format!("BACKUP TO '{}'", crate::paths::slashed(&dest)))
         .await?;
     db.shutdown().await?;
     let claim: serde_json::Value =

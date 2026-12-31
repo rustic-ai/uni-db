@@ -201,8 +201,7 @@ mod tests {
     #[test]
     fn sidecar_lives_under_system_subdir() {
         let p = SystemLabelPersistence::new("/tmp/mydb");
-        assert!(p.sidecar_path().to_string_lossy().contains("/_system/"));
-        assert!(p.sidecar_path().ends_with("declared_plugins.json"));
+        assert!(p.sidecar_path().ends_with("_system/declared_plugins.json"));
     }
 
     #[test]
