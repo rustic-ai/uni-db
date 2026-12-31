@@ -1288,8 +1288,7 @@ fn fixed_size_lists(
                     None => numbers.resize(numbers.len() + length, 0.0),
                     Some(value) => {
                         let from = numbers.len();
-                        push_vector(value, &mut numbers);
-                        if numbers.len() - from != length {
+                        if !push_vector(value, &mut numbers) || numbers.len() - from != length {
                             return Err(refused(value, format!("a vector of {size} numbers")));
                         }
                     }
@@ -1300,21 +1299,14 @@ fn fixed_size_lists(
         ArrowType::UInt8 => {
             let mut lanes = Vec::with_capacity(cells.len() * length);
             for cell in cells {
-                let from = lanes.len();
                 match present(*cell) {
-                    None => lanes.resize(from + length, 0),
-                    Some(Value::BinaryVector(bytes)) => lanes.extend_from_slice(bytes),
-                    Some(Value::List(items)) => lanes.extend(
-                        items
-                            .iter()
-                            .map_while(|v| v.as_i64().and_then(|n| u8::try_from(n).ok())),
-                    ),
-                    Some(_) => {}
-                }
-                if let Some(value) = present(*cell)
-                    && lanes.len() - from != length
-                {
-                    return Err(refused(value, format!("a binary vector of {size} bytes")));
+                    None => lanes.resize(lanes.len() + length, 0),
+                    Some(value) => {
+                        let from = lanes.len();
+                        if !push_binary_vector(value, &mut lanes) || lanes.len() - from != length {
+                            return Err(refused(value, format!("a binary vector of {size} bytes")));
+                        }
+                    }
                 }
             }
             Arc::new(PrimitiveArray::<UInt8Type>::from_iter_values(lanes))
@@ -1341,15 +1333,40 @@ fn fixed_size_lists(
     Ok(Arc::new(column))
 }
 
-/// Appends the numbers of a vector, up to the first that is none.
-fn push_vector(value: &Value, numbers: &mut Vec<f32>) {
+/// Appends the numbers of a vector. `false` if `value` is no vector: every item
+/// of a list has to be a number, also those past the length of the vector.
+fn push_vector(value: &Value, numbers: &mut Vec<f32>) -> bool {
     match value {
         Value::Vector(vector) => numbers.extend_from_slice(vector),
         Value::List(items) => {
-            numbers.extend(items.iter().map_while(|v| v.as_f64().and_then(narrowed)));
+            for item in items {
+                let Some(number) = item.as_f64().and_then(narrowed) else {
+                    return false;
+                };
+                numbers.push(number);
+            }
         }
-        _ => {}
+        _ => return false,
     }
+    true
+}
+
+/// Appends the bytes of a binary vector. `false` if `value` is none, as for
+/// [`push_vector`].
+fn push_binary_vector(value: &Value, lanes: &mut Vec<u8>) -> bool {
+    match value {
+        Value::BinaryVector(bytes) => lanes.extend_from_slice(bytes),
+        Value::List(items) => {
+            for item in items {
+                let Some(lane) = item.as_i64().and_then(|n| u8::try_from(n).ok()) else {
+                    return false;
+                };
+                lanes.push(lane);
+            }
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Lists, and maps as lists of their entries.
