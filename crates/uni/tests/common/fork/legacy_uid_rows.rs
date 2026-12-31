@@ -29,7 +29,8 @@ use uni_store::backend::table_names::{main_vertex_table_name, vertex_table_name}
 use uni_store::backend::types::ScanRequest;
 use uni_store::storage::vertex::VertexDataset;
 
-use super::uid_index_backfill_at_open::{latest_manifest, open, strip_to_pre_fix};
+use super::uid_index_backfill_at_open::{open, strip_to_pre_fix};
+use crate::bugs::endpoint_conformance_writer_features::latest_manifest;
 
 const FEATURE: &str = "content_uids_without_nulls";
 

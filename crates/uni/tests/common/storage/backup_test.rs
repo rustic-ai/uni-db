@@ -50,7 +50,7 @@ async fn test_backup_and_restore() -> anyhow::Result<()> {
     }
 
     // 2. Execute BACKUP
-    let query = format!("BACKUP TO '{}'", backup_path.to_str().unwrap());
+    let query = format!("BACKUP TO '{}'", crate::paths::slashed(&backup_path));
 
     let ast = uni_cypher::parse(&query)?;
     let planner = uni_query::PlannerEnv::detached(schema_manager.schema()).planner();

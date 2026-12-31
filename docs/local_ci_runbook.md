@@ -870,3 +870,31 @@ cargo bench -p uni-db --bench commit_throughput
   replay it (`cargo +nightly fuzz run <target> <artifact>`) before concluding
   anything. The tracked regression inputs live in `fuzz/seeds/<target>`, which is
   a different directory for a different purpose.
+
+## 6. The tests on Windows
+
+No CI job runs the tests on Windows; the release builds its wheel there and nothing more. Run them on a
+Windows machine before a release that changes how files, paths, addresses or processes are handled.
+A new virtual machine will do. It needs the C++ Build Tools with a Windows SDK, CMake, `protoc`, Git,
+rustup, `cargo-nextest` and `uv`.
+
+- **Line endings.** Clone with `git config --global core.autocrlf false`: some tests compare files of the
+  repository byte for byte.
+- **Long paths.** Two tests store names of any length, and Windows stops at 260 characters unless both the
+  system and the program allow more. Set `LongPathsEnabled` to 1 under
+  `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem`, and give the test programs the manifest of `uni.exe`:
+
+  ```powershell
+  $m = "$PWD\crates\uni-cli\uni.manifest"
+  $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-Clink-arg=/MANIFEST:EMBED -Clink-arg=/MANIFESTINPUT:$m"
+  ```
+
+- **Virus scanner.** Exclude the checkout, the target directory and the temporary directory. The tests
+  write many small files and sync each one; scanned, they run into their time limits.
+- **Fewer tests at a time.** Windows syncs the files of a disk one after another, so tests that flush wait for
+  each other: with 32 at a time the processor was 9% busy and some thirty tests ran into their limits. Add
+  `--test-threads 8` to `cargo nextest run`: the whole took 25 minutes instead of 37.
+- **Memory.** A build with one job per core needs more than 4 GB for each. Set `CARGO_BUILD_JOBS`.
+- **Python.** `uv sync --group dev` installs `tzdata`, since Windows has no time zone database of its own.
+
+The commands are those of [the Rust and Python tests](#2-pryml--pr-checks-all-three-required).

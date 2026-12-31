@@ -269,7 +269,7 @@ async fn engine_columns_are_refused_on_every_write_route() -> Result<()> {
             appender.abort().await?;
             tx.rollback();
 
-            let statement = format!("COPY {label} FROM '{}'", file.display());
+            let statement = format!("COPY {label} FROM '{}'", crate::paths::slashed(&file));
             let tx = session.tx().await?;
             let result = tx.execute(&statement).await;
             expect_refused(&statement, &name, result.map_err(Into::into), &mut wrong);
@@ -384,7 +384,7 @@ async fn engine_columns_follow_their_source_on_every_route() -> Result<()> {
     let files = tempfile::tempdir()?;
     let file = files.path().join("in.csv");
     std::fs::write(&file, "id,email\n1,FromFile\n")?;
-    let copy = format!("COPY User FROM '{}'", file.display());
+    let copy = format!("COPY User FROM '{}'", crate::paths::slashed(&file));
 
     for flush in [false, true] {
         for statement in [

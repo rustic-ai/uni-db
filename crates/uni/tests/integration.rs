@@ -105,6 +105,9 @@ mod first_flush_resilience;
 mod fixture_shape;
 #[path = "common/multivector_resilience.rs"]
 mod multivector_resilience;
+// Paths in statements and addresses, and copies of stores.
+#[path = "common/paths.rs"]
+mod paths;
 #[path = "common/plan_shape/mod.rs"]
 mod plan_shape;
 #[path = "common/sparse_resilience.rs"]

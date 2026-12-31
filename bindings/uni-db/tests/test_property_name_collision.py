@@ -77,7 +77,7 @@ def test_copy_to_csv_carries_undeclared_properties(tmp_path):
     tx.commit()
     out = tmp_path / "p.csv"
     tx = db.session().tx()
-    tx.execute(f"COPY P TO '{out}'")
+    tx.execute(f"COPY P TO '{out.as_posix()}'")
     tx.commit()
     with out.open() as f:
         rows = list(csv.DictReader(f))

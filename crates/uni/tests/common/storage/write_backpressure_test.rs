@@ -230,12 +230,11 @@ async fn soft_band_charges_once_per_statement_or_batch() {
     );
 
     // A read in the same transaction is never throttled.
-    let (r, waited) = timed(tx.query("MATCH (n:Item) RETURN count(n) AS c")).await;
-    r.unwrap();
-    assert!(
-        waited < Duration::from_millis(500),
-        "read waited {waited:?}"
-    );
+    let before = db.metrics().write_throttle_waits;
+    tx.query("MATCH (n:Item) RETURN count(n) AS c")
+        .await
+        .unwrap();
+    assert_eq!(db.metrics().write_throttle_waits, before, "a read waited");
     tx.commit().await.unwrap();
 
     let m = db.metrics();

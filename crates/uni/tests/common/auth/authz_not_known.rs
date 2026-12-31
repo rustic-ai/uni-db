@@ -522,7 +522,10 @@ async fn authz_not_known_endpoint_labels() -> Result<()> {
         tx.rollback();
         std::fs::write(&file, format!("_src,_dst\n{vid},{vid}\n"))?;
         let r = as_user(db.session(), "barred")
-            .run(&format!("COPY LOOSE FROM '{}'", file.display()))
+            .run(&format!(
+                "COPY LOOSE FROM '{}'",
+                crate::paths::slashed(&file)
+            ))
             .await;
         if !is_denied(&r) {
             wrong.push(format!("COPY {vid}: {:?}", r.map(|_| ())));

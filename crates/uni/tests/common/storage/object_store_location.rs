@@ -16,9 +16,7 @@ use anyhow::Result;
 use uni_common::{CloudStorageConfig, UniConfig};
 use uni_db::{DataType, Uni};
 
-fn file_uri(path: &Path) -> String {
-    format!("file://{}", path.display())
-}
+use crate::paths::file_uri;
 
 /// A `file://` store at `bucket/rel` that treats `bucket` as its bucket
 /// root, so a component handed the bucket-root handle would write inside
@@ -424,8 +422,8 @@ async fn a_prefixed_store_from_before_the_fix_is_refused_until_its_catalog_is_co
     assert!(!root.join("catalog").exists());
 
     // The documented recovery: copy the bucket-root metadata under the prefix.
-    copy_dir(&bucket.join("catalog"), &root.join("catalog"));
-    copy_dir(&bucket.join("wal"), &root.join("wal"));
+    crate::paths::copy_store(&bucket.join("catalog"), &root.join("catalog"))?;
+    crate::paths::copy_store(&bucket.join("wal"), &root.join("wal"))?;
     std::fs::copy(
         bucket.join("id_allocator.json"),
         root.join("id_allocator.json"),
@@ -433,18 +431,6 @@ async fn a_prefixed_store_from_before_the_fix_is_refused_until_its_catalog_is_co
     let db = open().build().await?;
     assert_eq!(people(&db).await?, ["Alice"]);
     Ok(())
-}
-
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap().flatten() {
-        let target = to.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).unwrap();
-        }
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -801,7 +787,10 @@ async fn deprecated_remote_storage_still_configures_hybrid_mode() {
 // ---- BACKUP produces a store that opens -----------------------------------
 
 async fn backup(db: &Uni, dest: &str) -> Result<String> {
-    let rows = db.session().run(&format!("BACKUP TO '{dest}'")).await?;
+    let rows = db
+        .session()
+        .run(&format!("BACKUP TO '{}'", crate::paths::slashed(dest)))
+        .await?;
     let row = rows.rows().first().expect("BACKUP returns a row");
     assert_eq!(
         row.value("status"),
@@ -896,7 +885,7 @@ async fn a_backup_takes_destination_options() -> Result<()> {
         .session()
         .run(&format!(
             "BACKUP TO '{}' WITH {{client_max_retries: [1]}}",
-            refused.display()
+            crate::paths::slashed(&refused)
         ))
         .await
         .expect_err("a list-valued option was accepted");
@@ -908,7 +897,7 @@ async fn a_backup_takes_destination_options() -> Result<()> {
         .session()
         .run(&format!(
             "BACKUP TO '{}' WITH {{client_max_retries: 2, allow_http: true}}",
-            refused.display()
+            crate::paths::slashed(&refused)
         ))
         .await
         .expect_err("a local destination takes no options");
@@ -917,7 +906,7 @@ async fn a_backup_takes_destination_options() -> Result<()> {
     let dest = dir.path().join("backup");
     let rows = db
         .session()
-        .run(&format!("BACKUP TO '{}'", dest.display()))
+        .run(&format!("BACKUP TO '{}'", crate::paths::slashed(&dest)))
         .await?;
     assert_eq!(
         rows.rows()[0].value("status"),
@@ -952,7 +941,7 @@ async fn a_backup_refuses_a_destination_that_holds_a_store() -> Result<()> {
     drop(person_store(dest.to_str().unwrap(), &["Someone"]).await?);
     let err = match db
         .session()
-        .run(&format!("BACKUP TO '{}'", dest.display()))
+        .run(&format!("BACKUP TO '{}'", crate::paths::slashed(&dest)))
         .await
     {
         Ok(_) => panic!("backed up over an existing store"),
@@ -987,7 +976,11 @@ async fn a_file_uri_backup_destination_is_sandboxed() -> Result<()> {
     db.flush().await?;
     let outside = dir.path().join("outside");
     for dest in [file_uri(&outside), outside.display().to_string()] {
-        let result = db.session().run(&format!("BACKUP TO '{dest}'")).await;
+        let dest = dest.as_str();
+        let result = db
+            .session()
+            .run(&format!("BACKUP TO '{}'", crate::paths::slashed(dest)))
+            .await;
         assert!(result.is_err(), "BACKUP TO {dest} escaped the sandbox");
     }
     assert!(
@@ -1045,7 +1038,10 @@ async fn a_backup_from_a_fork_session_is_refused() -> Result<()> {
     let db = person_store(dir.path().join("db").to_str().unwrap(), &["Alice"]).await?;
     let fork = db.session().fork("f").await?;
     let dest = dir.path().join("backup");
-    let err = match fork.run(&format!("BACKUP TO '{}'", dest.display())).await {
+    let err = match fork
+        .run(&format!("BACKUP TO '{}'", crate::paths::slashed(&dest)))
+        .await
+    {
         Ok(_) => panic!("a fork session backed up"),
         Err(e) => e.to_string(),
     };
@@ -1143,7 +1139,7 @@ async fn a_backup_refuses_a_destination_with_any_store_data() -> Result<()> {
     std::fs::write(dest.join("storage/vertices.lance/x"), b"x")?;
     let result = db
         .session()
-        .run(&format!("BACKUP TO '{}'", dest.display()))
+        .run(&format!("BACKUP TO '{}'", crate::paths::slashed(&dest)))
         .await;
     assert!(
         result.is_err(),

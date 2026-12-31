@@ -6,9 +6,28 @@
 
 // Rust guideline compliant
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use uni_store::backend::fts_query::parse_fts_query;
+
+/// This binary, to run the test `name` alone, for 120 seconds at most.
+///
+/// Where there is no shell the test runner's own limit has to do.
+fn alone(name: &str) -> std::process::Command {
+    let exe = std::env::current_exe().expect("current exe");
+    if cfg!(not(unix)) {
+        let mut command = std::process::Command::new(exe);
+        command.args(["--exact", name, "--nocapture"]);
+        return command;
+    }
+    let mut command = std::process::Command::new("sh");
+    command
+        .arg("-c")
+        .arg("ulimit -c 0; exec timeout 120 \"$0\" --exact \"$1\" --nocapture")
+        .arg(exe)
+        .arg(name);
+    command
+}
 
 /// Parentheses and negations nested 100,000 deep are refused.
 #[test]
@@ -35,11 +54,7 @@ fn deeply_nested_query_is_refused() {
     }
     let mut failed = Vec::new();
     for shape in ["parens", "not", "minus"] {
-        let out = Command::new("sh")
-            .arg("-c")
-            .arg("ulimit -c 0; exec timeout 120 \"$0\" --exact \"$1\" --nocapture")
-            .arg(std::env::current_exe().unwrap())
-            .arg(NAME)
+        let out = alone(NAME)
             .env(CHILD_ENV, shape)
             .stdin(Stdio::null())
             .output()

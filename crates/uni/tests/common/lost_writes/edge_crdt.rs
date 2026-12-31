@@ -325,7 +325,7 @@ async fn edge_crdts_survive_wal_replay() -> Result<()> {
     write_second_states(&db.session()).await?;
     // A crash: the files as they are, without the shutdown flush.
     let crashed = dir.path().join("crashed");
-    copy_tree(&path, &crashed)?;
+    crate::paths::copy_store(&path, &crashed)?;
     db.shutdown().await?;
     let db = Uni::open(crashed.to_str().expect("utf-8 path"))
         .build()
@@ -539,20 +539,6 @@ async fn repeated_set_and_flush_keeps_every_increment() -> Result<()> {
         let got = format!("{:?}", scalar(&db, read).await?);
         for actor in &expected {
             assert!(got.contains(actor), "round {round}: no '{actor}' in {got}");
-        }
-    }
-    Ok(())
-}
-
-fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), target)?;
         }
     }
     Ok(())

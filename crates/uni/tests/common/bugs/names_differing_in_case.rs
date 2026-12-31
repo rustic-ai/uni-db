@@ -401,7 +401,7 @@ async fn a_refusal_names_the_declared_spelling() -> anyhow::Result<()> {
     let session = db.session();
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("out.csv");
-    let copy = format!("COPY paper TO '{}'", file.display());
+    let copy = format!("COPY paper TO '{}'", crate::paths::slashed(&file));
     for (statement, known) in [
         ("CREATE INDEX i FOR (n:paper) ON (n.id)", "Paper"),
         (

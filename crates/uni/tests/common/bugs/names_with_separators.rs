@@ -63,7 +63,7 @@ async fn a_label_reads_the_same_after_a_reopen() -> anyhow::Result<()> {
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("db");
             let uri = if url {
-                format!("file://{}", path.display())
+                crate::paths::file_uri(&path)
             } else {
                 path.display().to_string()
             };
@@ -125,7 +125,7 @@ async fn a_label_reads_the_same_after_a_reopen() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn labels_at_a_url_have_tables_of_their_own() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let uri = format!("file://{}", dir.path().join("db").display());
+    let uri = crate::paths::file_uri(dir.path().join("db"));
     let names = ["a#b", "a#c", "a?b", "a?c", "a", "a%23b"];
     let db = Uni::open(&uri).build().await?;
     let mut schema = db.schema();
@@ -395,6 +395,9 @@ async fn indexes_of_a_label_of_any_name_are_its_own() -> anyhow::Result<()> {
 }
 
 /// Until the file of a table with a `?` was escaped it had the table's name.
+///
+/// Not on Windows, where no file can have that name.
+#[cfg(not(windows))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_table_called_by_its_plain_name_is_still_read() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -653,7 +656,8 @@ async fn tags_and_branches_stay_in_the_directory_of_their_table() -> anyhow::Res
     // The last fills a file name as it is: `adjacency_{name}_fwd.lance`.
     let names = [
         "Caf\u{e9}",
-        "a|b~c",
+        // No file on Windows has a `|`.
+        if cfg!(windows) { "a^b~c" } else { "a|b~c" },
         &"\u{e9}".repeat(40),
         &"\u{e9}".repeat(117),
     ]

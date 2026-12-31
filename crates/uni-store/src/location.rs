@@ -383,8 +383,9 @@ struct ParsedUri {
 ///
 /// Parts at the end that do not exist yet are taken as they are. A path that is
 /// not UTF-8 once its links are resolved is only made absolute, as a table's
-/// address has to be text. On Windows it is only made absolute in any case: the
-/// resolved form (`\\?\..`) is one other programs do not take.
+/// address has to be text. On Windows links are never resolved, as the resolved
+/// form (`\\?\C:\..`) is one other programs do not take; given in that form, a
+/// path loses its `\\?\`.
 ///
 /// # Errors
 ///
@@ -407,6 +408,7 @@ struct ParsedUri {
 pub fn real_dir(dir: &Path) -> Result<PathBuf> {
     let absolute = std::path::absolute(dir)
         .with_context(|| format!("make the path '{}' absolute", dir.display()))?;
+    let absolute = without_verbatim_drive(absolute);
     if !cfg!(windows) {
         let real = resolve_links(&absolute)?;
         if real.to_str().is_some() {
@@ -419,6 +421,28 @@ pub fn real_dir(dir: &Path) -> Result<PathBuf> {
     } else {
         dir.to_path_buf()
     })
+}
+
+/// `C:\db` for `\\?\C:\db`, the form in which Windows returns a resolved path.
+///
+/// A path that means something else without its prefix, such as one with a name
+/// that ends in a dot, stays as it is.
+fn without_verbatim_drive(path: PathBuf) -> PathBuf {
+    use std::path::{Component, Prefix};
+
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return path;
+    };
+    let Prefix::VerbatimDisk(drive) = prefix.kind() else {
+        return path;
+    };
+    let mut plain = PathBuf::from(format!("{}:", char::from(drive)));
+    plain.push(parts.as_path());
+    match std::path::absolute(&plain) {
+        Ok(same) if same == plain => plain,
+        _ => path,
+    }
 }
 
 /// `path` without symbolic links; what does not exist yet stays at the end.
@@ -505,11 +529,13 @@ fn parse_uri(uri: &str) -> Result<ParsedUri> {
             let path = url
                 .to_file_path()
                 .map_err(|()| anyhow!("Invalid file URI '{uri}'"))?;
-            let prefix = path
-                .to_string_lossy()
-                .trim_start_matches('/')
-                .trim_end_matches('/')
-                .to_string();
+            // `file://server/share`, on Windows.
+            if url.host().is_some() && !cfg!(unix) {
+                bail!(
+                    "The file URI '{uri}' names another machine; give the path `\\\\server\\share` itself"
+                );
+            }
+            let prefix = file_prefix(&path);
             (Scheme::File, String::new(), prefix, None)
         }
         other => bail!("Unsupported store URI scheme '{other}' in '{uri}'. Supported: {SUPPORTED}"),
@@ -522,6 +548,29 @@ fn parse_uri(uri: &str) -> Result<ParsedUri> {
         },
         account,
     })
+}
+
+/// The absolute `path` as a prefix: with `/` between its parts and none at the
+/// ends, as in `srv/db` and, on Windows, `C:/db`.
+fn file_prefix(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let text = if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text.into_owned()
+    };
+    text.trim_matches('/').to_owned()
+}
+
+/// The path of which [`file_prefix`] makes `prefix`.
+fn prefix_path(prefix: &str) -> PathBuf {
+    if cfg!(windows) {
+        // `C:` alone is the working directory of the drive.
+        let root = if prefix.ends_with(':') { "/" } else { "" };
+        PathBuf::from(format!("{prefix}{root}"))
+    } else {
+        PathBuf::from(format!("/{prefix}"))
+    }
 }
 
 /// The option map, built layer by layer.
@@ -1187,21 +1236,12 @@ impl StoreLocation {
                          reads none; remove it"
                     );
                 }
-                let path = PathBuf::from(format!("/{prefix}"));
-                // On Windows the path keeps the `/` in front of its drive.
-                let real = |path: PathBuf| {
-                    if cfg!(windows) {
-                        Ok(path)
-                    } else {
-                        real_dir(&path)
-                    }
-                };
-                let path = real(path)?;
-                let prefix = path.to_string_lossy().trim_matches('/').to_string();
+                let path = real_dir(&prefix_path(&prefix))?;
+                let prefix = file_prefix(&path);
                 let (bucket_store, rel, bucket_root): (Arc<dyn ObjectStore>, String, bool) =
                     match spec.options.get(FILE_BUCKET_ROOT_OPTION) {
                         Some(root) => {
-                            let root = real(PathBuf::from(root))?;
+                            let root = real_dir(Path::new(root))?;
                             let rel = path
                                 .strip_prefix(&root)
                                 .map_err(|_| {
@@ -1210,10 +1250,8 @@ impl StoreLocation {
                                         root.display(),
                                         path.display()
                                     )
-                                })?
-                                .to_string_lossy()
-                                .trim_matches('/')
-                                .to_string();
+                                })
+                                .map(file_prefix)?;
                             std::fs::create_dir_all(&root)?;
                             (
                                 Arc::new(LocalFileSystem::new_with_prefix(&root)?),
@@ -1806,11 +1844,16 @@ mod tests {
         assert_eq!(remote(&loc).2, "a b/c");
     }
 
+    /// `path` as a `file://` address, with nothing in it escaped.
+    fn file_uri(path: &std::path::Path) -> String {
+        format!("file:///{}", file_prefix(path))
+    }
+
     #[tokio::test]
     async fn file_uri_is_a_remote_style_local_location() {
         let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().canonicalize().unwrap();
-        let uri = format!("file://{}/store", dir.path().display());
+        let real = real_dir(dir.path()).unwrap();
+        let uri = file_uri(&dir.path().join("store"));
         let loc = resolve(&spec(&uri), &env(&[])).await;
         let (scheme, _, prefix) = remote(&loc);
         assert_eq!(scheme, Scheme::File);
@@ -1823,7 +1866,7 @@ mod tests {
     #[tokio::test]
     async fn plain_path_is_local() {
         let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().canonicalize().unwrap();
+        let real = real_dir(dir.path()).unwrap();
         let loc = resolve(&spec(&dir.path().display().to_string()), &env(&[])).await;
         assert_eq!(loc.kind(), &LocationKind::Local { dir: real.clone() });
         assert_eq!(loc.fs_root(), Some(real.as_path()));
@@ -1860,6 +1903,40 @@ mod tests {
         let relative = real_dir(std::path::Path::new("no-such-store")).unwrap();
         let here = std::env::current_dir().unwrap().canonicalize().unwrap();
         assert_eq!(relative, here.join("no-such-store"));
+    }
+
+    /// A path that `canonicalize` returned names the same store.
+    #[cfg(windows)]
+    #[test]
+    fn a_resolved_path_is_the_same_directory() {
+        for (path, want) in [
+            (r"\\?\C:\srv\db", r"C:\srv\db"),
+            (r"C:\srv\db", r"C:\srv\db"),
+            (r"\\?\C:\", r"C:\"),
+            // Without the prefix these name something else.
+            (r"\\?\C:\srv\db.", r"\\?\C:\srv\db."),
+            (r"\\?\C:\srv\db ", r"\\?\C:\srv\db "),
+        ] {
+            let got = real_dir(std::path::Path::new(path)).unwrap();
+            assert_eq!(got.to_str(), Some(want), "{path}");
+        }
+    }
+
+    /// The root of a bucket may be given resolved, and the store as it is written.
+    #[tokio::test]
+    async fn a_resolved_bucket_root_contains_its_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolved = dir.path().canonicalize().unwrap();
+        let plain = real_dir(&resolved).unwrap();
+        let spec = LocationSpec {
+            uri: file_uri(&plain.join("bucket/a")),
+            options: BTreeMap::from([(
+                FILE_BUCKET_ROOT_OPTION.to_string(),
+                resolved.join("bucket").display().to_string(),
+            )]),
+            ..Default::default()
+        };
+        assert_eq!(remote(&resolve(&spec, &env(&[])).await).2, "a");
     }
 
     /// A link to nothing may lead to the store tomorrow: it is no new store.
@@ -2267,8 +2344,8 @@ mod tests {
     async fn meta_and_table_stores_stay_under_the_prefix() {
         let dir = tempfile::tempdir().unwrap();
         // `table_uri` names the real path; macOS's `/var` is a link.
-        let root = dir.path().canonicalize().unwrap();
-        let uri = format!("file://{}/bucket/p", root.display());
+        let root = real_dir(dir.path()).unwrap();
+        let uri = file_uri(&root.join("bucket/p"));
         let loc = resolve(&spec(&uri), &env(&[])).await;
         let meta = loc.meta_store();
         meta.put(
@@ -2295,11 +2372,11 @@ mod tests {
         assert_eq!(listed, vec!["catalog/schema.json".to_string()]);
         assert_eq!(
             loc.table_uri(StoreLayout::Standard),
-            format!("file://{}/bucket/p/storage", root.display())
+            file_uri(&root.join("bucket/p/storage"))
         );
         assert_eq!(
             loc.table_uri(StoreLayout::Flat),
-            format!("file://{}/bucket/p", root.display())
+            file_uri(&root.join("bucket/p"))
         );
     }
 
@@ -2343,7 +2420,7 @@ mod tests {
     // ---- layout probing --------------------------------------------------
 
     async fn file_loc(dir: &std::path::Path, rel: &str) -> StoreLocation {
-        resolve(&spec(&format!("file://{}/{rel}", dir.display())), &env(&[])).await
+        resolve(&spec(&file_uri(&dir.join(rel))), &env(&[])).await
     }
 
     fn touch(path: std::path::PathBuf) {
@@ -2400,7 +2477,7 @@ mod tests {
         touch(dir.path().join("bucket/catalog/schema.json"));
         touch(dir.path().join("bucket/catalog/latest"));
         let bucketed = |rel: &str| LocationSpec {
-            uri: format!("file://{}/bucket/{rel}", dir.path().display()),
+            uri: file_uri(&dir.path().join(format!("bucket/{rel}"))),
             options: BTreeMap::from([(
                 FILE_BUCKET_ROOT_OPTION.to_string(),
                 dir.path().join("bucket").display().to_string(),
@@ -2437,7 +2514,7 @@ mod tests {
         );
         let loc = resolve(
             &LocationSpec {
-                uri: format!("file://{}/bucket/a", dir.path().display()),
+                uri: file_uri(&dir.path().join("bucket/a")),
                 options: BTreeMap::from([(
                     FILE_BUCKET_ROOT_OPTION.to_string(),
                     dir.path().join("bucket").display().to_string(),
@@ -2466,7 +2543,7 @@ mod tests {
         );
         let loc = resolve(
             &LocationSpec {
-                uri: format!("file://{}/bucket/a", dir.path().display()),
+                uri: file_uri(&dir.path().join("bucket/a")),
                 options: BTreeMap::from([(
                     FILE_BUCKET_ROOT_OPTION.to_string(),
                     dir.path().join("bucket").display().to_string(),
@@ -2490,7 +2567,7 @@ mod tests {
         touch(dir.path().join("catalog/schema.json"));
         touch(dir.path().join("vertices.lance/_versions/1.manifest"));
         let s = LocationSpec {
-            uri: format!("file://{}", dir.path().display()),
+            uri: file_uri(dir.path()),
             options: BTreeMap::from([(
                 FILE_BUCKET_ROOT_OPTION.to_string(),
                 dir.path().display().to_string(),

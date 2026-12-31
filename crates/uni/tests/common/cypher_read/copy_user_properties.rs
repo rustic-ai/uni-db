@@ -153,7 +153,11 @@ async fn check_export(
     let what = format!("[{state}] {target}");
 
     let csv_path = dir.join(format!("{target}_{state}.csv"));
-    exec(db, &format!("COPY {target} TO '{}'", csv_path.display())).await?;
+    exec(
+        db,
+        &format!("COPY {target} TO '{}'", crate::paths::slashed(&csv_path)),
+    )
+    .await?;
     let (header, records) = read_csv(&csv_path)?;
     if header != header_want {
         defects.push(format!("{what} csv header: {header:?} != {header_want:?}"));
@@ -181,7 +185,11 @@ async fn check_export(
     }
 
     let pq_path = dir.join(format!("{target}_{state}.parquet"));
-    exec(db, &format!("COPY {target} TO '{}'", pq_path.display())).await?;
+    exec(
+        db,
+        &format!("COPY {target} TO '{}'", crate::paths::slashed(&pq_path)),
+    )
+    .await?;
     let (header, records) = read_parquet(&pq_path)?;
     if header != header_want {
         defects.push(format!(
@@ -332,8 +340,16 @@ async fn copy_to_then_copy_from_round_trips_properties() -> anyhow::Result<()> {
             .await?;
         for label in ["D", "S"] {
             let file = dir.path().join(format!("{label}.{fmt}"));
-            exec(&db, &format!("COPY {label} TO '{}'", file.display())).await?;
-            exec(&fresh, &format!("COPY {label} FROM '{}'", file.display())).await?;
+            exec(
+                &db,
+                &format!("COPY {label} TO '{}'", crate::paths::slashed(&file)),
+            )
+            .await?;
+            exec(
+                &fresh,
+                &format!("COPY {label} FROM '{}'", crate::paths::slashed(&file)),
+            )
+            .await?;
             let q = format!("MATCH (n:{label}) RETURN properties(n) AS p");
             assert_eq!(
                 property_bag(&db, &q).await?,
@@ -345,10 +361,18 @@ async fn copy_to_then_copy_from_round_trips_properties() -> anyhow::Result<()> {
         let q = "MATCH (a)-[r:E]->(b) RETURN properties(r) AS p, id(a) AS s, id(b) AS d";
         let before = property_bag(&db, q).await?;
         let file = dir.path().join(format!("E.{fmt}"));
-        exec(&db, &format!("COPY E TO '{}'", file.display())).await?;
+        exec(
+            &db,
+            &format!("COPY E TO '{}'", crate::paths::slashed(&file)),
+        )
+        .await?;
         exec(&db, "MATCH ()-[r:E]->() DELETE r").await?;
         assert!(property_bag(&db, q).await?.is_empty());
-        exec(&db, &format!("COPY E FROM '{}'", file.display())).await?;
+        exec(
+            &db,
+            &format!("COPY E FROM '{}'", crate::paths::slashed(&file)),
+        )
+        .await?;
         assert_eq!(before, property_bag(&db, q).await?, "{fmt} edge round trip");
     }
     Ok(())
@@ -372,13 +396,20 @@ async fn copy_honors_the_configured_file_sandbox() -> anyhow::Result<()> {
     exec(&db, "CREATE (:P {v: 1})").await?;
 
     let inside = allowed.path().join("p.csv");
-    exec(&db, &format!("COPY P TO '{}'", inside.display())).await?;
+    exec(
+        &db,
+        &format!("COPY P TO '{}'", crate::paths::slashed(&inside)),
+    )
+    .await?;
     assert!(inside.exists());
 
     let refused = outside.path().join("p.csv");
-    let err = exec(&db, &format!("COPY P TO '{}'", refused.display()))
-        .await
-        .expect_err("COPY TO outside the sandbox must fail");
+    let err = exec(
+        &db,
+        &format!("COPY P TO '{}'", crate::paths::slashed(&refused)),
+    )
+    .await
+    .expect_err("COPY TO outside the sandbox must fail");
     assert!(
         format!("{err:#}").contains("Path validation failed"),
         "{err:#}"
@@ -386,9 +417,12 @@ async fn copy_honors_the_configured_file_sandbox() -> anyhow::Result<()> {
     assert!(!refused.exists());
 
     std::fs::copy(&inside, &refused)?;
-    let err = exec(&db, &format!("COPY P FROM '{}'", refused.display()))
-        .await
-        .expect_err("COPY FROM outside the sandbox must fail");
+    let err = exec(
+        &db,
+        &format!("COPY P FROM '{}'", crate::paths::slashed(&refused)),
+    )
+    .await
+    .expect_err("COPY FROM outside the sandbox must fail");
     assert!(
         format!("{err:#}").contains("Path validation failed"),
         "{err:#}"
@@ -396,9 +430,12 @@ async fn copy_honors_the_configured_file_sandbox() -> anyhow::Result<()> {
 
     // BACKUP shares the sandbox check.
     let backup = outside.path().join("b");
-    let err = exec(&db, &format!("BACKUP TO '{}'", backup.display()))
-        .await
-        .expect_err("BACKUP outside the sandbox must fail");
+    let err = exec(
+        &db,
+        &format!("BACKUP TO '{}'", crate::paths::slashed(&backup)),
+    )
+    .await
+    .expect_err("BACKUP outside the sandbox must fail");
     assert!(
         format!("{err:#}").contains("Path validation failed"),
         "{err:#}"

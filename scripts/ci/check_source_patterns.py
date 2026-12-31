@@ -787,7 +787,9 @@ FILE_NAME_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
     ("crates/uni-store/src/location.rs", "holds_database"): (1, "called with constants"),
     ("crates/uni-store/src/location.rs", "object_handle"): (1, CALLER),
     ("crates/uni-store/src/location.rs", "parse_uri"): (2, CALLER),
-    ("crates/uni-store/src/location.rs", "resolve"): (3, CALLER),
+    ("crates/uni-store/src/location.rs", "prefix_path"): (2, CALLER),
+    ("crates/uni-store/src/location.rs", "resolve"): (1, CALLER),
+    ("crates/uni-store/src/location.rs", "without_verbatim_drive"): (1, CALLER),
     ("crates/uni-store/src/runtime/wal.rs", "check_log_directory"): (
         1,
         "the prefix of the WAL, a constant or of a fork",

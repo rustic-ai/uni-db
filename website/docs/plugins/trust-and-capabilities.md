@@ -340,7 +340,9 @@ by the parser the HTTP client uses, and each part is matched on its own.
   as written, then again after its links are followed, and is opened without
   following any link, so one put in its place meanwhile is refused. A link to a path
   that does not exist and anything but a regular file are refused. Hard links and
-  mounts inside the granted directory are not detected. On Windows only the last
+  mounts inside the granted directory are not detected. On Windows a pattern names
+  its drive (`C:/data/**` or `C:\data\**`); one without a drive matches no file
+  there, and network paths (`\\server\share`) are refused. On Windows only the last
   part of the path is protected from being replaced during the call.
 - **`HostQuery` `scopes`** are prefixes of label and edge-type names, compared with
   case: `Person` admits `Person` and `PersonArchive`. Under a list, a projection must

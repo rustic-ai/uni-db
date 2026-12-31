@@ -700,7 +700,7 @@ async fn authz_labels_edge_loads_name_their_endpoints() -> Result<()> {
                     bulk.abort().await?;
                     let file = dir.path().join("edges.csv");
                     std::fs::write(&file, format!("_src,_dst\n{},{}\n", a.as_u64(), b.as_u64()))?;
-                    let copy = format!("COPY {ty} FROM '{}'", file.display());
+                    let copy = format!("COPY {ty} FROM '{}'", crate::paths::slashed(&file));
                     let r = tx.execute(&copy).await;
                     if !is_denied(&r) {
                         ran.push(format!(
@@ -747,7 +747,10 @@ async fn authz_labels_edge_loads_name_their_endpoints() -> Result<()> {
     let file = dir.path().join("edges.csv");
     std::fs::write(&file, format!("_src,_dst\n{},{}\n", a.as_u64(), b.as_u64()))?;
     barred
-        .run(&format!("COPY LOOSE FROM '{}'", file.display()))
+        .run(&format!(
+            "COPY LOOSE FROM '{}'",
+            crate::paths::slashed(&file)
+        ))
         .await?;
     assert_eq!(s.query(edges).await?.rows()[0].get::<i64>("n")?, 3);
     Ok(())
@@ -893,7 +896,10 @@ async fn authz_labels_session_locy_refuses_ddl() -> Result<()> {
     let before = db.schema().current().schema_version;
     let s = db.session();
     let mut ran = Vec::new();
-    let copy = format!("COPY Doc TO '{}/out.csv'", dir.path().display());
+    let copy = format!(
+        "COPY Doc TO '{}/out.csv'",
+        crate::paths::slashed(dir.path())
+    );
     for c in [
         "CREATE LABEL ViaLocy (x INT)",
         "CREATE VECTOR INDEX vi FOR (d:Doc) ON (d.v)",

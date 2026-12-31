@@ -1461,6 +1461,49 @@ mod tests {
     }
 
     #[test]
+    fn a_path_pattern_may_name_a_drive() {
+        let parse = |text: &str| <PathPattern as Pattern>::parse(text);
+        for (text, written) in [
+            ("C:/data/**", "C:/data/**"),
+            (r"c:\data\*.csv", "C:/data/*.csv"),
+            (r"\\?\C:\data\**", "C:/data/**"),
+        ] {
+            assert_eq!(parse(text).unwrap().as_str(), written);
+        }
+        for refused in [
+            "C:data/**",
+            "C:",
+            r"C:\data\..\x",
+            "C:/data//x",
+            "C:/data/f:stream",
+            r"\\server\share\**",
+            "CC:/data",
+        ] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
+
+        let on = |text: &str| parse(text).unwrap();
+        assert!(on("C:/a/**").meet(&on("D:/a/**")).is_none());
+        assert!(on("C:/a/**").meet(&on("/a/**")).is_none());
+        let both = on("C:/a/**").meet(&on(r"c:\a\b")).unwrap();
+        assert_eq!(both.as_str(), "C:/a/b");
+
+        // A name with a colon is no drive, and a drive is no name.
+        for path in ["/C:/data/f", "/data/f", "C:/data/f"] {
+            let admitted = on("C:/data/**").admits(std::path::Path::new(path));
+            assert_eq!(admitted, cfg!(windows) && path.starts_with('C'), "{path}");
+        }
+        #[cfg(windows)]
+        {
+            let data = on("C:/data/**");
+            assert!(data.admits(std::path::Path::new(r"\\?\C:\data\f")));
+            assert!(!data.admits(std::path::Path::new(r"D:\data\f")));
+            assert!(!data.admits(std::path::Path::new(r"\\server\C\data\f")));
+            assert!(!on("/data/**").admits(std::path::Path::new(r"C:\data\f")));
+        }
+    }
+
+    #[test]
     fn network_allows_matches_only_network_variant() {
         let net = Capability::Network {
             allow: only(&["https://api.example/**"]),

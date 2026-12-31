@@ -23,6 +23,9 @@ def _db_with_prop():
 # convert.rs — naive datetime is stored wall-clock-as-UTC (matching the core's
 # LocalDateTime semantics), NOT shifted by the host's local UTC offset.
 # ---------------------------------------------------------------------------
+@pytest.mark.skipif(
+    not hasattr(time, "tzset"), reason="a process cannot change its time zone here"
+)
 def test_naive_datetime_preserves_wall_clock():
     prev_tz = os.environ.get("TZ")
     os.environ["TZ"] = "America/New_York"  # UTC-4 in July

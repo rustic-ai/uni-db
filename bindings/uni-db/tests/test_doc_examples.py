@@ -360,7 +360,7 @@ def keep_inside() -> None:
             return host == "localhost"
 
     def checked(original: Callable[..., Any], at: int) -> Callable[..., Any]:
-        def call(self: socket.socket, *arguments: Any) -> Any:
+        def call(self: Any, *arguments: Any) -> Any:
             address = arguments[at]
             if not is_inside(address):
                 raise OutsideConnection(
@@ -374,6 +374,11 @@ def keep_inside() -> None:
 
     for name, at in (("connect", 0), ("connect_ex", 0), ("sendto", -1)):
         setattr(socket.socket, name, checked(getattr(socket.socket, name), at))
+    # The event loop of Windows connects without the socket's own methods.
+    if sys.platform == "win32":
+        proactor = asyncio.IocpProactor
+        for name, at in (("connect", 1), ("sendto", -1)):
+            setattr(proactor, name, checked(getattr(proactor, name), at))
 
 
 def describe(error: BaseException, page: str) -> str:
@@ -446,6 +451,10 @@ def environment(home: Path) -> dict[str, str]:
     return env | {
         "HOME": str(home),
         "TMPDIR": str(temporary),
+        # What Windows calls the two.
+        "USERPROFILE": str(home),
+        "TEMP": str(temporary),
+        "TMP": str(temporary),
         "PYTHONUTF8": "1",
         # The model loaders of the engine, and those of Python.
         "UNI_CACHE_DIR": str(home / "models"),

@@ -87,7 +87,7 @@ async fn test_edge_export_failure() -> anyhow::Result<()> {
 
     // 3. Try Export Edges to Parquet
     let export_file = path.join("knows_export.parquet");
-    let cypher = format!("COPY KNOWS TO '{}'", export_file.to_str().unwrap());
+    let cypher = format!("COPY KNOWS TO '{}'", crate::paths::slashed(&export_file));
 
     let res = executor
         .execute(

@@ -36,7 +36,7 @@ async fn copy_refuses_an_unknown_option() -> Result<()> {
         .session()
         .run(format!(
             "COPY Person TO '{}' WITH {{delimeter: ';'}}",
-            out.display()
+            crate::paths::slashed(&out)
         ))
         .await
         .expect_err("a misspelled COPY option must be refused");
@@ -58,7 +58,10 @@ async fn copy_refuses_wrong_typed_and_malformed_options() -> Result<()> {
     ] {
         let err = db
             .session()
-            .run(format!("COPY Person TO '{}' WITH {opts}", out.display()))
+            .run(format!(
+                "COPY Person TO '{}' WITH {opts}",
+                crate::paths::slashed(&out)
+            ))
             .await
             .expect_err("a malformed COPY option must be refused");
         let _ = text(&err);
@@ -75,7 +78,7 @@ async fn copy_refuses_csv_options_for_parquet() -> Result<()> {
         .session()
         .run(format!(
             "COPY Person TO '{}' WITH {{delimiter: ';'}}",
-            out.display()
+            crate::paths::slashed(&out)
         ))
         .await
         .expect_err("a CSV option on a Parquet COPY must be refused");
@@ -91,7 +94,10 @@ async fn copy_refuses_endpoint_columns_for_a_label() -> Result<()> {
     std::fs::write(&src, "name\nBea\n")?;
     let err = run(
         &db,
-        &format!("COPY Person FROM '{}' WITH {{src_col: 'a'}}", src.display()),
+        &format!(
+            "COPY Person FROM '{}' WITH {{src_col: 'a'}}",
+            crate::paths::slashed(&src)
+        ),
     )
     .await
     .expect_err("an edge endpoint option on a label import must be refused");
@@ -106,7 +112,7 @@ async fn copy_honours_its_csv_options() -> Result<()> {
     db.session()
         .run(format!(
             "COPY Person TO '{}' WITH {{delimiter: ';', header: false}}",
-            out.display()
+            crate::paths::slashed(&out)
         ))
         .await?;
     let written = std::fs::read_to_string(&out)?;
@@ -123,7 +129,7 @@ async fn backup_to_a_local_path_refuses_options() -> Result<()> {
         .session()
         .run(format!(
             "BACKUP TO '{}' WITH {{aws_region: 'eu-west-1'}}",
-            dest.display()
+            crate::paths::slashed(&dest)
         ))
         .await
         .expect_err("a local backup takes no storage options");

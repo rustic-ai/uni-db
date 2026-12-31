@@ -63,7 +63,7 @@ async fn test_csv_import() -> anyhow::Result<()> {
     }
 
     // 3. Import People
-    let cypher = format!("COPY Person FROM '{}'", person_csv.to_str().unwrap());
+    let cypher = format!("COPY Person FROM '{}'", crate::paths::slashed(&person_csv));
     let res = executor
         .execute(
             planner.plan(uni_cypher::parse(&cypher)?)?,
@@ -101,7 +101,7 @@ async fn test_csv_import() -> anyhow::Result<()> {
 
     let cypher = format!(
         "COPY KNOWS FROM '{}' WITH {{ src_col: 'src', dst_col: 'dst' }}",
-        knows_csv.to_str().unwrap()
+        crate::paths::slashed(&knows_csv)
     );
     let res = executor
         .execute(
@@ -129,7 +129,7 @@ async fn test_csv_import() -> anyhow::Result<()> {
 
     // 7. Export People
     let export_csv = path.join("people_export.csv");
-    let cypher = format!("COPY Person TO '{}'", export_csv.to_str().unwrap());
+    let cypher = format!("COPY Person TO '{}'", crate::paths::slashed(&export_csv));
     let res = executor
         .execute(
             planner.plan(uni_cypher::parse(&cypher)?)?,
@@ -177,7 +177,10 @@ async fn test_csv_import() -> anyhow::Result<()> {
         writer.close()?;
     }
 
-    let cypher = format!("COPY Person FROM '{}'", person_parquet.to_str().unwrap());
+    let cypher = format!(
+        "COPY Person FROM '{}'",
+        crate::paths::slashed(&person_parquet)
+    );
     let res = executor
         .execute(
             planner.plan(uni_cypher::parse(&cypher)?)?,
@@ -262,7 +265,7 @@ async fn test_parquet_import() -> anyhow::Result<()> {
     // 3. Import from Parquet with explicit format
     let cypher = format!(
         "COPY Person FROM '{}' WITH {{format: 'parquet'}}",
-        person_parquet.to_str().unwrap()
+        crate::paths::slashed(&person_parquet)
     );
     let res = executor
         .execute(

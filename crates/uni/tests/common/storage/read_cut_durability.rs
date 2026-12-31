@@ -897,7 +897,7 @@ async fn a_flush_during_backup_loses_no_commit() -> Result<()> {
     fail::cfg("backup::after-latest", "1*pause").unwrap();
     let backup = {
         let db = Arc::clone(&db);
-        let to = format!("BACKUP TO '{}'", dest.display());
+        let to = format!("BACKUP TO '{}'", crate::paths::slashed(&dest));
         tokio::spawn(async move { db.session().run(&to).await })
     };
     tokio::time::sleep(Duration::from_millis(300)).await;

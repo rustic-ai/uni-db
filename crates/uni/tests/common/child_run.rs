@@ -41,14 +41,23 @@ pub(crate) fn run_in_child(test: &str, timeout: Duration, max_vm_mb: u64) -> Chi
     let log = dir.path().join("out");
     let out = std::fs::File::create(&log).expect("log file");
     let exe = std::env::current_exe().expect("current exe");
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "ulimit -c 0; ulimit -v {}; exec \"$0\" --exact \"$1\" --nocapture",
-            max_vm_mb * 1024
-        ))
-        .arg(exe)
-        .arg(test)
+    let mut command = if cfg!(windows) {
+        let mut command = Command::new(exe);
+        command.args(["--exact", test, "--nocapture"]);
+        command
+    } else {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!(
+                "ulimit -c 0; ulimit -v {}; exec \"$0\" --exact \"$1\" --nocapture",
+                max_vm_mb * 1024
+            ))
+            .arg(exe)
+            .arg(test);
+        command
+    };
+    let mut child = command
         .env(CHILD_ENV, "1")
         // The tail of the output must be the panic, not its backtrace.
         .env_remove("RUST_BACKTRACE")
@@ -57,6 +66,8 @@ pub(crate) fn run_in_child(test: &str, timeout: Duration, max_vm_mb: u64) -> Chi
         .stderr(out)
         .spawn()
         .expect("spawn child");
+    #[cfg(windows)]
+    let _job = limit::memory(&child, max_vm_mb);
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait().expect("wait") {
@@ -79,5 +90,45 @@ pub(crate) fn run_in_child(test: &str, timeout: Duration, max_vm_mb: u64) -> Chi
             return ChildEnd::TimedOut;
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// What `ulimit -v` does elsewhere.
+#[cfg(windows)]
+mod limit {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::process::Child;
+
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    /// Lets `child` commit `max_mb` MiB at most, while the job is held.
+    pub(super) fn memory(child: &Child, max_mb: u64) -> OwnedHandle {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        limits.ProcessMemoryLimit = usize::try_from(max_mb << 20).expect("fits in memory");
+        // SAFETY: a job without a name or attributes; the handle is checked
+        // before it is owned, and owned once.
+        let job = unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            assert!(!job.is_null(), "{}", std::io::Error::last_os_error());
+            OwnedHandle::from_raw_handle(job)
+        };
+        // SAFETY: both handles are open, and the pointer is to a structure of
+        // the kind and size that the call is told.
+        let limited = unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                u32::try_from(size_of_val(&limits)).expect("a small structure"),
+            ) != 0
+                && AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) != 0
+        };
+        assert!(limited, "{}", std::io::Error::last_os_error());
+        job
     }
 }

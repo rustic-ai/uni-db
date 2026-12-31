@@ -1962,9 +1962,10 @@ mod security_tests {
                 enabled: true,
                 allowed_paths: vec![PathBuf::from("/var/lib/uni")],
             };
-            let result = config.validate_path("/etc/passwd");
-            assert!(result.is_err());
-            assert!(result.unwrap_err().contains("outside allowed sandbox"));
+            // A file that is there on every platform.
+            let outside = std::env::current_exe().unwrap();
+            let refusal = config.validate_path(outside.to_str().unwrap()).unwrap_err();
+            assert!(refusal.contains("outside allowed sandbox"), "{refusal}");
         }
 
         /// A link to a file that does not exist yet passed as a new file, and

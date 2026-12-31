@@ -36,7 +36,7 @@ fn people_csv(dir: &std::path::Path) -> Result<String> {
     writeln!(f, "name")?;
     writeln!(f, "Alice")?;
     writeln!(f, "Bob")?;
-    Ok(p.to_str().expect("utf-8").to_owned())
+    Ok(crate::paths::slashed(&p))
 }
 
 async fn count(s: &Session) -> Result<i64> {
@@ -123,7 +123,10 @@ async fn copy_from_edges_in_a_transaction_roll_back() -> Result<()> {
 
     let tx = s.tx().await?;
     let r = tx
-        .execute(&format!("COPY KNOWS FROM '{}'", csv.display()))
+        .execute(&format!(
+            "COPY KNOWS FROM '{}'",
+            crate::paths::slashed(&csv)
+        ))
         .await?;
     assert_eq!(r.relationships_created(), 1);
     assert_eq!(tx.query(edges).await?.rows()[0].get::<i64>("c")?, 1);
@@ -156,7 +159,10 @@ async fn copy_from_over_the_transaction_memory_limit_fails() -> Result<()> {
     let s = db.session();
     let tx = s.tx().await?;
     let err = tx
-        .execute(&format!("COPY Person FROM '{}'", csv.display()))
+        .execute(&format!(
+            "COPY Person FROM '{}'",
+            crate::paths::slashed(&csv)
+        ))
         .await
         .expect_err("an import over the transaction memory limit must fail");
     assert!(

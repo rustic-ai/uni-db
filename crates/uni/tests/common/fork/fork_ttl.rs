@@ -18,6 +18,15 @@ use uni_common::config::UniConfig;
 use uni_common::core::schema::DataType;
 use uni_db::Uni;
 
+/// Returns once the sweeper has dropped the fork `name`.
+///
+/// The test runner's limit ends the wait for one that is never dropped.
+async fn swept(db: &Uni, name: &str) {
+    while db.list_forks().await.iter().any(|f| f.name == name) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fork_ttl_expires_and_sweeper_drops() -> Result<()> {
     let cfg = UniConfig {
@@ -44,14 +53,7 @@ async fn fork_ttl_expires_and_sweeper_drops() -> Result<()> {
         .await?;
     drop(fork); // release the session so the sweeper isn't blocked by ForkInUse
 
-    // Wait long enough for the sweeper to fire at least once after TTL.
-    tokio::time::sleep(Duration::from_millis(800)).await;
-
-    let remaining: Vec<String> = db.list_forks().await.into_iter().map(|f| f.name).collect();
-    assert!(
-        !remaining.iter().any(|n| n == "ephemeral"),
-        "sweeper should have dropped 'ephemeral' after TTL; remaining = {remaining:?}"
-    );
+    swept(&db, "ephemeral").await;
 
     db.shutdown().await?;
     Ok(())
@@ -152,13 +154,7 @@ async fn default_ttl_applies_when_builder_has_no_override() -> Result<()> {
     let fork = primary.fork("uses_default").await?;
     drop(fork);
 
-    tokio::time::sleep(Duration::from_millis(800)).await;
-
-    let remaining: Vec<String> = db.list_forks().await.into_iter().map(|f| f.name).collect();
-    assert!(
-        !remaining.iter().any(|n| n == "uses_default"),
-        "fork should expire via fork_default_ttl; remaining = {remaining:?}"
-    );
+    swept(&db, "uses_default").await;
 
     db.shutdown().await?;
     Ok(())

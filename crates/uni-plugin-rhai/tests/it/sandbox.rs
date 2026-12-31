@@ -95,7 +95,7 @@ fn granted_filesystem_host_fn_callable() {
     // Create a temporary file the script can read.
     let mut tmp = tempfile::NamedTempFile::new().expect("tempfile");
     write!(tmp, "hello rhai sandbox").expect("write");
-    let path = tmp.path().to_str().expect("utf8").to_owned();
+    let path = slashed(tmp.path());
 
     let script = format!(
         r#"
@@ -133,6 +133,17 @@ fn granted_filesystem_host_fn_callable() {
     };
     let s = arr.as_any().downcast_ref::<StringArray>().unwrap();
     assert_eq!(s.value(0), "hello rhai sandbox");
+}
+
+/// `path` as a script or a grant has it: with `/`, which every platform takes,
+/// and on Windows without the `\\\\?\\` of a resolved path.
+fn slashed(path: &std::path::Path) -> String {
+    let text = path.display().to_string();
+    if cfg!(windows) {
+        text.trim_start_matches(r"\\?\").replace('\\', "/")
+    } else {
+        text
+    }
 }
 
 /// Load a one-scalar plugin that reads `read_path` and return its content, or
@@ -212,7 +223,7 @@ fn granted_fs_read_denies_parent_traversal() {
     let caps = CapabilitySet::from_iter_of([
         Capability::ScalarFn,
         Capability::Filesystem {
-            read: uni_plugin::AllowList::only([format!("{}/data/**", root.display())]).unwrap(),
+            read: uni_plugin::AllowList::only([format!("{}/data/**", slashed(&root))]).unwrap(),
             write: uni_plugin::AllowList::nothing(),
         },
     ]);
@@ -220,14 +231,14 @@ fn granted_fs_read_denies_parent_traversal() {
     // Control: the in-grant path reads fine.
     let ok_path = root.join("data/ok.txt");
     assert_eq!(
-        read_path_via_script(&caps, ok_path.to_str().unwrap()).expect("allowed read"),
+        read_path_via_script(&caps, &slashed(&ok_path)).expect("allowed read"),
         "public"
     );
 
     // The reported exploit class: `..` smuggles out of the granted subtree.
     // After normalization the path is `<root>/secret.txt`, which is not under
     // `<root>/data/**`, so the allow-list match denies it.
-    let escaped = format!("{}/data/../secret.txt", root.display());
+    let escaped = format!("{}/data/../secret.txt", slashed(&root));
     let err = read_path_via_script(&caps, &escaped).expect_err("traversal must be denied");
     assert!(
         err.contains("allow-list") || err.contains("not in granted"),
@@ -250,7 +261,7 @@ fn granted_fs_read_denies_symlink_escape() {
     let caps = CapabilitySet::from_iter_of([
         Capability::ScalarFn,
         Capability::Filesystem {
-            read: uni_plugin::AllowList::only([format!("{}/data/**", root.display())]).unwrap(),
+            read: uni_plugin::AllowList::only([format!("{}/data/**", slashed(&root))]).unwrap(),
             write: uni_plugin::AllowList::nothing(),
         },
     ]);
@@ -258,7 +269,7 @@ fn granted_fs_read_denies_symlink_escape() {
     // The literal path `<root>/data/link` passes the lexical allow-list check,
     // but canonicalizes to `<root>/secret.txt` — outside the grant — so the
     // symlink-hardening re-check denies it.
-    let link_path = format!("{}/data/link", root.display());
+    let link_path = format!("{}/data/link", slashed(&root));
     let err = read_path_via_script(&caps, &link_path).expect_err("symlink escape must be denied");
     assert!(
         err.contains("resolves outside") || err.contains("allow-list"),
@@ -276,13 +287,13 @@ fn granted_fs_write_denies_parent_traversal() {
         Capability::ScalarFn,
         Capability::Filesystem {
             read: uni_plugin::AllowList::nothing(),
-            write: uni_plugin::AllowList::only([format!("{}/data/**", root.display())]).unwrap(),
+            write: uni_plugin::AllowList::only([format!("{}/data/**", slashed(&root))]).unwrap(),
         },
     ]);
 
     // Control: writing a new file inside the grant succeeds (the parent dir
     // exists and canonicalizes within the allow-list).
-    let ok_path = format!("{}/data/new.txt", root.display());
+    let ok_path = format!("{}/data/new.txt", slashed(&root));
     write_path_via_script(&caps, &ok_path, "ok").expect("allowed write");
     assert_eq!(
         std::fs::read_to_string(root.join("data/new.txt")).unwrap(),
@@ -290,7 +301,7 @@ fn granted_fs_write_denies_parent_traversal() {
     );
 
     // Traversal out of the grant must be denied and must NOT create the file.
-    let escaped = format!("{}/data/../evil.txt", root.display());
+    let escaped = format!("{}/data/../evil.txt", slashed(&root));
     let err = write_path_via_script(&caps, &escaped, "pwned").expect_err("traversal must deny");
     assert!(
         err.contains("allow-list") || err.contains("not in granted"),
@@ -306,7 +317,7 @@ fn granted_fs_write_denies_parent_traversal() {
 fn data_write_caps(root: &std::path::Path) -> CapabilitySet {
     serde_json::from_value(serde_json::json!([
         {"kind": "scalar-fn"},
-        {"kind": "filesystem", "read": [], "write": [format!("{}/data/**", root.display())]},
+        {"kind": "filesystem", "read": [], "write": [format!("{}/data/**", slashed(root))]},
     ]))
     .expect("the grant parses")
 }
@@ -321,7 +332,7 @@ fn granted_fs_write_refuses_a_dangling_symlink() {
     std::fs::create_dir(root.join("data")).expect("mkdir data");
     std::os::unix::fs::symlink(root.join("outside.txt"), root.join("data/link")).expect("symlink");
 
-    let link = format!("{}/data/link", root.display());
+    let link = format!("{}/data/link", slashed(&root));
     let written = write_path_via_script(&data_write_caps(&root), &link, "pwned");
     assert!(
         !root.join("outside.txt").exists(),
@@ -354,7 +365,7 @@ fn granted_fs_write_survives_a_link_swapped_in_during_the_call() {
                 let _ = std::fs::rename(root.join("data/kept"), root.join("data/sub"));
             }
         });
-        let target = format!("{}/data/sub/f", root.display());
+        let target = format!("{}/data/sub/f", slashed(&root));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let mut escaped = false;
         while !escaped && std::time::Instant::now() < deadline {

@@ -223,20 +223,6 @@ async fn a_write_after_a_removal_starts_from_empty() -> Result<()> {
     Ok(())
 }
 
-fn copy_tree(from: &Path, to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
-}
-
 /// A crash replays the write-ahead log over the stored state; a clean close
 /// reopens it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -270,7 +256,7 @@ async fn a_removal_survives_replay_and_reopen() -> Result<()> {
                 tx.commit().await?;
             }
             let crashed = dir.path().join("crashed");
-            copy_tree(&live, &crashed)?;
+            crate::paths::copy_store(&live, &crashed)?;
             drop(session);
             db.shutdown().await?;
             for path in [&live, &crashed] {

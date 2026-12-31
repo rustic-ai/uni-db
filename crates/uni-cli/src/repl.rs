@@ -304,7 +304,7 @@ fn print_profile(output: ProfileOutput) {
 
 #[cfg(test)]
 mod tests {
-    use super::{create_private_dir, history_file, strip_query_keyword};
+    use super::{history_file, strip_query_keyword};
     use std::ffi::OsString;
     use std::path::PathBuf;
 
@@ -340,6 +340,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn only_the_user_can_look_into_the_directory() {
+        use super::create_private_dir;
         use std::os::unix::fs::PermissionsExt;
 
         let root = std::env::temp_dir().join(format!("uni_history_{}", std::process::id()));

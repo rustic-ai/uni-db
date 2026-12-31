@@ -404,6 +404,25 @@ fn materialization_program_keeps_the_rules_and_their_dependencies() {
     assert_eq!(reach.rule_catalog.len(), program.rule_catalog.len());
 }
 
+/// This binary, to run the test `name` alone, for 150 seconds at most.
+///
+/// Where there is no shell the test runner's own limit has to do.
+fn alone(name: &str) -> std::process::Command {
+    let exe = std::env::current_exe().expect("current exe");
+    if cfg!(not(unix)) {
+        let mut command = std::process::Command::new(exe);
+        command.args(["--exact", name, "--nocapture"]);
+        return command;
+    }
+    let mut command = std::process::Command::new("sh");
+    command
+        .arg("-c")
+        .arg("ulimit -c 0; exec timeout 150 \"$0\" --exact \"$1\" --nocapture")
+        .arg(exe)
+        .arg(name);
+    command
+}
+
 /// The rules of a long chain are ordered on a small stack.
 ///
 /// An overflow aborts the process, so the test runs in a child process.
@@ -412,11 +431,7 @@ fn a_long_rule_chain_is_ordered_on_a_small_stack() {
     const CHILD_ENV: &str = "UNI_TEST_CHILD";
     const N: usize = 500;
     if std::env::var_os(CHILD_ENV).is_none() {
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("ulimit -c 0; exec timeout 150 \"$0\" --exact \"$1\" --nocapture")
-            .arg(std::env::current_exe().expect("current exe"))
-            .arg("magic::tests::a_long_rule_chain_is_ordered_on_a_small_stack")
+        let out = alone("magic::tests::a_long_rule_chain_is_ordered_on_a_small_stack")
             .env(CHILD_ENV, "1")
             .output()
             .expect("spawn child");

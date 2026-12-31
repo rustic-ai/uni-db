@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use parking_lot::RwLock;
-use uni_common::core::names::{escaped, is_file_safe, unescaped};
+use uni_common::core::names::{escaped, is_file_safe, unescaped, was_file_safe};
 
 /// Main vertices table name.
 pub fn main_vertex_table_name() -> &'static str {
@@ -74,8 +74,9 @@ const READABLE: usize = 100;
 /// [`Self::table_of`] can for each name asked for before, so whoever lists the
 /// files first asks for the names of the catalog and the manifest.
 ///
-/// Earlier releases gave files the names of their tables. Those files keep
-/// their names, and a name that differs from one only in case is marked.
+/// Earlier releases gave files the names of their tables, and up to 7.1.0 names
+/// that Windows does not take. Those files keep their names, and a name that
+/// differs from one only in case is marked.
 ///
 /// # Examples
 ///
@@ -123,7 +124,9 @@ impl StoredNames {
         if is_cut(table) {
             return table.to_owned();
         }
-        self.choose(table.to_owned(), is_usual_table(table), || self.mark(table))
+        self.choose(table.to_owned(), is_usual_table(table), || {
+            self.mark(table, str::to_owned)
+        })
     }
 
     /// The table whose dataset is called `file`: `file` itself if it is a cut
@@ -147,13 +150,17 @@ impl StoredNames {
         self.whole.read().get(file).cloned()
     }
 
-    /// [`marked`], remembered if it is cut.
-    fn mark(&self, name: &str) -> String {
-        let file = marked(name);
+    /// The path that `at` makes of [`marked`], or of [`marked_before`] if only
+    /// that is there; the name is remembered if it is cut.
+    fn mark(&self, name: &str, at: impl Fn(&str) -> String) -> String {
+        let file = marked_before(name)
+            .filter(|old| self.names.contains(&at(old)))
+            .unwrap_or_else(|| marked(name));
+        let path = at(&file);
         if is_cut(&file) && !self.whole.read().contains_key(&file) {
-            self.whole.write().insert(file.clone(), name.to_owned());
+            self.whole.write().insert(file, name.to_owned());
         }
-        file
+        path
     }
 
     /// The path under the table root of the UID index of `label`.
@@ -171,7 +178,7 @@ impl StoredNames {
         self.choose(
             format!("{dir}/{property}_{kind}"),
             is_usual_property(property),
-            || format!("{dir}/{}_{kind}", marked(property)),
+            || self.mark(property, |file| format!("{dir}/{file}_{kind}")),
         )
     }
 
@@ -182,13 +189,13 @@ impl StoredNames {
         let name = format!("idx_{label}_{path}");
         let usual = is_usual_label(label) && is_usual_property(path);
         self.choose(format!("{}/{name}", INDEX_ROOTS[0]), usual, || {
-            format!("{}/{}", INDEX_ROOTS[1], marked(&name))
+            self.mark(&name, |file| format!("{}/{file}", INDEX_ROOTS[1]))
         })
     }
 
     /// The directory `within` a root that belongs to `label`.
     fn of_label(&self, within: &str, label: &str) -> String {
-        let marked = || format!("{}/{within}{}", INDEX_ROOTS[1], self.mark(label));
+        let marked = || self.mark(label, |file| format!("{}/{within}{file}", INDEX_ROOTS[1]));
         // Such a path would be one of another label.
         if label.contains('/') {
             return marked();
@@ -260,9 +267,19 @@ fn is_plain(name: &str) -> bool {
 /// `c<hash>-` before the name, or `x<hash>-` before what [`escaped`] makes of
 /// it if no file can have it. If that is too long, [`cut`].
 fn marked(name: &str) -> String {
+    marked_as(name, is_file_safe(name))
+}
+
+/// What [`marked`] made of `name` up to 7.1.0, if that was another.
+fn marked_before(name: &str) -> Option<String> {
+    (was_file_safe(name) && !is_file_safe(name)).then(|| marked_as(name, true))
+}
+
+/// [`marked`], with the name as it is if it is `safe`.
+fn marked_as(name: &str, safe: bool) -> String {
     let hash = blake3::hash(name.as_bytes()).to_hex();
     let hash = &hash[..16];
-    let file = if is_file_safe(name) {
+    let file = if safe {
         format!("c{hash}-{name}")
     } else {
         // Escaped names start with `x-`.
@@ -320,7 +337,7 @@ pub(crate) fn is_cut(file: &str) -> bool {
         })
 }
 
-/// The name that [`marked`] writes as `text`, if there is one.
+/// The name that [`marked`] writes as `text`, or wrote, if there is one.
 fn unmarked(text: &str) -> Option<String> {
     let (mark, rest) = text.split_once('-')?;
     let name = if mark.starts_with('x') {
@@ -328,7 +345,7 @@ fn unmarked(text: &str) -> Option<String> {
     } else {
         rest.to_owned()
     };
-    (marked(&name) == text).then_some(name)
+    (marked(&name) == text || marked_before(&name).is_some_and(|old| old == text)).then_some(name)
 }
 
 /// The table whose dataset is called `file`, or `file` if its name was cut;
@@ -483,6 +500,64 @@ mod tests {
         // It keeps the marked one when the file that was in its way is gone.
         let later = StoredNames::new([paper.clone()]);
         assert_eq!(later.table("vertices_Paper"), paper);
+    }
+
+    /// Up to 7.1.0 a name that Windows does not take was the name of its file, or
+    /// stood in it as it was behind a mark.
+    #[test]
+    fn a_name_windows_does_not_take_keeps_the_file_it_has() {
+        let long = format!("is:{}", "x".repeat(300));
+        for name in ["is:a", "IS:A", "a|b", "a*b", "a<b>", "a\"b", "etc.", &long] {
+            let all = |names: &StoredNames| {
+                [
+                    names.table(&delta_table_name(name, "fwd")),
+                    names.table(&vertex_table_name(name)),
+                    names.uid_index(name),
+                    names.postings("Doc", name, "inverted"),
+                    names.json_index(name, "title"),
+                ]
+            };
+            let new = all(&StoredNames::default());
+            for file in &new {
+                let parts = file.trim_end_matches(".lance").split('/');
+                assert!(parts.clone().all(is_file_safe), "{file}");
+            }
+            let old = [
+                marked_as(&delta_table_name(name, "fwd"), true),
+                marked_as(&vertex_table_name(name), true),
+                format!("indexes_x/uni_id_to_vid/{}", marked_as(name, true)),
+                format!("indexes/Doc/{}_inverted", marked_as(name, true)),
+                format!(
+                    "indexes_x/{}",
+                    marked_as(&format!("idx_{name}_title"), true)
+                ),
+            ];
+            let store = StoredNames::new(old.clone());
+            let mut found = all(&store);
+            found[2] = found[2].trim_end_matches("/index.lance").to_owned();
+            assert_eq!(found, old, "{name}");
+            for (file, table) in [
+                (&old[0], delta_table_name(name, "fwd")),
+                (&old[1], vertex_table_name(name)),
+            ] {
+                assert_eq!(store.table_of(file), table);
+            }
+        }
+        // The oldest had no mark.
+        let store = StoredNames::new(["deltas_IS:A_fwd".to_owned()]);
+        assert_eq!(store.table("deltas_IS:A_fwd"), "deltas_IS:A_fwd");
+    }
+
+    #[test]
+    fn a_label_called_like_a_device_has_a_directory() {
+        let names = StoredNames::default();
+        for label in ["Con", "Nul", "Com1", "Lpt9"] {
+            assert!(names.uid_index(label).starts_with("indexes_x/"), "{label}");
+            assert!(is_file_safe(
+                names.uid_index(label).split('/').nth(2).unwrap()
+            ));
+        }
+        assert!(names.uid_index("Company").starts_with("indexes/"));
     }
 
     #[test]

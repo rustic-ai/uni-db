@@ -285,9 +285,17 @@ async fn properties_named_like_identities_are_written_by_every_route() -> Result
         let files = tempfile::tempdir()?;
         for format in ["csv", "parquet"] {
             let file = files.path().join(format!("n.{format}"));
-            run(&db, &format!("COPY N TO '{}'", file.display())).await?;
+            run(
+                &db,
+                &format!("COPY N TO '{}'", crate::paths::slashed(&file)),
+            )
+            .await?;
             let fresh = declared().await?;
-            run(&fresh, &format!("COPY N FROM '{}'", file.display())).await?;
+            run(
+                &fresh,
+                &format!("COPY N FROM '{}'", crate::paths::slashed(&file)),
+            )
+            .await?;
             // Text has no types, and nothing declares this one.
             let value = if format == "csv" {
                 "String(\"7\")"
@@ -382,7 +390,10 @@ async fn a_file_with_a_reserved_column_is_refused() -> Result<()> {
         )?;
         let tx = db.session().tx().await?;
         let result = tx
-            .execute(&format!("COPY {target} FROM '{}'", file.display()))
+            .execute(&format!(
+                "COPY {target} FROM '{}'",
+                crate::paths::slashed(&file)
+            ))
             .await;
         assert!(
             matches!(&result, Err(UniError::InvalidIdentifier { name: refused, .. }) if refused == name),
@@ -395,7 +406,11 @@ async fn a_file_with_a_reserved_column_is_refused() -> Result<()> {
     let db = declared().await?;
     let file = dir.path().join("own.csv");
     std::fs::write(&file, "_vid,id\n41,1\n")?;
-    run(&db, &format!("COPY N FROM '{}'", file.display())).await?;
+    run(
+        &db,
+        &format!("COPY N FROM '{}'", crate::paths::slashed(&file)),
+    )
+    .await?;
     assert_eq!(
         rows(&db.session(), "MATCH (n:N) RETURN n.id, size(keys(n))").await?,
         ["[Int(1), Int(1)]"]

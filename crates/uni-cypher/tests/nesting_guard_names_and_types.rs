@@ -10,7 +10,7 @@
 
 // Rust guideline compliant
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use uni_cypher::{parse, parse_locy};
 
@@ -44,18 +44,35 @@ fn refusal(result: Result<(), String>) -> bool {
     result.is_err_and(|e| e.contains("NestingTooDeep"))
 }
 
+/// This binary, to run the test `name` alone, for 120 seconds at most.
+///
+/// Where there is no shell the test runner's own limit has to do.
+fn alone(name: &str) -> std::process::Command {
+    let exe = std::env::current_exe().expect("current exe");
+    if cfg!(not(unix)) {
+        let mut command = std::process::Command::new(exe);
+        command.args(["--exact", name, "--nocapture"]);
+        return command;
+    }
+    let mut command = std::process::Command::new("sh");
+    command
+        .arg("-c")
+        .arg("ulimit -c 0; exec timeout 120 \"$0\" --exact \"$1\" --nocapture")
+        .arg(exe)
+        .arg(name);
+    command
+}
+
 /// Every form is refused at 50,000 levels, in a child on a small stack.
 #[test]
 fn every_way_to_nest_is_refused_before_parsing() {
     if std::env::var_os(CHILD_ENV).is_none() {
-        let out = Command::new("sh")
-            .arg("-c")
-            .arg("ulimit -c 0; exec timeout 120 \"$0\" --exact nesting_guard_names_and_types::every_way_to_nest_is_refused_before_parsing --nocapture")
-            .arg(std::env::current_exe().expect("exe"))
-            .env(CHILD_ENV, "1")
-            .stdin(Stdio::null())
-            .output()
-            .expect("spawn");
+        let out =
+            alone("nesting_guard_names_and_types::every_way_to_nest_is_refused_before_parsing")
+                .env(CHILD_ENV, "1")
+                .stdin(Stdio::null())
+                .output()
+                .expect("spawn");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
             out.status.success(),

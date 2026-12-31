@@ -184,12 +184,7 @@ async fn a_huge_id_replayed_from_the_log_leaves_ids_to_assign() -> Result<()> {
     let tx = db.session().tx().await?;
     tx.execute("CREATE (:Doc {t: 'z'})").await?;
     tx.commit().await?;
-    let status = std::process::Command::new("cp")
-        .arg("-a")
-        .arg(format!("{}/.", dir.path().display()))
-        .arg(copy.path())
-        .status()?;
-    assert!(status.success());
+    crate::paths::copy_store(dir.path(), copy.path())?;
 
     let after = open(copy.path()).await?;
     assert_eq!(count(&after, OUT).await?, 4);

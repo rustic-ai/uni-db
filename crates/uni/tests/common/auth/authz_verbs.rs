@@ -305,7 +305,7 @@ fn rows(dir: &Path) -> Vec<Row> {
             }),
     );
     for row in &mut rows {
-        row.cypher = row.cypher.replace("{dir}", &dir);
+        row.cypher = row.cypher.replace("{dir}", &crate::paths::slashed(&dir));
     }
     rows
 }
@@ -661,8 +661,11 @@ async fn authz_verbs_declared_body_stays_within_its_mode() -> Result<()> {
     register(&db)?;
     let before = db.schema().current().schema_version;
     let owner = admin(&db);
-    let backup = format!("BACKUP TO '{}/viaproc'", dir.path().display());
-    let copy = format!("COPY Doc TO '{}/viaproc.csv'", dir.path().display());
+    let backup = format!("BACKUP TO '{}/viaproc'", crate::paths::slashed(dir.path()));
+    let copy = format!(
+        "COPY Doc TO '{}/viaproc.csv'",
+        crate::paths::slashed(dir.path())
+    );
     let mut ran = Vec::new();
     for (i, (body, mode)) in [
         ("CREATE LABEL Sneaky (x INT)", "READ"),
