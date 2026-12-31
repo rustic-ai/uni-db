@@ -324,6 +324,30 @@ proptest! {
     }
 }
 
+/// A list is no vector for having enough numbers at its start.
+#[test]
+fn a_vector_column_refuses_a_list_with_more_than_numbers() {
+    let (zero, text) = (Value::Int(0), Value::String(String::new()));
+    let vector = DataType::Vector { dimensions: 2 };
+    let binary = DataType::BinaryVector { dimensions: 2 };
+    for declared in [vector, binary] {
+        let field = column_of(&declared);
+        let encode = |items: &[&Value]| {
+            let list = Value::List(items.iter().map(|v| (*v).clone()).collect());
+            encode_column(&[Some(&list)], &field, CrdtCodec::NONE)
+        };
+        assert!(encode(&[&zero, &zero]).is_ok(), "{declared:?}");
+        for items in [
+            &[&zero, &zero, &text][..],
+            &[&zero, &zero, &Value::Null],
+            &[&zero, &text, &zero],
+            &[&zero, &zero, &zero],
+        ] {
+            assert!(encode(items).is_err(), "{declared:?} took {items:?}");
+        }
+    }
+}
+
 /// What the engine's own columns of elements look like.
 fn element_fields(ids: &[&str]) -> Fields {
     let mut fields: Vec<Field> = ids

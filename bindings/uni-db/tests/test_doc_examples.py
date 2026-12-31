@@ -469,7 +469,9 @@ def environment(home: Path) -> dict[str, str]:
 def run_script(page: Path, script: list[Block], hung_after: float) -> tuple[list, str]:
     """Run one script; answer with its failures and with what it printed."""
     with tempfile.TemporaryDirectory(prefix="doc-example-") as made:
-        place = Path(made)
+        # The working directory reads back as its real path, and macOS's temporary
+        # directory is behind a link; `HOME` has to have the same spelling.
+        place = Path(made).resolve()
         (place / "cwd").mkdir()
         report = place / "report"
         task = {"page": str(page), "report": str(report)}
@@ -815,7 +817,7 @@ def test_a_failing_cypher_statement_is_shown(tmp_path: Path) -> None:
     no_db, wrong = problems(tmp_path, text)
     assert "page.md:3: cypher block 1" in no_db and "needs a database `db`" in no_db
     assert "page.md:10: cypher block 3" in wrong and "UniParseError" in wrong
-    assert wrong.endswith("MATCH (n) RETRUN n") and "one" not in wrong
+    assert wrong.endswith("MATCH (n) RETRUN n") and "AS one" not in wrong
 
 
 if __name__ == "__main__":

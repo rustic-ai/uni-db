@@ -2266,7 +2266,9 @@ mod tests {
     #[tokio::test]
     async fn meta_and_table_stores_stay_under_the_prefix() {
         let dir = tempfile::tempdir().unwrap();
-        let uri = format!("file://{}/bucket/p", dir.path().display());
+        // `table_uri` names the real path; macOS's `/var` is a link.
+        let root = dir.path().canonicalize().unwrap();
+        let uri = format!("file://{}/bucket/p", root.display());
         let loc = resolve(&spec(&uri), &env(&[])).await;
         let meta = loc.meta_store();
         meta.put(
@@ -2293,11 +2295,11 @@ mod tests {
         assert_eq!(listed, vec!["catalog/schema.json".to_string()]);
         assert_eq!(
             loc.table_uri(StoreLayout::Standard),
-            format!("file://{}/bucket/p/storage", dir.path().display())
+            format!("file://{}/bucket/p/storage", root.display())
         );
         assert_eq!(
             loc.table_uri(StoreLayout::Flat),
-            format!("file://{}/bucket/p", dir.path().display())
+            format!("file://{}/bucket/p", root.display())
         );
     }
 

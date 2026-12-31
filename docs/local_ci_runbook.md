@@ -274,6 +274,10 @@ dependency, which is the 2026-09-14 aws-smithy break the tracked lock prevents.
 `--target x86_64-unknown-linux-gnu` is load-bearing: without it a musl-built
 cargo-fuzz statically links libc, which AddressSanitizer rejects outright.
 
+On macOS leave out `--target`, and leave `wal_decode` to CI: it does not link there.
+Apple's linker refuses what AddressSanitizer adds to the `ctor` crate
+(`initializer pointer has no target`, Xcode 27). The other seven targets run.
+
 The nightly job is the one that finds *new* bugs; this 30 s/target lane exists so
 a parser or codec regression fails the PR that introduces it. Replaying the seed
 corpus is the real regression check — 30 s of blind mutation mostly is not.

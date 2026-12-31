@@ -50,11 +50,15 @@ fn doc(title: &str) -> HashMap<String, Value> {
     HashMap::from([("title".to_string(), Value::String(title.to_string()))])
 }
 
-/// The directory named `name` under `root`, searched depth-first.
+/// The directory of primary named `name` under `root`, searched depth-first.
+///
+/// A fork keeps its own `manifests` under `catalog/forks/{id}`. The order of a
+/// directory's entries differs by file system, so without skipping `forks` the
+/// search found primary's on some machines and the fork's on others.
 fn find_dir(root: &Path, name: &str) -> Option<PathBuf> {
     for entry in std::fs::read_dir(root).ok()?.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        if path.is_dir() && path.file_name().is_none_or(|n| n != "forks") {
             if path.file_name().is_some_and(|n| n == name) {
                 return Some(path);
             }
