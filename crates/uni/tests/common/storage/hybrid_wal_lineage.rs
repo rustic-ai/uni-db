@@ -32,7 +32,9 @@ struct Hosts {
 impl Hosts {
     fn new() -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let root = dir.path().to_path_buf();
+        // The store names itself by its real path, and macOS's temporary
+        // directory is behind a link (`/var` leads to `/private/var`).
+        let root = dir.path().canonicalize()?;
         Ok(Self {
             bucket: root.join("bucket"),
             root,
